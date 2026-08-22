@@ -1,0 +1,19 @@
+# SFSS inbound-system blue core: sfss (Unix socket) + mTLS nginx ingress.
+# Mirrors deploy/systemd/sfss-inbound.service + deploy/nginx/blue-core-inbound.conf.
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        nginx openssl curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --home-dir /opt/sfss --shell /usr/sbin/nologin sfss \
+    && usermod -aG sfss www-data
+
+COPY pyproject.toml /sfss/pyproject.toml
+COPY src /sfss/src
+RUN pip install --no-cache-dir /sfss && rm -rf /sfss
+
+COPY deploy/docker-test/entrypoint.sh /entrypoint.sh
+RUN chmod 0755 /entrypoint.sh
+
+EXPOSE 8443
+ENTRYPOINT ["/entrypoint.sh"]

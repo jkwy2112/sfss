@@ -13,7 +13,10 @@ services:
       - ./deploy/clamav/clamd.container.conf:/etc/clamav/clamd.conf:ro
       - clamav-db:/var/lib/clamav
     tmpfs:
-      - /tmp:size=4g,mode=0700
+      # The official image runs clamd as uid 100/gid 101 (clamav); without
+      # uid/gid the tmpfs mounts root:root and INSTREAM scans fail closed
+      # because libclamav cannot create its scan scratch files.
+      - /tmp:size=4g,uid=100,gid=101,mode=0700
     stop_grace_period: 60s
     healthcheck:
       test: ["CMD", "/usr/local/bin/clamdcheck.sh"]

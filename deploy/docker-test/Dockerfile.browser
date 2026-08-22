@@ -1,0 +1,7 @@
+# Zone test workstation: KasmVNC Firefox with CJK fonts for the Chinese UI.
+# Serves its web desktop on port 3000; opened from the Windows host browser.
+# Uses the Docker Hub copy of the linuxserver image (lscr.io is slow here).
+FROM linuxserver/firefox:latest
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends fonts-noto-cjk && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*

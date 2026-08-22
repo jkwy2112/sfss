@@ -1,0 +1,4 @@
+# Test runtime state and throwaway PKI: never commit keys or databases.
+tls/
+data/
+.test-stage/
