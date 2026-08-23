@@ -324,12 +324,21 @@ class Store:
         return hashlib.sha256((previous + "\n" + canonical).encode("utf-8")).hexdigest()
 
     def _verify_audit_chain(self, db) -> Dict[str, Any]:
+        # Both reads must observe one snapshot: an event committed between
+        # the row scan and the COUNT(*) would otherwise look like a chain
+        # mismatch ("record count mismatch") on a healthy database. Callers
+        # that already hold a transaction (schema initialization) keep it.
+        started = not db.in_transaction
+        if started: db.execute("BEGIN")
+        try:
+            rows = db.execute(
+                "SELECT e.*,c.prev_hash,c.event_hash FROM audit_events e "
+                "LEFT JOIN audit_chain c ON c.event_id=e.id ORDER BY e.id"
+            ).fetchall()
+            chain_count = db.execute("SELECT COUNT(*) FROM audit_chain").fetchone()[0]
+        finally:
+            if started: db.execute("COMMIT")
         previous = ""; count = 0
-        rows = db.execute(
-            "SELECT e.*,c.prev_hash,c.event_hash FROM audit_events e "
-            "LEFT JOIN audit_chain c ON c.event_id=e.id ORDER BY e.id"
-        ).fetchall()
-        chain_count = db.execute("SELECT COUNT(*) FROM audit_chain").fetchone()[0]
         if chain_count != len(rows): raise RuntimeError("audit chain record count mismatch")
         for raw in rows:
             row = dict(raw); stored_previous = row.pop("prev_hash"); stored_hash = row.pop("event_hash")

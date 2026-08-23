@@ -299,6 +299,25 @@ class HttpTest(unittest.TestCase):
         status, _, _ = self.request("GET", "/v1/admin/audit")
         self.assertEqual(401, status)
 
+    def test_admin_audit_survives_single_purpose_deployment_modes(self):
+        # The global audit listing belongs to both systems; only genuinely
+        # outbound-only routes may disappear on an inbound deployment.
+        auth = LocalAuthenticator({"adm": "admin"}, {"admin": "admin123"}, self.service.store)
+        original = self.handler_type
+        for mode, audit_status, policy_status in (("inbound", 200, 404), ("outbound", 200, 200)):
+            settings = replace(self.service.settings, deployment_mode=mode)
+            service = SFSSService(settings, self.service.store, [MockScanner()], InlineJobQueue())
+            self.handler_type = make_handler(service, auth)
+            try:
+                status, _, _ = self.request("GET", "/v1/admin/audit",
+                                            headers={"Authorization": "Bearer adm"})
+                self.assertEqual(audit_status, status, f"audit on {mode} deployment")
+                status, _, _ = self.request("GET", "/v1/admin/outbound-policy",
+                                            headers={"Authorization": "Bearer adm"})
+                self.assertEqual(policy_status, status, f"outbound-policy on {mode} deployment")
+            finally:
+                self.handler_type = original
+
     def test_trusted_gateway_boundary_and_forwarded_client_ip(self):
         settings = replace(self.service.settings, require_trusted_proxy=True,
                            trusted_zone_proxy_cidrs="10.30.0.0/24", require_forwarded_https=True)

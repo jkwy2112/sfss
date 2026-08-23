@@ -193,7 +193,7 @@ def make_handler(service: SFSSService, authenticator):
 
         @property
         def request_id(self):
-            if not hasattr(self, "_request_id"):
+            if getattr(self, "_request_id", None) is None:
                 candidate = self.headers.get("X-Request-ID", "").strip()
                 if (not 1 <= len(candidate) <= 128 or
                         any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for character in candidate)):
@@ -392,7 +392,7 @@ def make_handler(service: SFSSService, authenticator):
                 if descriptor >= 0: os.close(descriptor)
 
         def identity_record(self):
-            if not hasattr(self, "_identity"):
+            if getattr(self, "_identity", None) is None:
                 self._identity = authenticator.authenticate(self.authentication_headers())
                 service.store.ensure_user(self._identity.username)
             return self._identity
@@ -649,7 +649,7 @@ def make_handler(service: SFSSService, authenticator):
                     (len(path) >= 3 and path[:3] == ["v1", "admin", "outbound"]) or
                     path[:2] == ["v1", "outbound"] or
                     (len(path) == 3 and path[:2] == ["v1", "admin"] and
-                     path[2] in {"outbound-policy", "audit"})):
+                     path[2] == "outbound-policy")):
                 service.require_workflow("outbound")
             if ((len(path) >= 3 and path[:3] == ["v1", "admin", "objects"]) or
                     path[:2] == ["v1", "objects"]):
@@ -1391,6 +1391,13 @@ def make_handler(service: SFSSService, authenticator):
             self._body_consumed = False
             self._force_close = False
             self._request_method = method
+            # Per-request caches must never survive into the next request on a
+            # kept-alive connection: the gateway's upstream pool reuses core
+            # connections across users, tokens, and zone entrances, so a stale
+            # identity here would authenticate the wrong principal and reuse a
+            # foreign request id in the audit chain.
+            self._identity = None
+            self._request_id = None
             connection = getattr(self, "connection", None)
             if connection is not None:
                 connection.settimeout(service.settings.request_io_timeout_seconds)

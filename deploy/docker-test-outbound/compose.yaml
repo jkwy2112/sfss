@@ -1,0 +1,306 @@
+# SFSS outbound-system docker test environment (红区上传 -> 审批 -> 绿区下载).
+#
+# Topology mirrors docs/FOUR_ZONE_ARCHITECTURE.md for System 2 with the
+# unmodified nginx templates from deploy/nginx/:
+#
+#   red   (10.10.30.0/24, internal) -> red-gateway   443 --mTLS--> blue-core 8443
+#   green (10.10.40.0/24, internal) -> green-gateway 443 --mTLS--> blue-core 8443
+#   mgmt  (10.20.11.0/24, internal) -> admin-gateway 443 --mTLS--> blue-core 8443
+#   blue  (10.1.21.0/24)            clamav + blue-core (sfss core on Unix socket only)
+#
+# Approval in the test bed is the development-only local provider: a platform
+# approver decides through the management gateway/admin console. Production
+# requires the WeCom relay; see deploy/production/OUTBOUND.md.
+#
+# Test PKI: run ./gen-certs.sh first. Clients trust tls/edge-ca.pem.
+# End-to-end drill: ./test-flow.sh
+# Browser workstations: http://127.0.0.1:3004 (red upload) / 3005 (green
+# download) / 3006 (admin approval console).
+name: sfss-outbound-test
+
+services:
+  clamav:
+    image: clamav/clamav:1.5.3
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 4g
+    cpus: 2
+    volumes:
+      - ../clamav/clamd.container.conf:/etc/clamav/clamd.conf:ro
+      - clamav-db:/var/lib/clamav
+    tmpfs:
+      - /tmp:size=2g,uid=100,gid=101,mode=0700
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 12
+    networks:
+      blue:
+        aliases: [clamav]
+        # Fixed address: the SFSS core points SFSS_CLAMAV_HOST here directly,
+        # so scanning survives embedded-DNS alias flakes in Docker Desktop.
+        ipv4_address: 10.1.21.10
+
+  blue-core:
+    build:
+      context: ../..
+      dockerfile: deploy/docker-test-outbound/Dockerfile.core
+    image: sfss-outbound-test/core
+    restart: unless-stopped
+    depends_on:
+      clamav:
+        condition: service_healthy
+    environment:
+      # Development environment keeps local accounts and the local approval
+      # provider for the drill; trusted-proxy/gateway-role enforcement matches
+      # the production posture.
+      SFSS_ENVIRONMENT: development
+      SFSS_DEPLOYMENT_MODE: outbound
+      SFSS_AUTH_BACKEND: local
+      SFSS_BOOTSTRAP_ADMINS: admin
+      SFSS_LOCAL_CREDENTIALS: admin:admin123,alice:alice123,reader:reader123
+      SFSS_DEV_TOKENS_ENABLED: "false"
+      SFSS_ALLOW_LOCAL_APPROVAL: "true"
+      SFSS_DATA_DIR: /srv/sfss-outbound
+      SFSS_SCANNERS: clamav
+      SFSS_CLAMAV_HOST: 10.1.21.10
+      SFSS_CLAMAV_PORT: "3310"
+      SFSS_CLAMAV_STREAM_MAX_BYTES: "2147483648"
+      SFSS_REQUIRE_TRUSTED_PROXY: "true"
+      SFSS_REQUIRE_FORWARDED_HTTPS: "true"
+      SFSS_TRUSTED_ZONE_PROXY_CIDRS: 127.0.0.1/32,::1/128
+      # 10.1.21.1 is the Docker Desktop host-port proxy: admitted so the
+      # operator can use the admin-out portal from the Windows host.
+      SFSS_ADMIN_SOURCE_CIDRS: 10.20.11.0/24,10.1.21.1/32,127.0.0.1/32,::1/128
+      SFSS_MAX_UPLOAD_BYTES: "2147483648"
+      SFSS_MIN_FREE_BYTES: "1073741824"
+      # 1 MiB chunks keep the multipart drill fast; 1-128 MiB is the valid range.
+      SFSS_MULTIPART_CHUNK_BYTES: "1048576"
+      SFSS_SESSION_TTL_SECONDS: "3600"
+      SFSS_SESSION_IDLE_SECONDS: "900"
+      SFSS_MAX_SESSIONS_PER_USER: "3"
+    volumes:
+      - ./data/blue-outbound:/srv/sfss-outbound
+      - ./tls:/etc/sfss/tls:ro
+      - ../nginx/blue-core-outbound.conf:/etc/nginx/conf.d/sfss-blue-core.conf:ro
+    networks:
+      blue:
+        aliases: [blue-out-sfss.internal]
+        # Fixed address so zone gateways (nginx resolves the upstream once at
+        # startup) never point at a stale IP after this container is recreated.
+        ipv4_address: 10.1.21.5
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --cert /etc/sfss/tls/admin-gateway-client.pem --key /etc/sfss/tls/admin-gateway-client-key.pem --cacert /etc/sfss/tls/blue-ca.pem https://blue-out-sfss.internal:8443/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  red-gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - blue-core
+    volumes:
+      - ./tls:/etc/sfss/tls:ro
+      - ../nginx/red-outbound.conf:/etc/nginx/conf.d/sfss-red.conf:ro
+      - ../nginx/sfss-out-red-proxy.inc:/etc/nginx/sfss-out-red-proxy.inc:ro
+    networks:
+      red:
+        priority: 1000
+        aliases: [red-out.sfss.example.internal]
+      blue:
+        priority: 100
+    ports:
+      - "127.0.0.1:8446:443"
+
+  green-gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - blue-core
+    volumes:
+      - ./tls:/etc/sfss/tls:ro
+      - ../nginx/green-outbound.conf:/etc/nginx/conf.d/sfss-green.conf:ro
+      - ../nginx/sfss-out-green-proxy.inc:/etc/nginx/sfss-out-green-proxy.inc:ro
+    networks:
+      green:
+        priority: 1000
+        aliases: [green-out.sfss.example.internal]
+      blue:
+        priority: 100
+    ports:
+      - "127.0.0.1:8447:443"
+
+  admin-gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - blue-core
+    volumes:
+      - ./tls:/etc/sfss/tls:ro
+      - ./admin-outbound.host.conf:/etc/nginx/conf.d/sfss-admin.conf:ro
+      - ../nginx/sfss-out-admin-proxy.inc:/etc/nginx/sfss-out-admin-proxy.inc:ro
+    networks:
+      mgmt:
+        priority: 1000
+        aliases: [admin-out.sfss.example.internal]
+      blue:
+        priority: 100
+    ports:
+      - "127.0.0.1:8448:443"
+
+  # Zone clients for the scripted drill.
+  red-client:
+    image: curlimages/curl:8.11.1
+    restart: unless-stopped
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./tls:/etc/sfss/tls:ro
+    networks:
+      - red
+
+  green-client:
+    image: curlimages/curl:8.11.1
+    restart: unless-stopped
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./tls:/etc/sfss/tls:ro
+    networks:
+      - green
+
+  admin-client:
+    image: curlimages/curl:8.11.1
+    restart: unless-stopped
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./tls:/etc/sfss/tls:ro
+    networks:
+      - mgmt
+
+  # Zone workstations: containerized Firefox inside its zone network only.
+  # Host access flows through socat console proxies (internal networks do
+  # not publish ports in Docker).
+  red-browser:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    image: sfss-outbound-test/browser
+    restart: unless-stopped
+    shm_size: 1g
+    mem_limit: 2g
+    environment:
+      - TITLE=SFSS 红区外发上传工作站
+      - TZ=Asia/Shanghai
+      - SFSS_PORTAL_URL=https://red-out.sfss.example.internal/red
+    volumes:
+      - red-browser-profile:/config
+      - ./tls:/certs:ro
+      - ./browser-init.sh:/custom-cont-init.d/sfss-init.sh:ro
+    networks:
+      - red
+
+  green-browser:
+    image: sfss-outbound-test/browser
+    restart: unless-stopped
+    shm_size: 1g
+    mem_limit: 2g
+    environment:
+      - TITLE=SFSS 绿区外发下载工作站
+      - TZ=Asia/Shanghai
+      - SFSS_PORTAL_URL=https://green-out.sfss.example.internal/green
+    volumes:
+      - green-browser-profile:/config
+      - ./tls:/certs:ro
+      - ./browser-init.sh:/custom-cont-init.d/sfss-init.sh:ro
+    networks:
+      - green
+
+  admin-browser:
+    image: sfss-outbound-test/browser
+    restart: unless-stopped
+    shm_size: 1g
+    mem_limit: 2g
+    environment:
+      - TITLE=SFSS 外发审批管理工作站
+      - TZ=Asia/Shanghai
+      - SFSS_PORTAL_URL=https://admin-out.sfss.example.internal/admin
+    volumes:
+      - admin-browser-profile:/config
+      - ./tls:/certs:ro
+      - ./browser-init.sh:/custom-cont-init.d/sfss-init.sh:ro
+    networks:
+      - mgmt
+
+  red-browser-console:
+    image: alpine/socat:latest
+    restart: unless-stopped
+    command: tcp-listen:3000,fork,reuseaddr tcp-connect:red-browser:3000
+    depends_on:
+      - red-browser
+    networks:
+      - red
+      - console-ingress
+    ports:
+      - "127.0.0.1:3004:3000"
+
+  green-browser-console:
+    image: alpine/socat:latest
+    restart: unless-stopped
+    command: tcp-listen:3000,fork,reuseaddr tcp-connect:green-browser:3000
+    depends_on:
+      - green-browser
+    networks:
+      - green
+      - console-ingress
+    ports:
+      - "127.0.0.1:3005:3000"
+
+  admin-browser-console:
+    image: alpine/socat:latest
+    restart: unless-stopped
+    command: tcp-listen:3000,fork,reuseaddr tcp-connect:admin-browser:3000
+    depends_on:
+      - admin-browser
+    networks:
+      - mgmt
+      - console-ingress
+    ports:
+      - "127.0.0.1:3006:3000"
+
+networks:
+  blue:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.1.21.0/24
+  red:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.10.30.0/24
+  green:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.10.40.0/24
+  mgmt:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.20.11.0/24
+  console-ingress:
+    driver: bridge
+
+volumes:
+  clamav-db:
+  red-browser-profile:
+  green-browser-profile:
+  admin-browser-profile:
