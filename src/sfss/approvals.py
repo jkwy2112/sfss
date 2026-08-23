@@ -49,6 +49,7 @@ class WeComApprovalProvider(ApprovalProvider):
             "uploader": transfer["uploader"], "filename": transfer["filename"],
             "size": transfer["size"], "sha256": transfer["sha256"],
             "media_type": transfer["media_type"], "classification": transfer["classification"],
+            "purpose": transfer.get("purpose") or "",
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         timestamp = str(int(time.time())); nonce = secrets.token_urlsafe(18)
         headers = {

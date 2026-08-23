@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>绿区统一门户 · SFSS</title>
+<style>
+:root{--ink:#15221d;--muted:#66736e;--line:#dce4df;--paper:#f4f7f5;--white:#fff;--green:#146c43;--green2:#e4f3ea;--shadow:0 16px 45px rgba(20,45,34,.08)}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font-family:Inter,-apple-system,"Segoe UI","PingFang SC",sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:32px}
+.wrap{max-width:880px;width:100%}
+.eyebrow{font-size:11px;font-weight:800;letter-spacing:.18em;text-transform:uppercase;color:#6d8077;margin:0 0 8px}
+h1{font-size:clamp(30px,4vw,44px);letter-spacing:-.03em;margin:0 0 10px}
+.subtle{color:var(--muted);font-size:15px;margin:0 0 30px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}
+.card{display:block;background:var(--white);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:26px 28px;text-decoration:none;color:inherit;transition:transform .12s ease,border-color .12s ease}
+.card:hover{transform:translateY(-2px);border-color:var(--green)}
+.tag{display:inline-block;background:var(--green2);color:var(--green);font-size:12px;font-weight:700;padding:4px 12px;border-radius:999px;margin-bottom:14px}
+.card h2{margin:0 0 8px;font-size:20px}
+.card p{margin:0;color:var(--muted);font-size:13.5px;line-height:1.7}
+.card .go{display:block;margin-top:16px;font-weight:700;color:var(--green);font-size:14px;word-break:break-all}
+.note{margin-top:26px;color:var(--muted);font-size:12.5px;line-height:1.8;background:var(--white);border:1px dashed var(--line);border-radius:12px;padding:14px 18px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="eyebrow">GREEN ZONE · SFSS</p>
+  <h1>绿区统一门户</h1>
+  <p class="subtle">一个入口进出绿区。下方两个门户分属两套独立部署的系统：账号独立、需分别登录。</p>
+  <div class="grid">
+    <a class="card" href="https://green-in.sfss.example.internal/green">
+      <span class="tag">入站系统</span>
+      <h2>入站文件上传</h2>
+      <p>向红区传输文件：上传 → 蓝区隔离 → ClamAV 扫描 → 放行红区下载。</p>
+      <span class="go">green-in.sfss.example.internal/green →</span>
+    </a>
+    <a class="card" href="https://green-out.sfss.example.internal/green">
+      <span class="tag">外发系统</span>
+      <h2>外发文件下载</h2>
+      <p>下载经企业审批放行至绿区的外发文件（仅提交者本人可见）。</p>
+      <span class="go">green-out.sfss.example.internal/green →</span>
+    </a>
+  </div>
+  <p class="note">安全说明：本页是纯静态导航页，不代理任何 API、不承载会话。两套系统的域名、会话与数据完全隔离（架构红线）；跨源隔离保证任一门户的页面缺陷无法被用于访问另一方向。</p>
+</div>
+</body>
+</html>

@@ -216,6 +216,68 @@ class ServiceTest(unittest.TestCase):
                 transfer["id"], True, "x" * 1001, "approver")
         self.assertEqual("pending_approval", self.service.get_outbound(transfer["id"])["state"])
 
+    def test_outbound_purpose_is_validated_and_persisted_to_the_transfer(self):
+        self.enable_outbound()
+        with self.assertRaisesRegex(ServiceError, "purpose is only accepted"):
+            self.service.create_upload_session("inbound", "in.txt", 4, "alice", purpose="inbound has none")
+        with self.assertRaisesRegex(ServiceError, "500"):
+            self.service.create_upload_session("outbound", "big.txt", 4, "alice", purpose="x" * 501)
+        with self.assertRaisesRegex(ServiceError, "control characters"):
+            self.service.create_upload_session("outbound", "ctl.txt", 4, "alice", purpose="bad\x00purpose")
+        digest = hashlib.sha256(b"deliver").hexdigest()
+        session = self.service.create_upload_session(
+            "outbound", "deliver.txt", 7, "alice", expected_sha256=digest,
+            purpose="交付客户X的网表，工单#12345")
+        self.assertEqual("交付客户X的网表，工单#12345", session["purpose"])
+        self.service.put_upload_part(session["id"], 1, io.BytesIO(b"deliver"), 7,
+                                     digest, "alice")
+        transfer = self.service.complete_upload_session(session["id"], "alice")
+        self.assertEqual("pending_approval", transfer["state"])
+        self.assertEqual("交付客户X的网表，工单#12345", transfer["purpose"])
+        event = self.store.one(
+            "SELECT details FROM audit_events WHERE action='upload.session.create' "
+            "AND object_id=? ORDER BY id DESC", (session["id"],))
+        self.assertIn("工单#12345", event["details"])
+
+    def test_outbound_preview_is_bounded_evidence_for_approvers(self):
+        self.enable_outbound()
+        body = b"netlist line one\nnetlist line two\n"
+        transfer = self.service.upload_outbound("net.txt", io.BytesIO(body), len(body), "alice")
+        self.assertEqual("pending_approval", transfer["state"])
+        with self.assertRaisesRegex(ServiceError, "approver required"):
+            self.service.outbound_preview(transfer["id"], "reader")
+        preview = self.service.outbound_preview(transfer["id"], "approver")
+        self.assertEqual("text", preview["kind"])
+        self.assertIn("netlist line one", preview["preview"])
+        self.assertEqual("not_declared", preview["hash_commitment"])
+        self.assertEqual("", preview["purpose"])
+
+        blob = b"\x00\x01\x02\x03" * 64
+        binary = self.service.upload_outbound("blob.bin", io.BytesIO(blob), len(blob), "alice")
+        self.assertEqual("quarantined", binary["state"])
+        hex_preview = self.service.outbound_preview(binary["id"], "admin")
+        self.assertEqual("hex", hex_preview["kind"])
+        self.assertTrue(hex_preview["preview"].startswith("00000000"))
+
+        gds = (b"\x00\x06\x00\x02\x00\x03" +
+               b"\x00\x1c\x01\x02" + b"\x00\x00" * 12 +
+               b"\x00\x0c\x02\x06LIBTEST\x00")
+        layout = self.service.upload_outbound("layout.gds", io.BytesIO(gds), len(gds), "alice")
+        gds_preview = self.service.outbound_preview(layout["id"], "approver")
+        self.assertEqual("gds", gds_preview["kind"])
+        self.assertIn("LIBTEST", gds_preview["preview"])
+
+        fpga = (b"\x00\x09\x0f\xf0\x0f\xf0\x0f\xf0\x0f\xf0\x00\x00\x01" +
+                b"a\x00\x06design" + b"b\x00\x04xc7z" + b"c\x00\x0a2026/01/01" + b"d\x00\x0810:00:00" +
+                b"e\x00\x00\x00\x04" + b"\xff\xff\xfd\xfb")
+        summary = SFSSService._fpga_summary(fpga)
+        self.assertEqual("fpga", summary["kind"])
+        self.assertIn("design", summary["preview"])
+
+        self.service.decide_outbound(transfer["id"], True, "ok", "approver")
+        with self.assertRaisesRegex(ServiceError, "awaiting approval"):
+            self.service.outbound_preview(transfer["id"], "approver")
+
     def test_invalid_state_transition_is_rejected(self):
         obj = self.upload("notes.txt", b"safe")
         with self.assertRaises(RuntimeError):

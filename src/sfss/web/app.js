@@ -164,8 +164,8 @@ async function loadAdmin(){
     const tokenRows=$("#service-token-rows");tokenRows.replaceChildren();serviceTokens.tokens.forEach(token=>{const tr=document.createElement("tr");const status=token.revoked?"已撤销":token.expires_at<=Date.now()/1000?"已过期":"有效";const actions=document.createElement("td");if(!token.revoked&&token.expires_at>Date.now()/1000)actions.append(actionButton("撤销",()=>revokeServiceToken(token),true));else actions.textContent="—";tr.append(cell(token.label),cell(token.username),cell(`${token.zone} · ${token.permissions.join(", ")}`),cell(new Date(token.expires_at*1000).toLocaleString()),cell(token.last_used_at?new Date(token.last_used_at*1000).toLocaleString():"从未"),cell(status,status==="有效"?"status-enabled":"status-disabled"),actions);tokenRows.append(tr);});
     $("#session-policy-summary").textContent=`绝对 ${Math.floor(humanSessions.absolute_ttl_seconds/60)} 分钟 · 空闲 ${Math.floor(humanSessions.idle_ttl_seconds/60)} 分钟 · 每用户最多 ${humanSessions.max_per_user} 个`;
     const sessionRows=$("#admin-session-rows");sessionRows.replaceChildren();humanSessions.sessions.forEach(session=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("撤销该用户全部会话",()=>revokeUserSessions(session.username),true));tr.append(cell(session.username),cell(session.auth_backend),cell(session.zone),cell(new Date(session.created_at*1000).toLocaleString()),cell(new Date(session.last_seen_at*1000).toLocaleString()),cell(new Date(session.expires_at*1000).toLocaleString()),actions);sessionRows.append(tr);});
-    const objects=$("#admin-object-rows");objects.replaceChildren();const managedObjects=[...data.objects.map(item=>({...item,direction:"objects"})),...(data.outbound_objects||[]).map(item=>({...item,direction:"outbound"}))];managedObjects.forEach(object=>{const tr=document.createElement("tr");const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${object.state}`;badge.textContent=(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state;status.append(badge);const actions=document.createElement("td");if(object.state==="quarantined")actions.append(actionButton("重新扫描",()=>objectAction(object,"rescan")));const expirable=object.direction==="outbound"?["pending_scan","quarantined","pending_approval","approval_rejected","released_to_green"]:["released","quarantined","rejected"];if(expirable.includes(object.state))actions.append(actionButton("立即过期",()=>objectAction(object,"expire"),true));if(!actions.childNodes.length)actions.textContent="—";tr.append(cell(object.filename),cell(object.uploader),cell(`${object.direction==="outbound"?"外发":"入站"} · ${object.media_type}`),status,cell(formatSize(object.size)),actions);objects.append(tr);});
-    const approvals=$("#admin-approval-rows");approvals.replaceChildren();(data.pending_approvals||[]).forEach(transfer=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));tr.append(cell(transfer.filename),cell(transfer.classification||"—"),cell(transfer.uploader),cell(transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"),actions);approvals.append(tr);});
+    const objects=$("#admin-object-rows");objects.replaceChildren();const managedObjects=[...data.objects.map(item=>({...item,direction:"objects"})),...(data.outbound_objects||[]).map(item=>({...item,direction:"outbound"}))];managedObjects.forEach(object=>{const tr=document.createElement("tr");const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${object.state}`;badge.textContent=(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state;status.append(badge);const actions=document.createElement("td");if(object.state==="quarantined")actions.append(actionButton("重新扫描",()=>objectAction(object,"rescan")));if(object.direction==="outbound"&&object.state==="quarantined")actions.append(actionButton("预览",()=>showOutboundPreview(object)));const expirable=object.direction==="outbound"?["pending_scan","quarantined","pending_approval","approval_rejected","released_to_green"]:["released","quarantined","rejected"];if(expirable.includes(object.state))actions.append(actionButton("立即过期",()=>objectAction(object,"expire"),true));if(!actions.childNodes.length)actions.textContent="—";tr.append(cell(object.filename),cell(object.uploader),cell(`${object.direction==="outbound"?"外发":"入站"} · ${object.media_type}`),status,cell(formatSize(object.size)),actions);objects.append(tr);});
+    const approvals=$("#admin-approval-rows");approvals.replaceChildren();(data.pending_approvals||[]).forEach(transfer=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("证据",()=>showApprovalEvidence(transfer)));actions.append(actionButton("预览",()=>showOutboundPreview(transfer)));actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));tr.append(cell(transfer.filename),cell(transfer.classification||"—"),cell(transfer.uploader),cell(transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"),actions);approvals.append(tr);});
     const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(event.outcome),cell(event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));rows.append(tr);});};
     renderEvents("#admin-event-rows",data.events||[]);
     try{const audit=await api("/v1/admin/audit");renderEvents("#admin-audit-rows",audit.events||[]);}catch(err){const rows=$("#admin-audit-rows");rows.replaceChildren();const hint=document.createElement("tr");const td=document.createElement("td");td.colSpan=6;td.textContent=`审计事件加载失败：${err.message}`;hint.append(td);rows.append(hint);}
@@ -215,12 +215,69 @@ $("#revoke-all-sessions").onclick=async()=>{const phrase=window.prompt("紧急�
 async function objectAction(object,action){if(action==="expire"&&!window.confirm(`让文件“${object.filename}”立即过期？`))return;try{await api(`/v1/admin/${object.direction||"objects"}/${object.id}/${action}`,{method:"POST"});toast(action==="rescan"?"重新扫描已提交":"对象已过期");await loadAdmin();}catch(err){toast(err.message);}}
 async function decideOutboundTransfer(transfer,approved){const comment=window.prompt(approved?"审批意见（批准）":"拒绝原因",approved?"同意外发":"不符合外发策略");if(comment===null)return;try{await api(`/v1/outbound/${transfer.id}/decision`,{method:"POST",json:{approved,comment}});toast(approved?"外发已批准并放行至绿区":"外发已拒绝");const inAdmin=!$("#admin-view").hidden;inAdmin?await loadAdmin():await loadOutbound();}catch(err){toast(err.message);}}
 
+const scannerNames={clamav:"ClamAV 病毒扫描",mock:"开发模拟扫描器",yara:"YARA 规则","builtin-semiconductor":"内容分类器",integrity:"完整性校验","post-scan-integrity":"扫描后完整性",pipeline:"扫描管线","runtime-policy":"运行时策略",classifier:"内容分类"};
+function formatScanDetail(raw){
+  let results=[];try{results=typeof raw==="string"?JSON.parse(raw):(raw||[])}catch{return String(raw||"—")}
+  if(!results.length)return "暂无扫描记录";
+  return results.map(r=>`${scannerNames[r.scanner]||r.scanner}：${r.status==="clean"?"通过":r.status==="infected"?"检出威胁":r.status}${r.detail?`（${r.detail}）`:""}`).join("\n");
+}
+function openEvidenceDialog(title,lines,previewText){
+  document.querySelectorAll("dialog.report-dialog").forEach(existing=>existing.remove());
+  const dialog=document.createElement("dialog");dialog.className="report-dialog";
+  const heading=document.createElement("h3");heading.textContent=title;
+  const meta=document.createElement("p");meta.className="report-body";meta.textContent=lines.join("\n");
+  dialog.append(heading,meta);
+  if(previewText!==undefined){
+    const sub=document.createElement("h4");sub.textContent="内容预览（有界证据，非完整文件）";
+    const pre=document.createElement("pre");pre.className="report-preview";pre.textContent=previewText||"（无内容）";
+    dialog.append(sub,pre);
+  }
+  const actions=document.createElement("div");actions.className="report-actions";
+  const close=document.createElement("button");close.type="button";close.className="secondary";close.textContent="关闭";
+  close.onclick=()=>dialog.close();actions.append(close);dialog.append(actions);
+  dialog.addEventListener("close",()=>dialog.remove());
+  document.body.append(dialog);dialog.showModal();
+}
+function showApprovalEvidence(transfer){
+  const commitment=transfer.expected_sha256===undefined?"":transfer.expected_sha256===transfer.sha256?"已核验：上传者声明的哈希与最终文件一致":transfer.expected_sha256?"不一致：最终文件与上传时声明不同！":"未声明：上传者未承诺文件哈希";
+  openEvidenceDialog("外发审批证据",[
+    `文件：${transfer.filename}`,
+    `申请人：${transfer.uploader}`,
+    `大小：${formatSize(transfer.size)}`,
+    `SHA-256：${transfer.sha256}`,
+    `类型：${transfer.media_type}${transfer.type_conflict?"（扩展名与内容冲突！）":""}`,
+    `分类：${transfer.classification||"未分类"}`,
+    `外发用途：${transfer.purpose||"（未填写）"}`,
+    commitment?`哈希承诺：${commitment}`:"",
+    `审批截止：${transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"}`,
+    "",
+    formatScanDetail(transfer.scan_detail),
+  ].filter(Boolean));
+}
+async function showOutboundPreview(transfer){
+  try{
+    const preview=await api(`/v1/admin/outbound/${transfer.id}/preview`);
+    const kindNames={text:"文本前 4 KiB",gds:"GDSII 结构摘要",fpga:"FPGA 位流元数据",hex:"前 512 字节十六进制"};
+    const commitment=preview.hash_commitment==="matched"?"已核验：声明哈希与文件一致":preview.hash_commitment==="mismatch"?"不一致：最终文件与声明不同！":"未声明哈希";
+    openEvidenceDialog(`内容预览 · ${transfer.filename}`,[
+      `状态：${outboundStatusNames[preview.state]||preview.state} · 分类：${preview.classification||"未分类"}`,
+      `SHA-256：${preview.sha256}`,
+      `外发用途：${preview.purpose||"（未填写）"}`,
+      `哈希承诺：${commitment}`,
+      "",
+      `扫描结论：`,
+      formatScanDetail(preview.scan_detail),
+      `—— 预览形态：${kindNames[preview.kind]||preview.kind} ——`,
+    ],preview.preview);
+  }catch(err){toast(err.message);}
+}
+
 async function sha256Hex(blob){const bytes=await blob.arrayBuffer();const digest=await crypto.subtle.digest("SHA-256",bytes);return [...new Uint8Array(digest)].map(value=>value.toString(16).padStart(2,"0")).join("");}
-async function multipartUpload(file,direction,progress){
+async function multipartUpload(file,direction,progress,purpose){
   const key=`sfss-upload:${direction}:${state.user}:${file.name}:${file.size}:${file.lastModified}`;const zoneHeaders={"X-SFSS-Zone":direction==="inbound"?"green":"red"};let session;
   const saved=localStorage.getItem(key);
   if(saved){try{session=await api(`/v1/uploads/${saved}`,{headers:zoneHeaders});if(session.state!=="uploading")throw new Error("closed");}catch{localStorage.removeItem(key);session=null;}}
-  if(!session){session=await api("/v1/uploads",{method:"POST",headers:zoneHeaders,json:{direction,filename:file.name,total_size:file.size}});localStorage.setItem(key,session.id);}
+  if(!session){const payload={direction,filename:file.name,total_size:file.size};if(direction==="outbound"&&purpose)payload.purpose=purpose;session=await api("/v1/uploads",{method:"POST",headers:zoneHeaders,json:payload});localStorage.setItem(key,session.id);}
   const completed=new Set((session.parts||[]).map(part=>part.part_number));let next=1;let uploaded=session.received_bytes||0;progress(uploaded,file.size);
   async function worker(){while(true){const number=next++;if(number>session.part_count)return;if(completed.has(number))continue;const start=(number-1)*session.chunk_size;const part=file.slice(start,Math.min(file.size,start+session.chunk_size));const hash=await sha256Hex(part);await api(`/v1/uploads/${session.id}/parts/${number}`,{method:"PUT",body:part,headers:{...zoneHeaders,"Content-Type":"application/octet-stream","X-Part-SHA256":hash}});uploaded+=part.size;progress(uploaded,file.size);}}
   await Promise.all(Array.from({length:Math.min(4,session.part_count)},()=>worker()));
@@ -228,7 +285,7 @@ async function multipartUpload(file,direction,progress){
 }
 function uploadProgress(button,prefix){return(done,total)=>{const percent=Math.floor(done*100/total);button.textContent=`${prefix} ${percent}%`;};}
 $("#upload-form").addEventListener("submit",async event=>{event.preventDefault();const file=$("#file-input").files[0];if(!file)return;const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{toast("正在分片上传至隔离区…");await multipartUpload(file,"inbound",uploadProgress(button,"上传中"));event.target.reset();toast("上传完成，扫描任务已提交");await loadObjects();}catch(err){toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并扫描";}});
-$("#outbound-upload-form").addEventListener("submit",async event=>{event.preventDefault();const file=$("#outbound-file").files[0];if(!file)return;const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{toast("正在从红区分片上传…");await multipartUpload(file,"outbound",uploadProgress(button,"上传中"));event.target.reset();toast("外发申请已提交");await loadOutbound();}catch(err){toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并发起审批";}});
+$("#outbound-upload-form").addEventListener("submit",async event=>{event.preventDefault();const file=$("#outbound-file").files[0];if(!file)return;const purpose=($("#outbound-purpose").value||"").trim();if(!purpose){toast("请填写外发用途，审批员将据此判断");return;}const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{toast("正在从红区分片上传…");await multipartUpload(file,"outbound",uploadProgress(button,"上传中"),purpose);event.target.reset();toast("外发申请已提交");await loadOutbound();}catch(err){toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并发起审批";}});
 
 async function loadOutbound(){
   try{const data=await api("/v1/outbound");const rows=$("#outbound-rows");rows.replaceChildren();

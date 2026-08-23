@@ -67,7 +67,7 @@
 
             <section id="tab-outbound" class="tab-panel" hidden>
               <div class="flow card"><span class="zone red">红区上传</span><i>→</i><span>隔离扫描与分类</span><i>→</i><span>审批</span><i>→</i><span class="zone green">绿区本人下载</span></div>
-              <form id="outbound-upload-form" class="upload card"><div><h3>从红区提交外发</h3><p>提交后进入审批流程；未知类型和扩展名冲突默认隔离。仅提交人和审批员可见。</p></div><input id="outbound-file" type="file" required><button class="primary" type="submit">上传并发起审批</button></form>
+              <form id="outbound-upload-form" class="upload card"><div><h3>从红区提交外发</h3><p>提交后进入审批流程；未知类型和扩展名冲突默认隔离。仅提交人和审批员可见。请填写外发用途，审批员将据此判断。</p></div><input id="outbound-file" type="file" required><label class="purpose-label">外发用途（必填，≤500 字）<textarea id="outbound-purpose" rows="3" maxlength="500" required placeholder="例如：交付客户 X 的 GDS 出片，对应工单 #12345"></textarea></label><button class="primary" type="submit">上传并发起审批</button></form>
               <div class="table-card card"><div class="table-heading"><h3>外发申请</h3><button id="outbound-refresh" class="secondary" type="button">刷新</button></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>状态</th><th>申请人</th><th>审批人</th><th>有效期</th><th>操作</th></tr></thead><tbody id="outbound-rows"></tbody></table></div></div>
             </section>
           </div>

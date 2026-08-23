@@ -123,14 +123,14 @@ def public_outbound(obj):
     keys = ("id", "uploader", "filename", "size", "sha256", "media_type",
             "type_known", "type_conflict", "classification", "state", "scan_detail",
             "approval_provider", "approval_id", "approval_actor", "approval_comment", "created_at",
-            "updated_at", "approval_expires_at", "download_expires_at")
+            "updated_at", "approval_expires_at", "download_expires_at", "purpose")
     return {key: obj.get(key) for key in keys}
 
 
 def public_upload(session):
     return {key: session.get(key) for key in (
         "id", "actor", "direction", "filename", "total_size", "chunk_size",
-        "expected_sha256", "state", "object_id", "created_at", "updated_at", "expires_at",
+        "expected_sha256", "purpose", "state", "object_id", "created_at", "updated_at", "expires_at",
         "parts", "received_bytes", "part_count",
     )}
 
@@ -1150,6 +1150,19 @@ def make_handler(service: SFSSService, authenticator):
                 self.audit(actor, f"admin.outbound.{action}", "success", object_id=transfer_id)
                 return self.respond(202 if action == "rescan" else 200, public_outbound(transfer))
 
+            if (method == "GET" and len(path) == 5 and path[:3] == ["v1", "admin", "outbound"]
+                    and path[4] == "preview"):
+                # Bounded approval evidence: approvers see a type-aware summary
+                # of the isolated payload, never the full file. Management
+                # gateway only (the boundary check above), audited, and the
+                # response must never be cached by an intermediary.
+                transfer_id = path[3]
+                preview = service.outbound_preview(transfer_id, actor)
+                self.audit(actor, "outbound.preview", "success", transfer_id,
+                           {"kind": preview["kind"], "state": preview["state"]})
+                return self.respond(200, preview, {"Cache-Control": "no-store"})
+
+
             if method == "GET" and path == ["v1", "objects"]:
                 is_admin = service.store.is_global_admin(actor)
                 if self.zone() == "red":
@@ -1270,6 +1283,7 @@ def make_handler(service: SFSSService, authenticator):
                 except (TypeError, ValueError) as exc: raise ServiceError(400, "invalid total_size") from exc
                 session = service.create_upload_session(direction, str(data.get("filename", "")),
                                                         total_size, actor, data.get("expected_sha256"),
+                                                        purpose=data.get("purpose"),
                                                         audit=self.audit_payload(
                                                             actor, "upload.session.create", "success",
                                                             details={"direction":direction,

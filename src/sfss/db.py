@@ -215,12 +215,13 @@ class Store:
               approval_comment TEXT,
               retention_expires_at INTEGER,
               created_at INTEGER NOT NULL,
-              updated_at INTEGER NOT NULL,
-              approval_expires_at INTEGER,
-              download_expires_at INTEGER
-              ,integrity_mtime_ns INTEGER
-              ,integrity_ctime_ns INTEGER
-            );
+               updated_at INTEGER NOT NULL,
+               approval_expires_at INTEGER,
+               download_expires_at INTEGER
+               ,integrity_mtime_ns INTEGER
+               ,integrity_ctime_ns INTEGER
+               ,purpose TEXT NOT NULL DEFAULT ''
+             );
             CREATE TABLE IF NOT EXISTS upload_sessions (
               id TEXT PRIMARY KEY,
               actor TEXT NOT NULL REFERENCES users(username),
@@ -229,6 +230,7 @@ class Store:
               total_size INTEGER NOT NULL,
               chunk_size INTEGER NOT NULL,
               expected_sha256 TEXT,
+              purpose TEXT NOT NULL DEFAULT '',
               state TEXT NOT NULL CHECK(state IN ('uploading','completing','completed','cancelled','expired')),
               object_id TEXT,
               created_at INTEGER NOT NULL,
@@ -301,6 +303,11 @@ class Store:
             scan_job_columns = {row[1] for row in db.execute("PRAGMA table_info(scan_jobs)")}
             if "lease_owner" not in scan_job_columns:
                 db.execute("ALTER TABLE scan_jobs ADD COLUMN lease_owner TEXT")
+            session_columns = {row[1] for row in db.execute("PRAGMA table_info(upload_sessions)")}
+            if "purpose" not in session_columns:
+                db.execute("ALTER TABLE upload_sessions ADD COLUMN purpose TEXT NOT NULL DEFAULT ''")
+            if "purpose" not in outbound_columns:
+                db.execute("ALTER TABLE outbound_transfers ADD COLUMN purpose TEXT NOT NULL DEFAULT ''")
             if audit_chain_is_new:
                 previous = ""
                 for row in db.execute("SELECT * FROM audit_events ORDER BY id"):

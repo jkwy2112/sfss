@@ -318,6 +318,53 @@ class HttpTest(unittest.TestCase):
             finally:
                 self.handler_type = original
 
+    def test_outbound_approval_evidence_and_bounded_preview(self):
+        body = b"outbound evidence text\n" * 4
+        headers = {"Authorization": "Bearer a", "X-SFSS-Zone": "red",
+                   "X-Filename": "evidence.txt", "Content-Length": str(len(body))}
+        status, _, payload = self.request("POST", "/v1/outbound", body, headers)
+        self.assertEqual(202, status)
+        transfer = json.loads(payload)
+        self.assertIn("purpose", transfer)
+
+        status, _, _ = self.request("GET", f"/v1/admin/outbound/{transfer['id']}/preview",
+                                    headers={"Authorization": "Bearer r"})
+        self.assertEqual(403, status)
+        status, _, payload = self.request("GET", f"/v1/admin/outbound/{transfer['id']}/preview",
+                                          headers={"Authorization": "Bearer p"})
+        self.assertEqual(200, status)
+        preview = json.loads(payload)
+        self.assertEqual("text", preview["kind"])
+        self.assertIn("outbound evidence text", preview["preview"])
+        self.assertEqual("not_declared", preview["hash_commitment"])
+
+        decision = json.dumps({"approved": True, "comment": "ok"}).encode()
+        status, _, _ = self.request("POST", f"/v1/outbound/{transfer['id']}/decision", decision, {
+            "Authorization": "Bearer p", "Content-Type": "application/json",
+            "Content-Length": str(len(decision)),
+        })
+        self.assertEqual(200, status)
+        status, _, _ = self.request("GET", f"/v1/admin/outbound/{transfer['id']}/preview",
+                                    headers={"Authorization": "Bearer p"})
+        self.assertEqual(409, status)
+
+    def test_upload_session_accepts_outbound_purpose_only(self):
+        create = json.dumps({"direction": "outbound", "filename": "p.txt",
+                             "total_size": 4, "purpose": "工单#99 出片"}).encode()
+        status, _, payload = self.request("POST", "/v1/uploads", create, {
+            "Authorization": "Bearer a", "X-SFSS-Zone": "red",
+            "Content-Type": "application/json", "Content-Length": str(len(create)),
+        })
+        self.assertEqual(201, status)
+        self.assertIn("工单#99 出片", json.loads(payload)["purpose"])
+        create = json.dumps({"direction": "inbound", "filename": "p.txt",
+                             "total_size": 4, "purpose": "not allowed"}).encode()
+        status, _, payload = self.request("POST", "/v1/uploads", create, {
+            "Authorization": "Bearer a", "X-SFSS-Zone": "green",
+            "Content-Type": "application/json", "Content-Length": str(len(create)),
+        })
+        self.assertEqual(400, status)
+
     def test_trusted_gateway_boundary_and_forwarded_client_ip(self):
         settings = replace(self.service.settings, require_trusted_proxy=True,
                            trusted_zone_proxy_cidrs="10.30.0.0/24", require_forwarded_https=True)

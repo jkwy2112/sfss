@@ -177,8 +177,25 @@ class SFSSService:
         if not row or not row["enabled"]:
             raise ServiceError(403, "account is disabled or unknown")
 
+    MAX_PURPOSE_LENGTH = 500
+
+    @staticmethod
+    def _validated_purpose(direction: str, purpose) -> str:
+        """Outbound transfers carry a free-text business justification that the
+        approver must see before deciding; inbound uploads have none."""
+        text = "" if purpose is None else str(purpose).strip()
+        if not text: return ""
+        if direction != "outbound":
+            raise ServiceError(400, "purpose is only accepted for outbound transfers")
+        if len(text) > SFSSService.MAX_PURPOSE_LENGTH:
+            raise ServiceError(400, "purpose must not exceed 500 characters")
+        if any(ord(ch) < 0x20 and ch not in "\t" for ch in text):
+            raise ServiceError(400, "purpose must not contain control characters")
+        return text
+
     def create_upload_session(self, direction: str, filename: str, total_size: int,
-                              actor: str, expected_sha256: Optional[str] = None, audit=None) -> Dict:
+                              actor: str, expected_sha256: Optional[str] = None,
+                              purpose: Optional[str] = None, audit=None) -> Dict:
         self.require_workflow(direction)
         self._require_active_user(actor)
         if direction == "outbound" and not self.outbound_policy()["enabled"]:
@@ -187,6 +204,7 @@ class SFSSService:
             raise ServiceError(400, "invalid upload direction")
         if not self._valid_filename(filename):
             raise ServiceError(400, "invalid filename")
+        justification = self._validated_purpose(direction, purpose)
         maximum = int(self.store.get_config("max_upload_bytes", str(self.settings.max_upload_bytes)))
         if total_size <= 0 or total_size > maximum:
             raise ServiceError(413, "invalid or excessive file size")
@@ -229,9 +247,9 @@ class SFSSService:
             target.mkdir(mode=0o700)
             try:
                 statement = (
-                    "INSERT INTO upload_sessions(id,actor,direction,filename,total_size,chunk_size,expected_sha256,state,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO upload_sessions(id,actor,direction,filename,total_size,chunk_size,expected_sha256,purpose,state,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (upload_id, actor, direction, filename, total_size, chunk_size, expected,
-                     "uploading", now, now, now + max(300, session_ttl)),
+                     justification, "uploading", now, now, now + max(300, session_ttl)),
                 )
                 audited = (dict(audit) if audit is not None else {
                     "request_id":f"upload-session-created-{upload_id}", "actor":actor,
@@ -241,6 +259,7 @@ class SFSSService:
                 details = dict(audited.get("details") or {})
                 details.update({"upload_id":upload_id, "direction":direction,
                                 "filename":filename, "size":total_size})
+                if justification: details["purpose"] = justification
                 audited["details"] = details
                 self.store.transaction_audited((statement,), audit=audited)
             except Exception:
@@ -472,15 +491,17 @@ class SFSSService:
         retention = now + int(self.store.get_config("retention_seconds", str(self.settings.retention_seconds)))
         try:
             self.store.transaction_audited(((
-                "INSERT INTO outbound_transfers(id,uploader,filename,size,sha256,media_type,type_known,type_conflict,state,storage_path,approval_provider,retention_expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO outbound_transfers(id,uploader,filename,size,sha256,media_type,type_known,type_conflict,state,storage_path,approval_provider,retention_expires_at,created_at,updated_at,purpose) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (object_id, session["actor"], session["filename"], session["total_size"], sha256,
-                 detected.media_type, int(detected.known), int(conflict), "pending_scan", str(target), policy["approval_provider"], retention, now, now),
+                 detected.media_type, int(detected.known), int(conflict), "pending_scan", str(target), policy["approval_provider"], retention, now, now,
+                 session.get("purpose") or ""),
             ),), audit={"request_id":f"outbound-registered-{object_id}", "actor":session["actor"],
                         "action":"outbound.registered",
                         "object_id":object_id, "outcome":"success", "source_zone":"isolation",
                         "remote_addr":"local", "details":{"upload_id":session["id"],
                         "sha256":sha256, "size":session["total_size"],
-                        "media_type":detected.media_type, "type_conflict":bool(conflict)}})
+                        "media_type":detected.media_type, "type_conflict":bool(conflict),
+                        "purpose":session.get("purpose") or ""}})
         except Exception:
             shutil.rmtree(target_dir, ignore_errors=True); raise
         return self.get_outbound(object_id)
@@ -849,6 +870,116 @@ class SFSSService:
         if "expired" not in OUTBOUND_TRANSITIONS[transfer["state"]]:
             raise ServiceError(409, "outbound transfer cannot expire in its current state")
         self.outbound_transition(transfer_id, "expired")
+
+    # ---------------------------------------------------------------- approval preview
+    # A bounded, evidence-only view of an isolated outbound payload for the
+    # approver. It never streams the whole file and reuses the conservative
+    # structure checks the classifier already trusts.
+    PREVIEW_TEXT_BYTES = 4096
+    PREVIEW_HEX_BYTES = 512
+    PREVIEW_GDS_HEAD_BYTES = 1024 * 1024
+    PREVIEW_MAX_TEXT = 64 * 1024
+
+    def outbound_preview(self, transfer_id: str, actor: str) -> Dict:
+        self.require_workflow("outbound")
+        self.require_runtime_acceptance()
+        if not (self.store.is_approver(actor) or self.store.is_global_admin(actor)):
+            raise ServiceError(403, "platform approver required")
+        transfer = self.get_outbound(transfer_id)
+        if transfer["state"] not in {"pending_approval", "quarantined"}:
+            raise ServiceError(409, "preview is available only while awaiting approval or quarantined")
+        session = self.store.one("SELECT expected_sha256 FROM upload_sessions WHERE object_id=?", (transfer_id,))
+        expected = (session or {}).get("expected_sha256") if session else None
+        record = {
+            "id": transfer["id"], "filename": transfer["filename"], "size": transfer["size"],
+            "sha256": transfer["sha256"], "media_type": transfer["media_type"],
+            "type_conflict": bool(transfer["type_conflict"]),
+            "classification": transfer["classification"], "state": transfer["state"],
+            "scan_detail": transfer["scan_detail"], "purpose": transfer.get("purpose") or "",
+            "expected_sha256": expected,
+            "hash_commitment": ("matched" if expected == transfer["sha256"]
+                                else "not_declared" if not expected else "mismatch"),
+        }
+        try:
+            descriptor = os.open(transfer["storage_path"], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            raise ServiceError(409, "preview payload is unavailable") from exc
+        try:
+            head = os.read(descriptor, self.PREVIEW_GDS_HEAD_BYTES)
+        finally:
+            os.close(descriptor)
+        if transfer["classification"] == "GDS":
+            record.update(self._gds_summary(head))
+        elif transfer["classification"] == "FPGA_BITFILE":
+            record.update(self._fpga_summary(head))
+        elif transfer["media_type"] == "text/plain":
+            text = head[:self.PREVIEW_TEXT_BYTES].decode("utf-8", errors="replace")
+            text = "".join(ch if ch in "\n\t" or ord(ch) >= 0x20 else "·" for ch in text)
+            record.update({"kind": "text", "preview": text[:self.PREVIEW_MAX_TEXT]})
+        else:
+            record.update(self._hex_summary(head[:self.PREVIEW_HEX_BYTES]))
+        encoded = json.dumps(record, ensure_ascii=False)
+        if len(encoded) > 128 * 1024:
+            raise ServiceError(500, "preview payload exceeded its bound")
+        return record
+
+    @classmethod
+    def _gds_summary(cls, head: bytes) -> Dict:
+        """Walk leading GDSII records only; any parse doubt falls back to hex."""
+        offset = 0; version = None; libname = None; units = None; structures = 0; truncated = False
+        names = []
+        while offset + 4 <= len(head):
+            length = int.from_bytes(head[offset:offset + 2], "big")
+            if length < 4: return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
+            record_type = head[offset + 2]; data_type = head[offset + 3]
+            data = head[offset + 4:offset + length]
+            if offset + length > len(head): truncated = True; break
+            if record_type == 0x00 and data_type == 0x02: version = int.from_bytes(data[:2], "big") if len(data) >= 2 else None
+            elif record_type == 0x02 and data_type == 0x06:
+                libname = data.rstrip(b"\x00").decode("ascii", errors="replace") or None
+            elif record_type == 0x03 and data_type == 0x05 and len(data) == 16:
+                units = f"user={int.from_bytes(data[:8], 'big')} dbu-exp={int.from_bytes(data[8:], 'big')}"
+            elif record_type == 0x05 and data_type == 0x02: structures += 1
+            elif record_type == 0x06 and data_type == 0x06 and len(names) < 10:
+                names.append(data.rstrip(b"\x00").decode("ascii", errors="replace"))
+            offset += length
+        if version is None and libname is None and units is None:
+            return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
+        return {"kind": "gds", "preview": "\n".join(filter(None, [
+            f"GDSII 版本: {version}" if version is not None else None,
+            f"库名 (LIBNAME): {libname}" if libname else None,
+            f"单元数 (BGNSTR): {structures}{'+' if truncated else ''}{'（头部截断，仅统计前 1 MiB）' if truncated else ''}",
+            f"首批单元名: {', '.join(names)}" if names else None,
+        ])) or "(GDSII 结构已识别但头部无摘要字段)"}
+
+    @classmethod
+    def _fpga_summary(cls, head: bytes) -> Dict:
+        magic = b"\x00\x09\x0f\xf0\x0f\xf0\x0f\xf0\x0f\xf0\x00\x00\x01"
+        if not head.startswith(magic):
+            return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
+        offset = len(magic); fields = {}
+        for tag, label in ((b"a", "设计名"), (b"b", "器件"), (b"c", "日期"), (b"d", "时间")):
+            if offset + 3 > len(head) or head[offset:offset + 1] != tag:
+                return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
+            length = int.from_bytes(head[offset + 1:offset + 3], "big")
+            fields[label] = head[offset + 3:offset + 3 + length].decode("ascii", errors="replace")
+            offset += 3 + length
+        bit_length = None
+        if head[offset:offset + 1] == b"e" and offset + 5 <= len(head):
+            bit_length = int.from_bytes(head[offset + 1:offset + 5], "big")
+        lines = [f"{label}: {value}" for label, value in fields.items() if value]
+        if bit_length is not None: lines.append(f"位流数据长度: {bit_length} 字节")
+        return {"kind": "fpga", "preview": "\n".join(lines) or "(FPGA 位流容器已识别)"}
+
+    @staticmethod
+    def _hex_summary(data: bytes) -> Dict:
+        lines = []
+        for base in range(0, len(data), 16):
+            block = data[base:base + 16]
+            hex_part = " ".join(f"{byte:02x}" for byte in block)
+            ascii_part = "".join(chr(byte) if 0x20 <= byte < 0x7f else "." for byte in block)
+            lines.append(f"{base:08x}  {hex_part:<47}  {ascii_part}")
+        return {"kind": "hex", "preview": "\n".join(lines) or "(空文件)"}
 
     def rescan(self, object_id: str):
         self.require_workflow("inbound")

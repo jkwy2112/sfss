@@ -1,0 +1,130 @@
+# SFSS zone unified portal (方案 B): one static navigation entry per zone.
+#
+#   红区工作站 → http://portal.sfss.example.internal/ → red-in(下载) + red-out(上传)
+#   绿区工作站 → http://portal.sfss.example.internal/ → green-in(上传) + green-out(下载)
+#
+# The portal pages are pure static HTML: no API proxying and no shared
+# sessions. The two SFSS systems stay fully separated (architecture red
+# line); users sign in once per system. Cross-origin isolation between the
+# two systems is preserved by design.
+#
+# Requires both test beds to be running (their zone networks are external):
+#   cd ../docker-test          && docker compose up -d
+#   cd ../docker-test-outbound && docker compose up -d
+#
+# Access from the Windows host:
+#   红区工作站 http://127.0.0.1:3007     绿区工作站 http://127.0.0.1:3008
+# Verify: ./verify-zone-portal.sh
+name: sfss-zone-portal
+
+services:
+  red-portal-web:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    volumes:
+      - ./html/portal-red.html:/usr/share/nginx/html/index.html:ro
+    networks:
+      inbound-red:
+        aliases: [portal.sfss.example.internal]
+      outbound-red:
+        aliases: [portal.sfss.example.internal]
+
+  green-portal-web:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    volumes:
+      - ./html/portal-green.html:/usr/share/nginx/html/index.html:ro
+    networks:
+      inbound-green:
+        aliases: [portal.sfss.example.internal]
+      outbound-green:
+        aliases: [portal.sfss.example.internal]
+
+  # Zone workstations: one browser per zone, attached to that zone's network
+  # in BOTH systems, so the two portal cards are both reachable and nothing
+  # else (no blue, no management plane, no cross-zone route).
+  red-workstation:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    image: sfss-zone-portal/browser
+    restart: unless-stopped
+    shm_size: 1g
+    mem_limit: 2g
+    environment:
+      - TITLE=SFSS 红区统一门户工作站
+      - TZ=Asia/Shanghai
+      - SFSS_PORTAL_URL=http://portal.sfss.example.internal/
+    volumes:
+      - red-workstation-profile:/config
+      - ../docker-test/tls:/certs-in:ro
+      - ../docker-test-outbound/tls:/certs-out:ro
+      - ./workstation-init.sh:/custom-cont-init.d/sfss-init.sh:ro
+    networks:
+      - inbound-red
+      - outbound-red
+
+  green-workstation:
+    image: sfss-zone-portal/browser
+    restart: unless-stopped
+    shm_size: 1g
+    mem_limit: 2g
+    environment:
+      - TITLE=SFSS 绿区统一门户工作站
+      - TZ=Asia/Shanghai
+      - SFSS_PORTAL_URL=http://portal.sfss.example.internal/
+    volumes:
+      - green-workstation-profile:/config
+      - ../docker-test/tls:/certs-in:ro
+      - ../docker-test-outbound/tls:/certs-out:ro
+      - ./workstation-init.sh:/custom-cont-init.d/sfss-init.sh:ro
+    networks:
+      - inbound-green
+      - outbound-green
+
+  # Consoles: Docker does not publish ports for containers attached only to
+  # internal networks, so host access flows through socat on a non-internal
+  # side network (same pattern as the two test beds).
+  red-console:
+    image: alpine/socat:latest
+    restart: unless-stopped
+    command: tcp-listen:3000,fork,reuseaddr tcp-connect:red-workstation:3000
+    depends_on:
+      - red-workstation
+    networks:
+      - inbound-red
+      - console-ingress
+    ports:
+      - "127.0.0.1:3007:3000"
+
+  green-console:
+    image: alpine/socat:latest
+    restart: unless-stopped
+    command: tcp-listen:3000,fork,reuseaddr tcp-connect:green-workstation:3000
+    depends_on:
+      - green-workstation
+    networks:
+      - inbound-green
+      - console-ingress
+    ports:
+      - "127.0.0.1:3008:3000"
+
+networks:
+  inbound-red:
+    name: sfss-inbound-test_red
+    external: true
+  inbound-green:
+    name: sfss-inbound-test_green
+    external: true
+  outbound-red:
+    name: sfss-outbound-test_red
+    external: true
+  outbound-green:
+    name: sfss-outbound-test_green
+    external: true
+  console-ingress:
+    driver: bridge
+
+volumes:
+  red-workstation-profile:
+  green-workstation-profile:

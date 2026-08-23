@@ -27,7 +27,7 @@ fail() { echo "  [FAIL] $*" >&2; exit 1; }
 
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 
-step "0/8 waiting for gateways and ClamAV-backed readiness (first CVDB download can take minutes)"
+step "0/9 waiting for gateways and ClamAV-backed readiness (first CVDB download can take minutes)"
 for pair in "red-client $RED" "green-client $GREEN" "admin-client $ADMIN"; do
     set -- $pair
     ok=""
@@ -51,7 +51,7 @@ MODE=$(jget "d['deployment_mode']" < "$STAGE/ready.json")
 [ "$MODE" = outbound ] || fail "deployment_mode=$MODE (expected outbound)"
 pass "core ready, deployment_mode=outbound, scanner: $(jget "d['scanners'][0]['name'] + '=' + d['scanners'][0]['status']" < "$STAGE/ready.json")"
 
-step "1/8 management plane: enable outbound policy + red-zone source-IP policy"
+step "1/9 management plane: enable outbound policy + red-zone source-IP policy"
 acurl -X POST "$ADMIN/v1/auth/login" -H 'Content-Type: application/json' \
     -d '{"username":"admin","password":"admin123"}' > "$STAGE/admin-login.json"
 ADMIN_TOKEN=$(jget "d['token']" < "$STAGE/admin-login.json")
@@ -68,7 +68,7 @@ acurl -X PUT "$ADMIN/v1/admin/network-policy" \
 grep -q '10.10.30.0/24' "$STAGE/netpolicy.json" || { cat "$STAGE/netpolicy.json"; fail "network policy update failed"; }
 pass "outbound policy enabled (local approval) and red client subnet allowed"
 
-step "2/8 red zone: alice login + outbound multipart upload session"
+step "2/9 red zone: alice login + outbound multipart upload session"
 rcurl -X POST "$RED/v1/auth/login" -H 'Content-Type: application/json' \
     -d '{"username":"alice","password":"alice123"}' > "$STAGE/red-login.json"
 RED_TOKEN=$(jget "d['token']" < "$STAGE/red-login.json")
@@ -86,15 +86,17 @@ SHA=$(sha256sum "$FILE" | cut -d' ' -f1)
 
 rcurl -X POST "$RED/v1/uploads" \
     -H "Authorization: Bearer $RED_TOKEN" -H 'Content-Type: application/json' \
-    -d "{\"direction\":\"outbound\",\"filename\":\"gds-export.txt\",\"total_size\":$TOTAL,\"expected_sha256\":\"$SHA\"}" \
+    -d "{\"direction\":\"outbound\",\"filename\":\"gds-export.txt\",\"total_size\":$TOTAL,\"expected_sha256\":\"$SHA\",\"purpose\":\"交付客户X的出片数据，对应工单#2026-089\"}" \
     > "$STAGE/session.json"
 UPLOAD_ID=$(jget "d['id']" < "$STAGE/session.json")
 CHUNK=$(jget "d['chunk_size']" < "$STAGE/session.json")
 [ -n "${UPLOAD_ID:-}" ] || { cat "$STAGE/session.json"; fail "upload session creation failed"; }
+[ "$(jget "d['purpose']" < "$STAGE/session.json")" = "交付客户X的出片数据，对应工单#2026-089" ] \
+    || fail "purpose not echoed back on session creation"
 PASS_COUNT=$(( (TOTAL + CHUNK - 1) / CHUNK ))
-pass "session $UPLOAD_ID created (chunk=$CHUNK, parts=$PASS_COUNT)"
+pass "session $UPLOAD_ID created with declared purpose (chunk=$CHUNK, parts=$PASS_COUNT)"
 
-step "3/8 red zone: upload $PASS_COUNT parts with per-part SHA-256"
+step "3/9 red zone: upload $PASS_COUNT parts with per-part SHA-256"
 PART=1
 OFFSET=0
 while [ "$OFFSET" -lt "$TOTAL" ]; do
@@ -116,7 +118,7 @@ TRANSFER_ID=$(jget "d['id']" < "$STAGE/complete.json")
 [ -n "${TRANSFER_ID:-}" ] || { cat "$STAGE/complete.json"; fail "upload completion failed"; }
 pass "transfer $TRANSFER_ID assembled and queued for scanning"
 
-step "4/8 blue zone: wait for ClamAV scan + classification -> pending_approval"
+step "4/9 blue zone: wait for ClamAV scan + classification -> pending_approval"
 STATE=""
 for _ in $(seq 1 60); do
     rcurl "$RED/v1/outbound" -H "Authorization: Bearer $RED_TOKEN" > "$STAGE/transfer-list.json"
@@ -140,7 +142,23 @@ PY
 [ "$CLASS" = GENERAL ] || fail "classification=$CLASS (expected GENERAL)"
 pass "clean transfer classified GENERAL and awaiting approval"
 
-step "5/8 management plane: platform admin approves the release"
+step "5/9 approval evidence: declared purpose + bounded content preview"
+acurl "$ADMIN/v1/admin/outbound/$TRANSFER_ID/preview" -H "Authorization: Bearer $ADMIN_TOKEN" > "$STAGE/preview.json"
+python3 - "$TRANSFER_ID" "$SHA" "$STAGE/preview.json" <<'PY' || { cat "$STAGE/preview.json"; fail "preview evidence incomplete"; }
+import json,sys
+p = json.load(open(sys.argv[3]))
+assert p["id"] == sys.argv[1], p
+assert p["hash_commitment"] == "matched", p["hash_commitment"]
+assert p["purpose"] == "交付客户X的出片数据，对应工单#2026-089", p["purpose"]
+assert p["kind"] == "text" and "SFSS outbound drill release" in p["preview"], p["kind"]
+assert p["sha256"] == sys.argv[2]
+PY
+CODE=$(rcurl -o /dev/null -w '%{http_code}' "$RED/v1/admin/outbound/$TRANSFER_ID/preview" \
+    -H "Authorization: Bearer $RED_TOKEN" || true)
+[ "$CODE" = 404 ] || fail "preview reachable through the red gateway (HTTP $CODE)"
+pass "preview shows purpose/hash-commitment/text evidence; no preview route at the red edge (404)"
+
+step "6/9 management plane: platform admin approves the release"
 acurl -X POST "$ADMIN/v1/outbound/$TRANSFER_ID/decision" \
     -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
     -d '{"approved":true,"comment":"批准外发（测试演练）"}' > "$STAGE/decision.json"
@@ -148,7 +166,7 @@ STATE=$(jget "d['state']" < "$STAGE/decision.json")
 [ "$STATE" = released_to_green ] || { cat "$STAGE/decision.json"; fail "approval did not release (state=$STATE)"; }
 pass "approval applied, transfer released_to_green"
 
-step "6/8 green zone: alice login + download of the approved release"
+step "7/9 green zone: alice login + download of the approved release"
 gcurl -X POST "$GREEN/v1/auth/login" -H 'Content-Type: application/json' \
     -d '{"username":"alice","password":"alice123"}' > "$STAGE/green-login.json"
 GREEN_TOKEN=$(jget "d['token']" < "$STAGE/green-login.json")
@@ -166,7 +184,7 @@ GOT=$(sha256sum "$STAGE/downloaded.bin" | cut -d' ' -f1)
 [ "$GOT" = "$SHA" ] || fail "downloaded SHA-256 mismatch ($GOT != $SHA)"
 pass "download verified: sha256 matches, $(stat -c %s "$STAGE/downloaded.bin") bytes"
 
-step "7/8 malware drill: EICAR outbound upload must be rejected by ClamAV"
+step "8/9 malware drill: EICAR outbound upload must be rejected by ClamAV"
 printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$STAGE/eicar.txt"
 E_TOTAL=$(stat -c %s "$STAGE/eicar.txt")
 E_SHA=$(sha256sum "$STAGE/eicar.txt" | cut -d' ' -f1)
@@ -201,7 +219,7 @@ case "$E_STATE" in
 esac
 pass "EICAR correctly fail-closed by real ClamAV (state=$E_STATE)"
 
-step "8/8 negative checks: approval-plane and zone separation"
+step "9/9 negative checks: approval-plane and zone separation"
 CODE=$(gcurl -o /dev/null -w '%{http_code}' "$GREEN/v1/me" -H "Authorization: Bearer $RED_TOKEN" || true)
 [ "$CODE" = 401 ] || fail "red session usable on green entrance (HTTP $CODE)"
 pass "red-entrance session rejected at green entrance (401)"

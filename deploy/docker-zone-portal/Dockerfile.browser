@@ -1,0 +1,6 @@
+# Zone workstation image: same as the per-system test beds. The build cache
+# reuses every layer, so this is effectively free after the first build.
+FROM linuxserver/firefox:latest
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends fonts-noto-cjk && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*

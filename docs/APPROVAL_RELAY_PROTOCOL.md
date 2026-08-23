@@ -37,12 +37,18 @@ SFSS sends canonical UTF-8 JSON (`sort_keys`, compact separators):
   "filename": "layout.gds",
   "media_type": "application/octet-stream",
   "project_id": "chip-a",
+  "purpose": "uploader-declared business justification, <=500 chars, may be empty",
   "sha256": "64 lowercase hexadecimal characters",
   "size": 123456,
   "transfer_id": "SFSS UUID",
   "uploader": "red-user"
 }
 ```
+
+`purpose` carries the uploader's declared business justification for the
+transfer. The relay **must** surface it verbatim on the approval card (along
+with filename, size, SHA-256, and classification) so the enterprise approver
+can judge the request; it is free text, never trust markup inside it.
 
 The relay returns HTTP `200` or `201` and at most 64 KiB of JSON:
 
