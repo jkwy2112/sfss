@@ -456,6 +456,12 @@ def make_handler(service: SFSSService, authenticator):
             """当前断言的区域是否具备该传输能力（区域能力来自部署注册表）。"""
             return self.zone() in service.settings.zone_registry.zones_with(capability)
 
+        def reject_admin_transfer(self, actor: str):
+            """平台管理员只做管理：任何文件上传/下载都必须使用普通个人账号。"""
+            if service.store.is_global_admin(actor):
+                raise ServiceError(403, "platform administrators may not upload or download files; "
+                                        "use a personal account")
+
         def is_trusted_proxy(self):
             return (getattr(getattr(self, "server", None), "sfss_unix_socket", False) or
                     ip_in_cidrs(self.peer_address(), service.settings.trusted_zone_proxy_cidrs))
@@ -1374,6 +1380,7 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(405, "direct uploads are disabled in production; use multipart upload sessions")
                 if not self.zone_has("inbound_upload"):
                     raise ServiceError(403, "uploads are accepted only from a zone with inbound_upload capability")
+                self.reject_admin_transfer(actor)
                 service.require_source_ip("inbound", self.client_ip())
                 filename = self.headers.get("X-Filename", "")
                 if not service._valid_filename(filename):
@@ -1401,6 +1408,7 @@ def make_handler(service: SFSSService, authenticator):
             if method in {"GET", "HEAD"} and len(path) == 4 and path[:2] == ["v1", "objects"] and path[3] == "download":
                 if not self.zone_has("inbound_download"):
                     raise ServiceError(403, "downloads are served only to a zone with inbound_download capability")
+                self.reject_admin_transfer(actor)
                 obj = service.object_for_download(path[2], actor)
                 source = Path(obj["storage_path"])
                 if not self.respond_download(obj, source, method): return
@@ -1456,6 +1464,7 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(405, "direct uploads are disabled in production; use multipart upload sessions")
                 if not self.zone_has("outbound_upload"):
                     raise ServiceError(403, "outbound uploads are accepted only from a zone with outbound_upload capability")
+                self.reject_admin_transfer(actor)
                 service.require_source_ip("outbound", self.client_ip())
                 filename = self.headers.get("X-Filename", "")
                 if not service._valid_filename(filename): raise ServiceError(400, "valid X-Filename header required")
@@ -1480,6 +1489,7 @@ def make_handler(service: SFSSService, authenticator):
             if method in {"GET", "HEAD"} and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "download":
                 if not self.zone_has("outbound_download"):
                     raise ServiceError(403, "outbound downloads are served only to a zone with outbound_download capability")
+                self.reject_admin_transfer(actor)
                 transfer = service.outbound_for_download(path[2], actor); source = Path(transfer["storage_path"])
                 if not self.respond_download(transfer, source, method): return
                 self.audit(actor, "outbound.download", "success", path[2],
@@ -1492,6 +1502,7 @@ def make_handler(service: SFSSService, authenticator):
                     if direction in {"inbound", "outbound"} else frozenset()
                 if not allowed_sources or self.zone() not in allowed_sources:
                     raise ServiceError(403, "upload session is not allowed from this zone")
+                self.reject_admin_transfer(actor)
                 self.require_service_permission(identity, "inbound_upload" if direction == "inbound" else "outbound_upload")
                 service.require_source_ip(direction, self.client_ip())
                 try: total_size = int(data.get("total_size", 0))
@@ -1529,6 +1540,7 @@ def make_handler(service: SFSSService, authenticator):
                 session = service.get_upload_session(path[2], actor)
                 if self.zone() not in service.settings.zone_registry.zones_with(session["direction"] + "_upload"):
                     raise ServiceError(403, "upload part is not allowed from this zone")
+                self.reject_admin_transfer(actor)
                 service.require_source_ip(session["direction"], self.client_ip())
                 try: part_number = int(path[4]); length = int(self.headers.get("Content-Length", "0"))
                 except ValueError as exc: raise ServiceError(400, "invalid part number or Content-Length") from exc
@@ -1545,6 +1557,7 @@ def make_handler(service: SFSSService, authenticator):
                 session = service.get_upload_session(path[2], actor)
                 if self.zone() not in service.settings.zone_registry.zones_with(session["direction"] + "_upload"):
                     raise ServiceError(403, "upload completion is not allowed from this zone")
+                self.reject_admin_transfer(actor)
                 service.require_source_ip(session["direction"], self.client_ip())
                 record = service.complete_upload_session(path[2], actor)
                 self.audit(actor, "upload.session.complete", "success", record["id"],

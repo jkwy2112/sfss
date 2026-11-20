@@ -16,6 +16,7 @@ from typing import BinaryIO, Dict, Optional
 from .config import Settings
 from .db import MutationConflictError, Store
 from .jobs import JobQueue
+from .payload_store import StorageError, StorageIntegrityError, build_payload_store
 from .scanners import Scanner
 from .types import detect_content, extension_conflicts
 from .classifiers import OutboundClassifier
@@ -54,6 +55,8 @@ class SFSSService:
         self.outbound_isolation = settings.data_dir / "outbound" / "isolation"
         self.outbound_released = settings.data_dir / "outbound" / "released-green"
         self.upload_staging = settings.data_dir / "uploads"
+        # F5：载荷存储统一走 store 接口（local 默认 / s3 可选，按功能分桶）
+        self.payload_store = build_payload_store(settings)
         self.outbound_classifier = OutboundClassifier()
         self.last_maintenance_at = 0
         self.last_maintenance_error = ""

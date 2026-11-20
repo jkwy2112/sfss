@@ -148,6 +148,12 @@ class Settings:
     deployment_mode: str = "combined"
     accept_unified_fault_domain: bool = False
     zones_spec: str = ""
+    storage_backend: str = "local"
+    s3_endpoint_url: str = ""
+    s3_access_key_file: str = ""
+    s3_secret_file: str = ""
+    s3_bucket_prefix: str = "sfss"
+    s3_region: str = "us-east-1"
 
     def __post_init__(self):
         # 区域注册表是派生值（非配置字段）：不参与 dataclass asdict/配置指纹，
@@ -241,6 +247,12 @@ class Settings:
             deployment_mode=os.getenv("SFSS_DEPLOYMENT_MODE", "combined").lower().strip(),
             accept_unified_fault_domain=os.getenv("SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN", "false").lower() in {"1", "true", "yes"},
             zones_spec=os.getenv("SFSS_ZONES", "").strip(),
+            storage_backend=os.getenv("SFSS_STORAGE_BACKEND", "local").lower().strip(),
+            s3_endpoint_url=os.getenv("SFSS_S3_ENDPOINT_URL", "").strip(),
+            s3_access_key_file=os.getenv("SFSS_S3_ACCESS_KEY_FILE", "").strip(),
+            s3_secret_file=os.getenv("SFSS_S3_SECRET_FILE", "").strip(),
+            s3_bucket_prefix=os.getenv("SFSS_S3_BUCKET_PREFIX", "sfss").strip(),
+            s3_region=os.getenv("SFSS_S3_REGION", "us-east-1").strip(),
             auth_backend=auth_backend,
             scanners=os.getenv("SFSS_SCANNERS", "mock"),
             clamav_host=os.getenv("SFSS_CLAMAV_HOST", "127.0.0.1"),
@@ -406,6 +418,17 @@ class Settings:
             raise ValueError("SFSS_ENVIRONMENT must be development, test, or production")
         if self.deployment_mode not in {"inbound", "outbound", "combined", "bidirectional"}:
             raise ValueError("SFSS_DEPLOYMENT_MODE must be inbound, outbound, combined, or bidirectional")
+        if self.storage_backend not in {"local", "s3"}:
+            raise ValueError("SFSS_STORAGE_BACKEND must be local or s3")
+        if self.storage_backend == "s3":
+            if not self.s3_endpoint_url.startswith(("http://", "https://")):
+                raise ValueError("SFSS_S3_ENDPOINT_URL must be http(s)://...")
+            if not self.s3_access_key_file or not self.s3_secret_file:
+                raise ValueError("S3 storage requires SFSS_S3_ACCESS_KEY_FILE and SFSS_S3_SECRET_FILE")
+            if not self.s3_bucket_prefix or not 3 <= len(self.s3_bucket_prefix) <= 40:
+                raise ValueError("SFSS_S3_BUCKET_PREFIX must be 3-40 characters")
+            if self.environment == "production" and not self.s3_endpoint_url.startswith("https://"):
+                raise ValueError("production S3 endpoint must use HTTPS")
         # SFSS_ZONES 已在 __post_init__ 解析；ZoneSpecError 是 ValueError 子类，
         # 非法清单在构造时即失败关闭。
         if self.auth_backend not in {"local", "ldap"}: raise ValueError("SFSS_AUTH_BACKEND must be local or ldap")

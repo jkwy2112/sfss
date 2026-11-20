@@ -289,8 +289,18 @@ tbody tr:hover { background: var(--tbl-hover) }
            padding: 14px 10px 18px; display: flex; flex-direction: column; gap: 2px;
            position: sticky; top: 60px; height: calc(100vh - 60px); overflow-y: auto }
 .nav-group { margin-top: 14px }
-.nav-group-title { font-size: 13px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase;
-                   color: var(--xt-text-muted); margin: 0 0 6px; padding: 0 12px }
+.nav-group-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%;
+                    background: transparent; border: 0; padding: 8px 12px; min-height: 36px;
+                    font-size: 13px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase;
+                    color: var(--xt-text-muted); text-align: left }
+.nav-group-toggle:hover { color: var(--xt-text) }
+.nav-group-toggle .chev { transition: transform .15s ease; font-size: 12px }
+.nav-group.collapsed .nav-group-toggle .chev { transform: rotate(-90deg) }
+.nav-group.collapsed .nav-group-items { display: none }
+.nav-group-items { display: grid; gap: 2px; margin-top: 2px }
+.nav-badge { margin-left: auto; background: var(--xt-brand); color: var(--xt-text-inverse);
+             font-size: 13px; font-weight: 800; min-width: 20px; height: 20px; border-radius: 99px;
+             display: inline-flex; align-items: center; justify-content: center; padding: 0 6px }
 .nav-item { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
             background: transparent; color: var(--xt-text); border-radius: var(--xt-radius-standard);
             padding: 10px 12px; font-weight: 600; font-size: 14px; position: relative; min-height: 40px }
@@ -299,6 +309,16 @@ tbody tr:hover { background: var(--tbl-hover) }
 .nav-item.active:before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px;
                           width: 3px; border-radius: 2px; background: var(--xt-accent-strong) }
 .nav-ico { width: 18px; text-align: center; flex: none; opacity: .85; font-size: 13px }
+.nav-item { gap: 8px }
+/* ---------- 待审批外发卡片（系统组每个子页面） ---------- */
+.pending-hook:empty { display: none }
+.pending-card { padding: 16px 20px; border-left: 4px solid var(--xt-accent-strong) }
+.pending-card table { margin-top: 10px }
+.pending-card.pending-ok { border-left-color: var(--xt-success) }
+.pending-head { display: flex; align-items: center; justify-content: space-between; gap: 14px }
+.pending-head strong { color: var(--xt-brand-text) }
+.pending-ok { color: var(--xt-text-muted) }
+.empty-cell { text-align: center; color: var(--xt-text-muted); padding: 24px !important }
 .sidenav-foot { margin-top: auto; padding: 14px 12px 2px; border-top: 1px solid var(--xt-card-border);
                 color: var(--xt-text-muted); font-size: 13px; display: flex; align-items: center; gap: 8px }
 
@@ -388,7 +408,9 @@ dialog::backdrop { background: var(--xt-backdrop) }
   .sidenav { position: static; height: auto; flex-direction: row; flex-wrap: wrap; gap: 6px;
              border-right: 0; border-bottom: 1px solid var(--xt-card-border) }
   .nav-group { display: flex; align-items: center; gap: 6px; margin: 0 }
-  .nav-group-title { display: none }
+  .nav-group-toggle { display: none }
+  .nav-group.collapsed .nav-group-items { display: grid }
+  .nav-group-items { display: contents }
   .nav-group:after { content: "·"; color: var(--xt-text-muted); margin: 0 2px }
   .nav-group:last-child:after { content: "" }
   .nav-item { width: auto; padding: 8px 11px }

@@ -275,6 +275,42 @@ class HttpTest(unittest.TestCase):
             status, _, _ = self.request("GET", path, headers={"Authorization": "Bearer a"})
             self.assertEqual(404, status, path)
 
+    def test_platform_admins_cannot_upload_or_download(self):
+        # 管理员只做管理：上传/下载必须使用普通个人账号
+        body = b"admin attempt"
+        def admin_session(zone):
+            body = json.dumps({"username": "admin", "password": "admin123"}).encode()
+            status, _, payload = self.request("POST", "/v1/auth/login", body, {
+                "X-SFSS-Zone": zone, "Content-Type": "application/json",
+                "Content-Length": str(len(body))})
+            self.assertEqual(200, status)
+            return json.loads(payload)["token"]
+        admin_green, admin_red = admin_session("green"), admin_session("red")
+        upload = {"Authorization": f"Bearer {admin_green}", "X-SFSS-Zone": "green",
+                  "X-Filename": "admin-upload.txt", "Content-Length": str(len(body))}
+        status, _, payload = self.request("POST", "/v1/objects", body, dict(upload))
+        self.assertEqual(403, status)
+        self.assertIn("personal account", json.loads(payload)["error"])
+        session = json.dumps({"direction": "inbound", "filename": "a.txt", "total_size": 8}).encode()
+        status, _, _ = self.request("POST", "/v1/uploads", session, {
+            "Authorization": f"Bearer {admin_green}", "X-SFSS-Zone": "green",
+            "Content-Type": "application/json", "Content-Length": str(len(session))})
+        self.assertEqual(403, status)
+        # 普通用户正常上传，产出可下载对象
+        status, _, payload = self.request("POST", "/v1/objects", body, {
+            "Authorization": "Bearer a", "X-SFSS-Zone": "green",
+            "X-Filename": "user-upload.txt", "Content-Length": str(len(body))})
+        self.assertEqual(202, status)
+        object_id = json.loads(payload)["id"]
+        # 管理员也不能下载
+        status, _, _ = self.request("GET", f"/v1/objects/{object_id}/download",
+                                    headers={"Authorization": f"Bearer {admin_red}", "X-SFSS-Zone": "red"})
+        self.assertEqual(403, status)
+        status, _, downloaded = self.request("GET", f"/v1/objects/{object_id}/download",
+                                             headers={"Authorization": "Bearer a", "X-SFSS-Zone": "red"})
+        self.assertEqual(200, status)
+        self.assertEqual(body, downloaded)
+
     def test_range_request_rejects_invalid_offset(self):
         body = b"range content"
         status, _, payload = self.request("POST", "/v1/objects", body, {

@@ -31,9 +31,10 @@ class CustomZoneRegistryTest(unittest.TestCase):
                                  zones_spec=ZONES_SPEC, multipart_chunk_bytes=1024 * 1024)
         self.store = Store(self.settings.data_dir / "sfss.db")
         self.store.ensure_user("alice", True)
+        self.store.ensure_user("bob")  # 普通用户：管理员不可传输的对照
         self.store.execute("UPDATE users SET approver=1 WHERE username='alice'")
         self.service = SFSSService(self.settings, self.store, [MockScanner()], InlineJobQueue())
-        self.auth = LocalAuthenticator({"a": "alice"}, {"alice": "pw12345678"}, self.store,
+        self.auth = LocalAuthenticator({"a": "bob"}, {"alice": "pw12345678"}, self.store,
                                        allowed_zones=self.settings.zone_registry.session_ids)
         self.service.set_outbound_policy({"enabled": True, "approval_provider": "local",
                                           "allowed_classifications": ["GENERAL"],
@@ -116,17 +117,25 @@ class CustomZoneRegistryTest(unittest.TestCase):
         status, _ = self.request("GET", "/v1/me", headers=replayed)
         self.assertEqual(401, status, "office session must not replay as lab")
 
+    def admin_headers(self):
+        body = json.dumps({"username": "alice", "password": "pw12345678"}).encode()
+        status, payload = self.request("POST", "/v1/auth/login", body, {
+            "Content-Type": "application/json", "Content-Length": str(len(body))})
+        self.assertEqual(200, status)
+        return {"Authorization": f"Bearer {json.loads(payload)['token']}"}
+
     def test_service_tokens_follow_custom_zone_capabilities(self):
+        admin = self.admin_headers()
         body = json.dumps({"username": "svc"}).encode()
         status, _ = self.request("POST", "/v1/admin/service-identities", body, {
-            "Authorization": "Bearer a", "Content-Type": "application/json",
+            **admin, "Content-Type": "application/json",
             "Content-Length": str(len(body)),
         })
         self.assertIn(status, (201, 409))
         issued = json.dumps({"label": "office-agent", "username": "svc", "zone": "office",
                              "permissions": ["inbound_upload"], "expires_hours": 24}).encode()
         status, _ = self.request("POST", "/v1/admin/service-tokens", issued, {
-            "Authorization": "Bearer a", "Content-Type": "application/json",
+            **admin, "Content-Type": "application/json",
             "Content-Length": str(len(issued)),
         })
         self.assertEqual(201, status)
@@ -136,7 +145,7 @@ class CustomZoneRegistryTest(unittest.TestCase):
             request = json.dumps({"label": "t", "username": "svc", "zone": zone,
                                   "permissions": permissions, "expires_hours": 24}).encode()
             status, _ = self.request("POST", "/v1/admin/service-tokens", request, {
-                "Authorization": "Bearer a", "Content-Type": "application/json",
+                **admin, "Content-Type": "application/json",
                 "Content-Length": str(len(request)),
             })
             self.assertEqual(expected, status, f"zone={zone} permissions={permissions}")
