@@ -20,6 +20,14 @@ import time
 from .auth import (AuthenticationError, LDAPAuthenticator, LocalAuthenticator, ServiceTokens,
                    human_session_zone, local_credentials, local_tokens, valid_username)
 from .approvals import relay_signature
+from .zone_manager import (ManagerError,
+                           create_container, create_policy, create_wecom_workflow,
+                           create_zone, delete_container, delete_policy,
+                           delete_wecom_workflow, delete_zone,
+                           list_containers, list_policies, list_wecom_workflows,
+                           list_zones, rebuild_registry,
+                           update_container, update_policy,
+                           update_wecom_workflow, update_zone)
 from .ldap_sync import (LdapSyncError, ldap_sync_document, run_ldap_sync,
                         save_ldap_sync_config, legacy_ldap_secret_present)
 from .config import Settings, trusted_artifact_sha256
@@ -856,6 +864,88 @@ def make_handler(service: SFSSService, authenticator):
                                           "approver": service.store.is_approver(actor),
                                           "deployment_mode":service.settings.deployment_mode,
                                           "zones": service.settings.zone_registry.as_public_list()})
+
+            # ---- F6/F7/F8：区域容器 / 托管区域 / 通道策略 / 企微工作流 CRUD ----
+            actor = self.identity()
+            def handle_manager_call(function, *args):
+                if not service.store.is_global_admin(actor):
+                    raise ServiceError(403, "platform administrator required")
+                try:
+                    return function(*args)
+                except ManagerError as exc:
+                    raise ServiceError(exc.status, exc.message) from None
+
+            if path[:3] == ["v1", "admin", "zone-containers"]:
+                if method == "GET":
+                    return self.respond(200, {"containers": handle_manager_call(list_containers, service.store)})
+                if method == "POST":
+                    data = self.read_json()
+                    container = handle_manager_call(create_container, service.store, data, actor)
+                    self.audit(actor, "admin.zone_container.create", "success", details={"name": container["name"]})
+                    return self.respond(201, container)
+                if method == "PUT" and len(path) == 4:
+                    data = self.read_json()
+                    container = handle_manager_call(update_container, service.store, path[3], data, actor)
+                    self.audit(actor, "admin.zone_container.update", "success", details={"name": path[2]})
+                    return self.respond(200, container)
+                if method == "DELETE" and len(path) == 4:
+                    handle_manager_call(delete_container, service.store, path[3])
+                    self.audit(actor, "admin.zone_container.delete", "success", details={"name": path[2]})
+                    return self.respond(204)
+
+            if path[:3] == ["v1", "admin", "managed-zones"]:
+                if method == "GET" and len(path) == 3:
+                    return self.respond(200, {"zones": handle_manager_call(list_zones, service.store)})
+                if method == "POST" and len(path) == 3:
+                    data = self.read_json()
+                    zone = handle_manager_call(create_zone, service.store, service.settings, data, actor)
+                    self.audit(actor, "admin.zone.create", "success", details={"id": zone["id"]})
+                    return self.respond(201, zone)
+                if method == "PUT" and len(path) == 4:
+                    data = self.read_json()
+                    zone = handle_manager_call(update_zone, service.store, service.settings, path[3], data, actor)
+                    self.audit(actor, "admin.zone.update", "success", details={"id": path[2]})
+                    return self.respond(200, zone)
+                if method == "DELETE" and len(path) == 4:
+                    handle_manager_call(delete_zone, service.store, service.settings, path[3])
+                    self.audit(actor, "admin.zone.delete", "success", details={"id": path[2]})
+                    return self.respond(204)
+
+            if path[:3] == ["v1", "admin", "channel-policies"]:
+                if method == "GET" and len(path) == 3:
+                    return self.respond(200, {"policies": handle_manager_call(list_policies, service.store)})
+                if method == "POST" and len(path) == 3:
+                    data = self.read_json()
+                    policy = handle_manager_call(create_policy, service.store, data, actor)
+                    self.audit(actor, "admin.channel_policy.create", "success", details={"id": policy["id"]})
+                    return self.respond(201, policy)
+                if method == "PUT" and len(path) == 4:
+                    data = self.read_json()
+                    policy = handle_manager_call(update_policy, service.store, int(path[3]), data, actor)
+                    self.audit(actor, "admin.channel_policy.update", "success", details={"id": int(path[3])})
+                    return self.respond(200, policy)
+                if method == "DELETE" and len(path) == 4:
+                    handle_manager_call(delete_policy, service.store, int(path[3]))
+                    self.audit(actor, "admin.channel_policy.delete", "success", details={"id": int(path[3])})
+                    return self.respond(204)
+
+            if path[:3] == ["v1", "admin", "wecom-workflows"]:
+                if method == "GET" and len(path) == 3:
+                    return self.respond(200, {"workflows": handle_manager_call(list_wecom_workflows, service.store)})
+                if method == "POST" and len(path) == 3:
+                    data = self.read_json()
+                    workflow = handle_manager_call(create_wecom_workflow, service.store, data, actor)
+                    self.audit(actor, "admin.wecom_workflow.create", "success", details={"id": workflow["id"]})
+                    return self.respond(201, workflow)
+                if method == "PUT" and len(path) == 4:
+                    data = self.read_json()
+                    workflow = handle_manager_call(update_wecom_workflow, service.store, path[3], data, actor)
+                    self.audit(actor, "admin.wecom_workflow.update", "success", details={"id": path[2]})
+                    return self.respond(200, workflow)
+                if method == "DELETE" and len(path) == 4:
+                    handle_manager_call(delete_wecom_workflow, service.store, path[3])
+                    self.audit(actor, "admin.wecom_workflow.delete", "success", details={"id": path[2]})
+                    return self.respond(204)
 
             if method == "GET" and path == ["v1", "admin", "overview"]:
                 if not service.store.is_global_admin(actor):

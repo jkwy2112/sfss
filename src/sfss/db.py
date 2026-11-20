@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -70,6 +70,7 @@ class Store:
                         f"database schema version {row[0]} predates the personal-space model; "
                         "project-scoped databases cannot be migrated automatically. Back up the "
                         "old data directory and initialize a fresh one.")
+                # v4 → v5：动态区域/通道策略/企微工作流管理表（管理员 CRUD 用）
             audit_chain_is_new = "audit_chain" not in existing_tables
             db.executescript("""
             CREATE TABLE IF NOT EXISTS schema_metadata (
@@ -280,6 +281,56 @@ class Store:
             BEGIN SELECT RAISE(ABORT, 'audit chain is append-only'); END;
             CREATE TRIGGER IF NOT EXISTS audit_chain_no_delete BEFORE DELETE ON audit_chain
             BEGIN SELECT RAISE(ABORT, 'audit chain is append-only'); END;
+            """)
+
+            # ---- schema v5：区域容器 / 托管区域 / 通道策略 / 企微工作流 ----
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS zone_containers (
+              name TEXT PRIMARY KEY,
+              physical_interface TEXT NOT NULL,
+              subnet TEXT NOT NULL DEFAULT '',
+              gateway_address TEXT NOT NULL DEFAULT '',
+              description TEXT NOT NULL DEFAULT '',
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS managed_zones (
+              id TEXT PRIMARY KEY,
+              display_name TEXT NOT NULL,
+              kind TEXT NOT NULL CHECK(kind IN ('data', 'management')),
+              capabilities TEXT NOT NULL DEFAULT '[]',
+              gateway_cn TEXT NOT NULL,
+              container_name TEXT NOT NULL REFERENCES zone_containers(name) ON DELETE RESTRICT,
+              enabled INTEGER NOT NULL DEFAULT 1,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS channel_policies (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              priority INTEGER NOT NULL DEFAULT 0,
+              source_zone TEXT NOT NULL,
+              destination_zone TEXT NOT NULL,
+              action TEXT NOT NULL CHECK(action IN ('allow', 'deny')),
+              required_scanners TEXT NOT NULL DEFAULT '["clamav"]',
+              approval_required INTEGER NOT NULL DEFAULT 0,
+              approval_provider TEXT NOT NULL DEFAULT 'local',
+              ttl_seconds INTEGER NOT NULL DEFAULT 86400,
+              source_cidrs TEXT NOT NULL DEFAULT '["0.0.0.0/0"]',
+              enabled INTEGER NOT NULL DEFAULT 1,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wecom_workflows (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              template_id TEXT NOT NULL,
+              corp_id TEXT NOT NULL DEFAULT '',
+              agent_id TEXT NOT NULL DEFAULT '',
+              secret_file TEXT NOT NULL DEFAULT '',
+              enabled INTEGER NOT NULL DEFAULT 1,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
             """)
             user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
             if "principal_type" not in user_columns:
