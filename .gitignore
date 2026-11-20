@@ -5,3 +5,5 @@ __pycache__/
 var/
 
 opencode
+.codegraph/
+*.DS_Store
