@@ -1,9 +1,75 @@
+/* SFSS 控制台 — 防火墙风格区域模型 + 侧边导航
+ *
+ * 区域模型与防火墙一致：
+ *   - 区域（zone）是信任边界，由接入网关的 mTLS 证书决定，客户端不能自报；
+ *   - 通道（channel）是区域间的显式放行规则，默认拒绝；
+ *   - 当前接入区域只展示该区域被允许的操作（类似防火墙按接口组织规则）。
+ * 新增区域时扩展 zoneCatalog / channelCatalog，其余渲染逻辑全部数据驱动。
+ */
 const $ = (selector) => document.querySelector(selector);
 const portal = location.pathname === "/green" ? "green" : location.pathname === "/red" ? "red" : location.pathname === "/admin" ? "admin" : "combined";
-const state = { token: sessionStorage.getItem("sfss_token") || "", cookieSession: false, user: "", globalAdmin: false, approver: false, deploymentMode: "combined" };
+const state = { token: sessionStorage.getItem("sfss_token") || "", cookieSession: false, user: "", globalAdmin: false, approver: false, deploymentMode: "combined", page: "dashboard", objectCursor: null, outboundCursor: null, objectCount: 0, outboundCount: 0, objectLoading: false, outboundLoading: false, objectRefreshPending: false, outboundRefreshPending: false, sessionGeneration: 0 };
 const statusNames = {pending_scan:"待扫描",scanning:"扫描中",quarantined:"已隔离",released:"已放行",rejected:"已拒绝",expired:"已过期"};
 const outboundStatusNames = {pending_scan:"待扫描",scanning:"扫描中",quarantined:"已隔离",classified:"已分类",pending_approval:"待审批",approved:"已批准",approval_rejected:"审批拒绝",released_to_green:"已放行至绿区",expired:"已过期"};
 const actionNames = {"object.upload":"上传文件","object.list":"查看对象列表","object.download":"下载文件","object.read_metadata":"查看元数据","object.state_changed":"状态变化","outbound.list":"查看外发列表","outbound.upload":"外发上传","outbound.approval.decision":"外发审批","scan.complete":"扫描完成","scan.error":"扫描错误","session.login":"用户登录","session.logout":"用户退出","session.records_purged":"清理失效会话记录","service_token.expired":"服务令牌自动过期","audit.list":"查看审计","admin.overview":"管理总览","admin.config.read":"查看系统配置","admin.session.list":"查看活动会话","admin.session.revoke_user":"撤销用户会话","admin.session.revoke_all":"紧急撤销全部会话","admin.service_identity.create":"创建服务身份","admin.service_token.list":"查看服务令牌","admin.service_token.create":"签发服务令牌","admin.service_token.revoke":"撤销服务令牌","admin.user.create":"创建账号","admin.user.update":"更新账号","admin.user.approver":"变更审批员","admin.ldap_sync.read":"查看LDAP同步配置","admin.ldap_sync.config":"更新LDAP同步配置","admin.ldap_sync.run":"执行LDAP同步","outbound.policy.update":"更新外发策略","platform.network_policy.update":"更新IP策略","request.denied":"请求拒绝","upload.session.create":"创建分片上传","upload.session.read":"查看上传会话","upload.part.complete":"完成上传分片","upload.session.complete":"完成分片上传","upload.session.cancel":"取消分片上传"};
+
+/* ---- 区域与通道目录（数据驱动，扩展即增区域）----
+ * 默认目录与服务端注册表默认值一致；登录后由 /v1/me 的 zones 字段
+ * （server.py 区域注册表下发）覆盖，加区域无需改前端。 */
+const zoneNames = {green:"绿区", red:"红区", admin:"管理区", development:"开发控制台"};
+const capabilityNames = {inbound_upload:"文件传入上传", inbound_download:"传入文件下载",
+                         outbound_upload:"文件外发上传", outbound_download:"已批准外发下载"};
+function defaultZoneCatalog(){
+  return [
+    { id:"green",  kind:"data",       cn:"sfss-green-gateway", capabilities:["inbound_upload","outbound_download"] },
+    { id:"red",    kind:"data",       cn:"sfss-red-gateway",   capabilities:["inbound_download","outbound_upload"] },
+    { id:"admin",  kind:"management", cn:"sfss-admin-gateway", capabilities:[] },
+  ];
+}
+function buildChannels(catalog){
+  const pick = capability => catalog.find(zone => (zone.capabilities||[]).includes(capability));
+  const channels = [];
+  const inbound = pick("inbound_upload"), inboundSink = pick("inbound_download");
+  if (inbound && inboundSink) channels.push({ id:"inbound", source:inbound.id, destination:inboundSink.id,
+    action:"内容类型识别 → ClamAV + YARA 扫描 → 放行 / 隔离", approval:"—" });
+  const outbound = pick("outbound_upload"), outboundSink = pick("outbound_download");
+  if (outbound && outboundSink) channels.push({ id:"outbound", source:outbound.id, destination:outboundSink.id,
+    action:"内容类型识别 → 扫描 → 分类 → 审批 → 放行", approval:"平台审批员 / WeCom" });
+  return channels;
+}
+let zoneCatalog = defaultZoneCatalog();
+let channelCatalog = buildChannels(zoneCatalog);
+function applyServerZones(list){
+  if(!Array.isArray(list)||!list.length) return;
+  const known = {...zoneNames};
+  zoneCatalog = list.map(zone => ({ id:zone.id, kind:zone.kind,
+    cn:`sfss-${zone.id}-gateway`, capabilities:zone.capabilities||[] }));
+  zoneNames.development = "开发控制台";
+  zoneCatalog.forEach(zone => { zoneNames[zone.id] = known[zone.id] || zone.id; });
+  channelCatalog = buildChannels(zoneCatalog);
+}
+const currentZone = portal === "combined" ? "development" : portal;
+const inboundAvailable = () => state.deploymentMode === "inbound" || state.deploymentMode === "combined" || state.deploymentMode === "bidirectional";
+const outboundAvailable = () => state.deploymentMode === "outbound" || state.deploymentMode === "combined" || state.deploymentMode === "bidirectional";
+
+/* ---- 页面元数据（标题、副标题、加载器） ---- */
+const PAGES = {
+  "dashboard":         { eyebrow:"DASHBOARD",  title:"仪表盘",           subtitle:"区域接入状态、平台指标与最近安全事件" },
+  "transfer-inbound":  { eyebrow:"TRANSFER",   title:"文件传入 · 绿区 ⇒ 红区", subtitle:"上传进入隔离区，扫描通过后仅本人可在红区下载" },
+  "transfer-outbound": { eyebrow:"TRANSFER",   title:"文件外发 · 红区 ⇒ 绿区", subtitle:"红区提交，经扫描、分类与审批后放行至绿区" },
+  "zones":             { eyebrow:"ZONES",      title:"区域总览",         subtitle:"区域是信任边界；跨区通道默认拒绝、显式放行" },
+  "policy":            { eyebrow:"POLICY",     title:"通道与来源策略",   subtitle:"区域间传输规则与来源 IP 白名单（管理员）" },
+  "approvals":         { eyebrow:"APPROVAL",   title:"待审批外发",       subtitle:"平台审批员处理全部待审批申请" },
+  "monitor-objects":   { eyebrow:"MONITOR",    title:"对象处置",         subtitle:"重新扫描隔离对象或让对象提前过期" },
+  "monitor-sessions":  { eyebrow:"MONITOR",    title:"活动会话",         subtitle:"区域绑定的人工会话与紧急撤销" },
+  "monitor-audit":     { eyebrow:"MONITOR",    title:"审计日志",         subtitle:"全局审计事件，最近 500 条" },
+  "monitor-scanners":  { eyebrow:"MONITOR",    title:"扫描器与病毒库",   subtitle:"ClamAV 版本、病毒库更新与离线安装" },
+  "system-config":     { eyebrow:"SYSTEM",     title:"传输配置",         subtitle:"安全、扫描与大文件传输策略" },
+  "system-users":      { eyebrow:"SYSTEM",     title:"用户与服务身份",   subtitle:"本地账号、服务身份与管理角色" },
+  "system-tokens":     { eyebrow:"SYSTEM",     title:"服务令牌",         subtitle:"Agent 自动化传输令牌的签发与撤销" },
+  "system-ldap":       { eyebrow:"SYSTEM",     title:"目录同步",         subtitle:"从企业 LDAP/AD 同步用户目录" },
+};
+const ADMIN_PAGES = new Set(["policy","monitor-objects","monitor-sessions","monitor-audit","monitor-scanners","system-config","system-users","system-tokens","system-ldap"]);
 
 function toast(message){ const el=$("#toast"); el.textContent=message; el.classList.add("show"); clearTimeout(window.toastTimer); window.toastTimer=setTimeout(()=>el.classList.remove("show"),2600); }
 async function api(path, options={}){
@@ -19,7 +85,7 @@ async function api(path, options={}){
     // 入口不匹配时,会话本身可能仍有效:找到它所属的门户并自动跳转过去
     const target=await findSessionEntrance();
     if(target && target!==portal && target!=="development"){
-      toast(`当前登录会话属于${target==="admin"?"管理后台":target+"门户"},正在跳转…`);
+      toast(`当前登录会话属于${target==="admin"?"管理员后台":zoneNames[target]+"门户"},正在跳转…`);
       location.replace(target==="admin"?"/admin":`/${target}`);
       throw new Error("正在跳转到正确的门户…");
     }
@@ -71,108 +137,287 @@ async function downloadFile(path,record,zone){
 function showLogin(){ $("#login-view").hidden=false; $("#app-view").hidden=true; clearLoginForm(); }
 function clearLoginForm(){ const form=$("#login-form"); if(form){ $("#username").value=""; $("#password").value=""; $("#login-error").hidden=true; } }
 document.addEventListener("DOMContentLoaded",()=>{ const u=$("#username"); if(u){ u.setAttribute("autocomplete","off"); } });
-function showApp(){ $("#login-view").hidden=true; $("#app-view").hidden=false; $("#current-user").textContent=state.user; renderSpaceCard(); }
-function logout(){ state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; sessionStorage.removeItem("sfss_token"); showLogin(); }
+function showApp(){ $("#login-view").hidden=true; $("#app-view").hidden=false; $("#current-user").textContent=state.user; }
+function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; sessionStorage.removeItem("sfss_token"); showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
-function switchAccount(){ logout(); }
-function renderSpaceCard(){
-  const card=$("#space-card");
-  const badges=[];
-  if(state.globalAdmin) badges.push("平台管理员");
-  if(state.approver) badges.push("审批员");
-  card.textContent=`${state.user}${badges.length?" · "+badges.join(" · "):""}`;
-  card.title=state.user;
-}
 function applyPortalLayout(){
   if(portal==="green"){
     document.title="SFSS 绿区文件门户"; $("#portal-login-title").textContent="登录绿区文件门户";
   }else if(portal==="red"){
     document.title="SFSS 红区文件门户"; $("#portal-login-title").textContent="登录红区文件门户";
   }else if(portal==="admin"){
-    document.title="SFSS 管理后台"; $("#portal-login-title").textContent="登录管理员后台";
+    document.title="SFSS 管理员后台"; $("#portal-login-title").textContent="登录管理员后台";
   }
 }
 applyPortalLayout();
 
+/* ---- XTUI 主题切换：手动选择持久化，未选择时跟随系统偏好（登录页与顶栏按钮状态同步） ---- */
+(function bindThemeToggle(){
+  const buttons=[...document.querySelectorAll(".theme-toggle")];
+  if(!buttons.length) return;
+  const root=document.documentElement;
+  const sync=()=>{
+    const dark=root.getAttribute("data-theme")==="dark" ||
+      (root.getAttribute("data-theme")!=="light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    buttons.forEach(button=>{
+      button.setAttribute("aria-pressed", String(dark));
+      button.textContent = dark ? "☀" : "☾";
+      button.title = dark ? "切换到浅色主题" : "切换到深色主题";
+    });
+  };
+  const toggle=()=>{
+    const prefersDark=window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const current=root.getAttribute("data-theme") || (prefersDark ? "dark" : "light");
+    const next=current==="dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try{ localStorage.setItem("sfss-theme", next); }catch{}
+    sync();
+  };
+  buttons.forEach(button=>{ button.onclick=toggle; });
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", sync);
+  sync();
+})();
+
 $("#login-form").addEventListener("submit",async event=>{
   event.preventDefault(); const error=$("#login-error"); error.hidden=true;
-  try{ const result=await api("/v1/auth/login",{method:"POST",json:{username:$("#username").value,password:$("#password").value}}); clearLoginForm(); state.token=result.token||"";state.cookieSession=result.session_transport==="cookie";if(state.token)sessionStorage.setItem("sfss_token",state.token);else sessionStorage.removeItem("sfss_token"); const me=await api("/v1/me");state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";toast(`已登录:${state.user}${me.global_admin?"(平台管理员)":""}`);showApp(); await loadHealth(); await renderWorkspace(); }
+  try{ const result=await api("/v1/auth/login",{method:"POST",json:{username:$("#username").value,password:$("#password").value}}); state.sessionGeneration++;clearLoginForm(); state.token=result.token||"";state.cookieSession=result.session_transport==="cookie";if(state.token)sessionStorage.setItem("sfss_token",state.token);else sessionStorage.removeItem("sfss_token"); const me=await api("/v1/me");state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";applyServerZones(me.zones);toast(`已登录:${state.user}${me.global_admin?"(平台管理员)":""}`);showApp(); await loadHealth(); await renderConsole(); }
   catch(err){ error.textContent=err.message; error.hidden=false; }
 });
 $("#logout").addEventListener("click",performLogout);
 
 async function loadHealth(){ try{const health=await api("/health"); $("#scanner-state").textContent=health.status==="ok"?"服务在线":"服务异常";}catch{} }
 
-async function renderWorkspace(){
-  if(portal==="admin"&&!state.globalAdmin){
-    renderAdminDenied();return;
+/* ---- 控制台渲染：顶栏区域徽标 + 侧边导航过滤 ---- */
+function zoneChipText(){
+  if(currentZone==="green") return "区域：绿区 · 网关接入";
+  if(currentZone==="red") return "区域：红区 · 网关接入";
+  if(currentZone==="admin") return "区域：管理区 · 管理网关";
+  return "区域：开发控制台 · 未分区";
+}
+function modeText(){ return state.deploymentMode==="inbound"?"绿区上传→红区下载":state.deploymentMode==="outbound"?"红区上传→外发审批":state.deploymentMode==="bidirectional"?"单核心双向（传入+外发）":"全功能开发模式"; }
+function pageVisible(page){
+  if(page==="transfer-inbound") return inboundAvailable();
+  if(page==="transfer-outbound") return outboundAvailable();
+  if(page==="approvals") return outboundAvailable() && (state.approver || state.globalAdmin);
+  if(ADMIN_PAGES.has(page)) return state.globalAdmin;
+  return true;
+}
+function refreshNav(){
+  document.querySelectorAll(".nav-item").forEach(item=>{
+    const page=item.dataset.page;
+    const visible=pageVisible(page);
+    item.hidden=!visible;
+    item.classList.toggle("active",state.page===page);
+  });
+  document.querySelectorAll(".nav-group").forEach(group=>{
+    const items=[...group.querySelectorAll(".nav-item")];
+    group.hidden=items.length>0 && items.every(item=>item.hidden);
+  });
+  $("#sidenav-mode").textContent=`模式：${modeText()}`;
+  $("#current-zone-chip").textContent=zoneChipText();
+}
+async function showPage(page){
+  if(!pageVisible(page)) page="dashboard";
+  state.page=page;
+  refreshNav();
+  const denied=portal==="admin"&&!state.globalAdmin;
+  document.querySelectorAll(".page").forEach(section=>{ section.hidden = denied ? section.id!=="denied-view" : section.id!==`page-${page}`; });
+  if(denied){
+    $("#page-eyebrow").textContent="ACCESS DENIED";
+    $("#page-title").textContent="管理员后台";
+    $("#page-subtitle").textContent="该入口仅对平台管理员开放";
+    $("#denied-text").textContent=`账号 ${state.user} 不是平台管理员，请从所属区域门户登录。`;
+    return;
   }
-  $("#admin-console").hidden=!(state.globalAdmin&&(portal==="combined"||portal==="admin"));
-  if(location.pathname==="/admin"&&state.globalAdmin){ await openAdmin(); return; }
-  $("#admin-view").hidden=true; $("#main-view").hidden=false; $("#back-to-files").hidden=true;
-  const mode=state.deploymentMode; const inboundAvailable=mode==="inbound"||mode==="combined"; const outboundAvailable=mode==="outbound"||mode==="combined";
-  $("#files-tab-button").hidden=!inboundAvailable;
-  $("#outbound-tab-button").hidden=!outboundAvailable;
-  if(portal==="green"){
-    $("#space-title").textContent=outboundAvailable&&!inboundAvailable?"我的已放行外发":"我的上传";
-    $("#upload-form").hidden=!inboundAvailable;
-    $("#object-table-title").textContent=inboundAvailable?"我的上传状态":"我的文件";
-  }else if(portal==="red"){
-    $("#space-title").textContent=inboundAvailable?"绿区放行缓冲区":"文件外发";
-    $("#upload-form").hidden=true;
+  const meta=PAGES[page]||PAGES.dashboard;
+  $("#page-eyebrow").textContent=meta.eyebrow; $("#page-title").textContent=meta.title; $("#page-subtitle").textContent=meta.subtitle;
+  await loadPage(page);
+}
+async function loadPage(page){
+  try{
+    if(page==="dashboard"){ renderZoneOverview("#dashboard-zone-rows"); if(state.globalAdmin){ $("#dashboard-admin").hidden=false; await loadAdmin(); } else { $("#dashboard-admin").hidden=true; } }
+    else if(page==="transfer-inbound"){ applyInboundPortalRules(); await loadObjects(); }
+    else if(page==="transfer-outbound"){ applyOutboundPortalRules(); await loadOutbound(); }
+    else if(page==="zones"){ renderZoneOverview("#zone-rows"); renderChannelMatrix(); }
+    else if(ADMIN_PAGES.has(page)){ if(page==="monitor-scanners") void loadClamavDatabase(); await loadAdmin(); }
+  }catch(err){ toast(err.message); }
+}
+document.querySelectorAll(".nav-item").forEach(item=>{ item.onclick=()=>{ void showPage(item.dataset.page); }; });
+$("#page-refresh").onclick=async()=>{ await loadPage(state.page); toast("当前页面已刷新"); };
+
+async function renderConsole(){
+  refreshNav();
+  await showPage("dashboard");
+}
+/* 门户规则：区域决定可见操作，类似防火墙按接口裁剪规则面 */
+function applyInboundPortalRules(){
+  const note=$("#inbound-portal-note");
+  if(portal==="red"){
+    $("#upload-form").hidden=true; note.hidden=false;
+    note.textContent="红区终端不展示上传入口：本页仅列出已放行、供本人下载的传入文件。";
     $("#object-table-title").textContent="可下载文件";
   }else{
-    $("#space-title").textContent="我的文件";
-    $("#upload-form").hidden=!inboundAvailable;
+    note.hidden=true; $("#upload-form").hidden=!inboundAvailable();
+    $("#object-table-title").textContent=inboundAvailable()?"我的上传状态":"我的文件";
+    if(portal==="green"&&!inboundAvailable()) { note.hidden=false; note.textContent="本系统未部署传入工作流，仅显示已放行的外发文件。"; }
   }
-  $("#space-meta").textContent=`${state.user} · 系统模式：${mode==="inbound"?"绿区上传→红区下载":mode==="outbound"?"红区上传→外发审批":"全功能开发模式"} · 每人仅可见自己的文件`;
-  $("#outbound-upload-form").hidden=!(portal==="red"||portal==="combined")||!outboundAvailable;
-  if(inboundAvailable){ activateTab("files"); await loadObjects(); }
-  else{ activateTab("outbound"); await loadOutbound(); }
 }
-function renderAdminDenied(){
-  $("#admin-console").hidden=true;$("#back-to-files").hidden=true;
-  $("#main-view").hidden=true;$("#admin-view").hidden=false;
-  $("#admin-view").replaceChildren();
-  const box=document.createElement("div");box.className="empty card";box.style.marginTop="8vh";
-  const h=document.createElement("h2");h.textContent="无权访问管理后台";
-  const p=document.createElement("p");p.className="subtle";
-  p.textContent=`账号 ${state.user} 不是平台管理员。即将返回个人空间…`;
-  const btn=document.createElement("button");btn.className="primary";btn.textContent="立即返回个人空间";
-  btn.onclick=()=>location.replace("/");
-  box.append(h,p,btn);$("#admin-view").append(box);
-  clearTimeout(window.adminDeniedTimer);
-  window.adminDeniedTimer=setTimeout(()=>location.replace("/"),3000);
+async function applyOutboundPortalRules(){
+  const note=$("#outbound-portal-note");
+  if(portal==="green"){
+    $("#outbound-upload-form").hidden=true; note.hidden=false;
+    note.textContent="绿区终端不展示外发提交入口：本页仅列出已放行至绿区、供本人下载的外发文件。";
+  }else{
+    note.hidden=true; $("#outbound-upload-form").hidden=!outboundAvailable();
+    if(portal==="red"&&!outboundAvailable()) { note.hidden=false; note.textContent="本系统未部署外发工作流，仅显示传入文件状态。"; }
+  }
 }
-function activateTab(name){document.querySelectorAll(".tab").forEach(button=>button.classList.toggle("active",button.dataset.tab===name));document.querySelectorAll(".tab-panel").forEach(panel=>panel.hidden=panel.id!==`tab-${name}`);}
 
-async function openAdmin(){$("#main-view").hidden=true;$("#admin-view").hidden=false;$("#back-to-files").hidden=portal==="admin";await loadAdmin();}
-$("#admin-console").onclick=openAdmin;
-$("#back-to-files").onclick=async()=>{await renderWorkspace();};
-$("#admin-refresh").onclick=async()=>{await loadAdmin();toast("管理员页面已刷新");};
-document.querySelectorAll(".admin-tab").forEach(button=>button.onclick=()=>{document.querySelectorAll(".admin-tab").forEach(tab=>tab.classList.toggle("active",tab===button));document.querySelectorAll(".admin-page").forEach(page=>page.hidden=page.id!==`admin-page-${button.dataset.adminPage}`);});
+/* ---- 区域总览（防火墙接口页风格，数据驱动） ---- */
+function zoneStatus(zone){
+  if(zone.kind==="management") return {label:"管理入口",cls:"status-enabled"};
+  const active=inboundAvailable()||outboundAvailable();
+  return {label:active?"在线":"未部署",cls:active?"status-enabled":"status-disabled"};
+}
+function renderZoneOverview(selector){
+  const rows=$(selector); if(!rows) return; rows.replaceChildren();
+  zoneCatalog.forEach(zone=>{
+    const status=zoneStatus(zone);
+    const item=document.createElement("div"); item.className="zone-brief-item";
+    const name=document.createElement("strong");
+    const chip=document.createElement("span"); chip.className=`zone ${zone.id}`; chip.textContent=zoneNames[zone.id]||zone.id;
+    if(zone.id===currentZone){ const here=document.createElement("em"); here.textContent="当前接入"; here.className="here"; name.append(chip,here); } else name.append(chip);
+    const cap=document.createElement("span");
+    cap.textContent=zone.kind==="management"?"策略配置 / 审批与处置 / 监控与审计":
+      (zone.capabilities||[]).map(c=>capabilityNames[c]||c).join(" / ")||"—";
+    const stateEl=document.createElement("span"); stateEl.className=status.cls; stateEl.textContent=status.label;
+    item.append(name,cap,stateEl); rows.append(item);
+  });
+}
+function renderChannelMatrix(){
+  const rows=$("#channel-rows"); if(!rows) return; rows.replaceChildren();
+  channelCatalog.forEach((channel,index)=>{
+    const enabled=channel.id==="inbound"?inboundAvailable():outboundAvailable();
+    const tr=document.createElement("tr");
+    const src=document.createElement("td"); const srcChip=document.createElement("span"); srcChip.className=`zone ${channel.source}`; srcChip.textContent=zoneNames[channel.source]; src.append(srcChip);
+    const dst=document.createElement("td"); const dstChip=document.createElement("span"); dstChip.className=`zone ${channel.destination}`; dstChip.textContent=zoneNames[channel.destination]; dst.append(dstChip);
+    tr.append(cell(String(index+1)),src,dst,cell(channel.action),cell(channel.approval),cell(channel.id==="inbound"?"绿区上传白名单":"红区外发白名单"),cell(enabled?"放行":"关闭",enabled?"status-enabled":"status-disabled"));
+    rows.append(tr);
+  });
+}
+
+/* ---- 管理员数据加载（分发到各页面容器） ---- */
 async function loadAdmin(){
   try{const [data,config,serviceTokens,humanSessions]=await Promise.all([api("/v1/admin/overview"),api("/v1/admin/config"),api("/v1/admin/service-tokens"),api("/v1/admin/sessions")]);$("#metric-users").textContent=data.counts.users;$("#metric-objects").textContent=data.counts.objects;$("#metric-bytes").textContent=formatSize(data.counts.bytes);$("#metric-storage-available").textContent=formatSize(data.storage?.available_bytes||0);$("#metric-active-uploads").textContent=data.counts.active_uploads||0;$("#metric-staged-bytes").textContent=formatSize(data.counts.staged_bytes||0);$("#metric-scan-jobs").textContent=(data.queue?.queued||0)+(data.queue?.running||0);$("#metric-audit-chain").textContent=`已验证 ${data.audit_chain?.events||0} 条`;
-    $("#config-retention").value=config.retention_hours;$("#config-upload").value=config.max_upload_mb;$("#config-chunk").value=config.multipart_chunk_mb;$("#config-upload-session").value=config.upload_session_hours;$("#config-active-uploads").value=config.max_active_uploads_per_user;$("#config-staged-gb").value=config.max_staged_gb_per_user;$("#config-min-free-gb").value=config.min_free_gb;$("#config-scanners").value=config.scanners;$("#config-clam-host").value=config.clamav_host;$("#config-clam-port").value=config.clamav_port;$("#config-clam-stream").value=config.clamav_stream_max_mb;$("#config-yara").value=config.yara_rules;$("#service-token-hours").max=config.service_token_max_hours;if(Number($("#service-token-hours").value)>config.service_token_max_hours)$("#service-token-hours").value=config.service_token_max_hours;
-    const outboundAvailable=state.deploymentMode==="outbound"||state.deploymentMode==="combined";
-    document.querySelectorAll("[data-outbound-only]").forEach(el=>el.hidden=!outboundAvailable);
-    if(outboundAvailable) try{const policy=await api("/v1/admin/outbound-policy");$("#outbound-enabled").checked=Boolean(policy.enabled);const localOption=$("#outbound-provider").querySelector('option[value="local"]');localOption.disabled=!policy.local_approval_allowed;$("#outbound-provider").value=policy.approval_provider;$("#outbound-approval-hours").value=policy.approval_timeout_hours;$("#outbound-download-hours").value=policy.download_ttl_hours;document.querySelectorAll(".outbound-class").forEach(input=>input.checked=policy.allowed_classifications.includes(input.value));}catch{}
-    try{const network=await api("/v1/admin/network-policy");$("#inbound-cidrs").value=network.inbound_upload_cidrs.join("\n");$("#outbound-cidrs").value=network.outbound_upload_cidrs.join("\n");}catch{}
-    try{const ldap=await api("/v1/admin/ldap-sync");$("#ldap-sync-enabled").checked=Boolean(ldap.enabled);$("#ldap-sync-uri").value=ldap.uri||"";$("#ldap-sync-base").value=ldap.base_dn||"";$("#ldap-sync-bind-dn").value=ldap.bind_dn||"";$("#ldap-sync-password").value="";$("#ldap-sync-password").placeholder=ldap.bind_password_set?"已配置，留空保持不变":"";$("#ldap-sync-filter").value=ldap.user_filter||"";$("#ldap-sync-attr").value=ldap.username_attribute||"";$("#ldap-sync-group").value=ldap.approver_group_dn||"";$("#ldap-sync-deprovision").checked=Boolean(ldap.deprovision_missing);renderLdapSyncStatus(ldap.last_run);}catch{}
+    $("#config-retention").value=config.retention_hours;$("#config-upload").value=config.max_upload_mb;$("#config-chunk").value=config.multipart_chunk_mb;$("#config-upload-session").value=config.upload_session_hours;$("#config-active-uploads").value=config.max_active_uploads_per_user;$("#config-staged-gb").value=config.max_staged_gb_per_user;$("#config-min-free-gb").value=config.min_free_gb;configureScannerSelector(config);configureClamavLimit(config);$("#config-clam-host").value=config.clamav_host;$("#config-clam-port").value=config.clamav_port;$("#config-clam-stream").value=config.clamav_stream_max_mb;$("#config-yara").value=config.yara_rules;$("#service-token-hours").max=config.service_token_max_hours;if(Number($("#service-token-hours").value)>config.service_token_max_hours)$("#service-token-hours").value=config.service_token_max_hours;
+    const outboundOn=outboundAvailable();
+    document.querySelectorAll("[data-outbound-only]").forEach(el=>el.hidden=!outboundOn);
+    let outboundPolicy=null;
+    if(outboundOn) try{outboundPolicy=await api("/v1/admin/outbound-policy");$("#outbound-enabled").checked=Boolean(outboundPolicy.enabled);const localOption=$("#outbound-provider").querySelector('option[value="local"]');localOption.disabled=!outboundPolicy.local_approval_allowed;$("#outbound-provider").value=outboundPolicy.approval_provider;$("#outbound-approval-hours").value=outboundPolicy.approval_timeout_hours;$("#outbound-download-hours").value=outboundPolicy.download_ttl_hours;document.querySelectorAll(".outbound-class").forEach(input=>input.checked=outboundPolicy.allowed_classifications.includes(input.value));}catch{}
+    let networkPolicy=null;
+    try{networkPolicy=await api("/v1/admin/network-policy");$("#inbound-cidrs").value=networkPolicy.inbound_upload_cidrs.join("\n");$("#outbound-cidrs").value=networkPolicy.outbound_upload_cidrs.join("\n");}catch{}
+    renderPolicyRules(outboundPolicy,networkPolicy);
+    try{const ldap=await api("/v1/admin/ldap-sync");$("#ldap-sync-enabled").checked=Boolean(ldap.enabled);$("#ldap-sync-uri").value=ldap.uri||"";$("#ldap-sync-base").value=ldap.base_dn||"";$("#ldap-sync-bind-dn").value=ldap.bind_dn||"";$("#ldap-sync-filter").value=ldap.user_filter||"";$("#ldap-sync-attr").value=ldap.username_attribute||"";$("#ldap-sync-group").value=ldap.approver_group_dn||"";$("#ldap-sync-deprovision").checked=Boolean(ldap.deprovision_missing);const credential=$("#ldap-credential-status");credential.textContent=ldap.legacy_credentials_present?"检测到数据库中仍有旧 Bind 密钥；同步会失败关闭，请按离线迁移步骤清理旧密钥。":ldap.bind_password_set?"受控凭据文件可用。":ldap.credential_file_configured?"已配置凭据文件路径，但文件不可用或权限不符合要求。":"尚未配置受控凭据文件。";renderLdapSyncStatus(ldap.last_run);}catch{}
     const summary=$("#state-summary");summary.replaceChildren();Object.entries(statusNames).forEach(([key,label])=>{const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`入站 · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});Object.entries(outboundStatusNames).forEach(([key,label])=>{const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`外发 · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
     const users=$("#admin-user-rows");users.replaceChildren();data.users.forEach(user=>{const tr=document.createElement("tr");const actions=document.createElement("td");if(user.principal_type==="service"){actions.append(actionButton(user.enabled?"停用":"启用",()=>updateServiceIdentity(user.username,!user.enabled),user.enabled));}else{actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));if(user.username!==state.user){actions.append(actionButton(user.enabled?"停用":"启用",()=>updateUser(user.username,{enabled:!user.enabled}),user.enabled));actions.append(actionButton(user.global_admin?"取消平台管理":"设为平台管理",()=>updateUser(user.username,{global_admin:!user.global_admin})));actions.append(actionButton(user.approver?"取消审批员":"设为审批员",()=>updateApprover(user.username,!user.approver)));}}const roleCell=document.createElement("td");const badges=[];if(user.global_admin)badges.push("平台管理员");if(user.approver)badges.push("审批员");roleCell.textContent=badges.length?badges.join(" · "):"—";tr.append(cell(user.username),cell(user.principal_type==="service"?"服务身份":"人员账号"),cell(user.enabled?"启用":"停用",user.enabled?"status-enabled":"status-disabled"),roleCell,cell(String(user.object_count||0)),actions);users.append(tr);});
     const tokenRows=$("#service-token-rows");tokenRows.replaceChildren();serviceTokens.tokens.forEach(token=>{const tr=document.createElement("tr");const status=token.revoked?"已撤销":token.expires_at<=Date.now()/1000?"已过期":"有效";const actions=document.createElement("td");if(!token.revoked&&token.expires_at>Date.now()/1000)actions.append(actionButton("撤销",()=>revokeServiceToken(token),true));else actions.textContent="—";tr.append(cell(token.label),cell(token.username),cell(`${token.zone} · ${token.permissions.join(", ")}`),cell(new Date(token.expires_at*1000).toLocaleString()),cell(token.last_used_at?new Date(token.last_used_at*1000).toLocaleString():"从未"),cell(status,status==="有效"?"status-enabled":"status-disabled"),actions);tokenRows.append(tr);});
     $("#session-policy-summary").textContent=`绝对 ${Math.floor(humanSessions.absolute_ttl_seconds/60)} 分钟 · 空闲 ${Math.floor(humanSessions.idle_ttl_seconds/60)} 分钟 · 每用户最多 ${humanSessions.max_per_user} 个`;
-    const sessionRows=$("#admin-session-rows");sessionRows.replaceChildren();humanSessions.sessions.forEach(session=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("撤销该用户全部会话",()=>revokeUserSessions(session.username),true));tr.append(cell(session.username),cell(session.auth_backend),cell(session.zone),cell(new Date(session.created_at*1000).toLocaleString()),cell(new Date(session.last_seen_at*1000).toLocaleString()),cell(new Date(session.expires_at*1000).toLocaleString()),actions);sessionRows.append(tr);});
-    const objects=$("#admin-object-rows");objects.replaceChildren();const managedObjects=[...data.objects.map(item=>({...item,direction:"objects"})),...(data.outbound_objects||[]).map(item=>({...item,direction:"outbound"}))];managedObjects.forEach(object=>{const tr=document.createElement("tr");const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${object.state}`;badge.textContent=(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state;status.append(badge);const actions=document.createElement("td");if(object.state==="quarantined")actions.append(actionButton("重新扫描",()=>objectAction(object,"rescan")));if(object.direction==="outbound"&&object.state==="quarantined")actions.append(actionButton("预览",()=>showOutboundPreview(object)));const expirable=object.direction==="outbound"?["pending_scan","quarantined","pending_approval","approval_rejected","released_to_green"]:["released","quarantined","rejected"];if(expirable.includes(object.state))actions.append(actionButton("立即过期",()=>objectAction(object,"expire"),true));if(!actions.childNodes.length)actions.textContent="—";tr.append(cell(object.filename),cell(object.uploader),cell(`${object.direction==="outbound"?"外发":"入站"} · ${object.media_type}`),status,cell(formatSize(object.size)),actions);objects.append(tr);});
+    const sessionRows=$("#admin-session-rows");sessionRows.replaceChildren();humanSessions.sessions.forEach(session=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("撤销该用户全部会话",()=>revokeUserSessions(session.username),true));tr.append(cell(session.username),cell(session.auth_backend),cell(zoneNames[session.zone]||session.zone),cell(new Date(session.created_at*1000).toLocaleString()),cell(new Date(session.last_seen_at*1000).toLocaleString()),cell(new Date(session.expires_at*1000).toLocaleString()),actions);sessionRows.append(tr);});
+    const objects=$("#admin-object-rows");objects.replaceChildren();const managedObjects=[...data.objects.map(item=>({...item,direction:"objects"})),...(data.outbound_objects||[]).map(item=>({...item,direction:"outbound"}))];managedObjects.forEach(object=>{const tr=document.createElement("tr");const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${object.state}`;badge.textContent=(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state;status.append(badge);appendScanReason(status,object);const actions=document.createElement("td");if(object.state==="quarantined")actions.append(actionButton("重新扫描",()=>objectAction(object,"rescan")));if(object.direction==="outbound"&&object.state==="quarantined")actions.append(actionButton("预览",()=>showOutboundPreview(object)));const expirable=object.direction==="outbound"?["pending_scan","quarantined","pending_approval","approval_rejected","released_to_green"]:["released","quarantined","rejected"];if(expirable.includes(object.state))actions.append(actionButton("立即过期",()=>objectAction(object,"expire"),true));if(!actions.childNodes.length)actions.textContent="—";tr.append(cell(object.filename),cell(object.uploader),cell(`${object.direction==="outbound"?"外发":"入站"} · ${object.media_type}`),status,cell(formatSize(object.size)),actions);objects.append(tr);});
     const approvals=$("#admin-approval-rows");approvals.replaceChildren();(data.pending_approvals||[]).forEach(transfer=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("证据",()=>showApprovalEvidence(transfer)));actions.append(actionButton("预览",()=>showOutboundPreview(transfer)));actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));tr.append(cell(transfer.filename),cell(transfer.classification||"—"),cell(transfer.uploader),cell(transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"),actions);approvals.append(tr);});
-    const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(event.outcome),cell(event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));rows.append(tr);});};
+    const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(event.outcome),cell(zoneNames[event.source_zone]||event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));const detail=cell("");detail.append(actionButton("查看原因 / 详情",()=>showAuditDetail(event)));tr.append(detail);rows.append(tr);});};
     renderEvents("#admin-event-rows",data.events||[]);
-    try{const audit=await api("/v1/admin/audit");renderEvents("#admin-audit-rows",audit.events||[]);}catch(err){const rows=$("#admin-audit-rows");rows.replaceChildren();const hint=document.createElement("tr");const td=document.createElement("td");td.colSpan=6;td.textContent=`审计事件加载失败：${err.message}`;hint.append(td);rows.append(hint);}
+    try{const audit=await api("/v1/admin/audit");renderEvents("#admin-audit-rows",audit.events||[]);}catch(err){const rows=$("#admin-audit-rows");rows.replaceChildren();const hint=document.createElement("tr");const td=document.createElement("td");td.colSpan=7;td.textContent=`审计事件加载失败：${err.message}`;hint.append(td);rows.append(hint);}
   }catch(err){toast(err.message);}
 }
+/* 通道规则表（防火墙策略表风格） */
+function renderPolicyRules(outboundPolicy,networkPolicy){
+  const rows=$("#policy-rules-rows"); if(!rows) return; rows.replaceChildren();
+  const cidr=(list)=>Array.isArray(list)&&list.length?list.join(", "):"未配置（拒绝全部来源）";
+  const inboundRow=(()=>{const tr=document.createElement("tr");
+    const src=zoneCell("green");const dst=zoneCell("red");
+    tr.append(cell("1"),src,dst,cell("全部（内容类型必须可识别）"),cell("类型识别 → ClamAV + YARA → 放行/隔离"),cell("—"),cell("—"),cell("扫描放行后长期有效"),cell(cidr(networkPolicy?.inbound_upload_cidrs)),cell(inboundAvailable()?"放行":"关闭",inboundAvailable()?"status-enabled":"status-disabled"));
+    return tr;})();
+  rows.append(inboundRow);
+  if(outboundAvailable()&&outboundPolicy){
+    const tr=document.createElement("tr");
+    const src=zoneCell("red");const dst=zoneCell("green");
+    tr.append(cell("2"),src,dst,cell(outboundPolicy.allowed_classifications.join(", ")||"（空）"),cell("类型识别 → 扫描 → 分类 → 审批"),cell(outboundPolicy.approval_provider==="wecom"?"WeCom 企业微信":"本地审批"),cell(`${outboundPolicy.approval_timeout_hours} 小时`),cell(`${outboundPolicy.download_ttl_hours} 小时`),cell(cidr(networkPolicy?.outbound_upload_cidrs)),cell(outboundPolicy.enabled?"放行":"关闭",outboundPolicy.enabled?"status-enabled":"status-disabled"));
+    rows.append(tr);
+  }
+}
+function zoneCell(zoneId){const td=document.createElement("td");const chip=document.createElement("span");chip.className=`zone ${zoneId}`;chip.textContent=zoneNames[zoneId]||zoneId;td.append(chip);return td;}
 function actionButton(label,handler,danger=false){const button=document.createElement("button");button.type="button";button.className=`secondary small-action${danger?" danger":""}`;button.textContent=label;button.onclick=handler;return button;}
-$("#security-config-form").addEventListener("submit",async event=>{event.preventDefault();try{const result=await api("/v1/admin/config",{method:"PUT",json:{retention_hours:Number($("#config-retention").value),max_upload_mb:Number($("#config-upload").value),multipart_chunk_mb:Number($("#config-chunk").value),upload_session_hours:Number($("#config-upload-session").value),max_active_uploads_per_user:Number($("#config-active-uploads").value),max_staged_gb_per_user:Number($("#config-staged-gb").value),min_free_gb:Number($("#config-min-free-gb").value),scanners:$("#config-scanners").value,clamav_host:$("#config-clam-host").value,clamav_port:Number($("#config-clam-port").value),yara_rules:$("#config-yara").value}});toast(result.restart_required?"生产配置已暂存：数据面已关闭，请完成变更审批、指纹、预检和重启":"安全与传输配置已保存并生效");await loadAdmin();}catch(err){toast(err.message);}});
+let clamavUpdateTimer=null;
+async function loadClamavDatabase(){
+  clearTimeout(clamavUpdateTimer);clamavUpdateTimer=null;
+  try{
+    const data=await api("/v1/admin/clamav");renderClamavDatabase(data);
+    if(data.update?.status==="running")clamavUpdateTimer=setTimeout(()=>{
+      if(!document.hidden&&state.page==="monitor-scanners"&&state.globalAdmin)void loadClamavDatabase();
+    },5000);
+  }catch(err){$("#clamav-update-status").textContent=`查询失败：${err.message}`;$("#clamav-database-update").disabled=true;}
+}
+function renderClamavDatabase(data){
+  const version=data.version||{},update=data.update||{};
+  $("#clamav-database-version").textContent=version.status==="ok"?
+    `扫描引擎：${version.engine_version}；当前已加载病毒库：${version.database_version}；库日期：${version.database_date}`:
+    `版本查询失败：${version.detail||"ClamAV 不可用"}`;
+  const labels={idle:"尚未执行手动更新",running:"正在检查并更新病毒库…",succeeded:"更新检查完成",failed:"更新失败"};
+  const finished=update.finished_at?`；结束时间：${new Date(update.finished_at*1000).toLocaleString()}`:"";
+  $("#clamav-update-status").textContent=update.available?
+    `${labels[update.status]||update.status||"尚未执行手动更新"}${finished}${update.error?`；原因：${update.error}`:""}${update.status==="succeeded"?"；扫描器可能需要短暂时间加载新库，请刷新版本确认。":""}`:
+    `手动更新不可用：${update.error||"未配置病毒库更新服务"}`;
+  $("#clamav-update-log").textContent=update.log||"暂无更新日志";
+  $("#clamav-database-update").disabled=!update.available||update.status==="running";
+  $("#clamav-database-upload").disabled=!update.available||update.status==="running";
+}
+$("#clamav-version-refresh").onclick=()=>loadClamavDatabase();
+$("#clamav-database-update").onclick=async()=>{
+  $("#clamav-database-update").disabled=true;
+  try{renderClamavDatabase(await api("/v1/admin/clamav",{method:"POST",json:{}}));await loadClamavDatabase();}
+  catch(err){$("#clamav-update-status").textContent=`启动更新失败：${err.message}`;$("#clamav-database-update").disabled=false;}
+};
+
+$("#clamav-database-file").onchange=()=>{
+  const file=$("#clamav-database-file").files[0];
+  if(file&&["main.cvd","daily.cvd","bytecode.cvd"].includes(file.name.toLowerCase()))$("#clamav-database-kind").value=file.name.toLowerCase();
+};
+$("#clamav-database-upload-form").onsubmit=async event=>{
+  event.preventDefault();const file=$("#clamav-database-file").files[0];if(!file)return;
+  if(!file.name.toLowerCase().endsWith(".cvd")||file.size>512*1024*1024){$("#clamav-upload-status").textContent="请选择不超过 512 MiB 的官方签名 .cvd 病毒库文件。";return;}
+  const button=$("#clamav-database-upload");button.disabled=true;$("#clamav-upload-status").textContent="正在上传并验证病毒库…";
+  try{
+    const response=await api("/v1/admin/clamav/database",{method:"POST",headers:{"Content-Type":"application/octet-stream","X-Database-Name":$("#clamav-database-kind").value},body:file});
+    renderClamavDatabase(response);$("#clamav-upload-status").textContent="病毒库上传完成，验证与安装结果见更新状态。";
+    await loadClamavDatabase();
+  }catch(err){$("#clamav-upload-status").textContent=`上传更新失败：${err.message}`;await loadClamavDatabase();}
+};
+
+function configureClamavLimit(config){
+  const input=$("#config-clam-max-files");input.disabled=!config.clamav_policy_available;
+  input.value=config.clamav_max_files??"";
+  $("#config-clam-max-files-current").textContent=config.clamav_policy_available?
+    `当前部署配置：${config.clamav_max_files_current}；${config.clamav_restart_required?`待生效：${config.clamav_max_files}。`:""}修改此项需离线应用配置并重启 ClamAV。`:
+    "未提供扫描器配置文件，当前部署不能在此修改文件数上限。";
+}
+
+function configureScannerSelector(config){
+  const select=$("#config-scanners");
+  const production=config.environment==="production";
+  const current=config.scanners.split(",").map(s=>s.trim()).filter(Boolean).sort().join(",");
+  for(const option of select.options){
+    const names=option.value.split(",");
+    option.disabled=production&&(names.includes("mock")||!names.includes("clamav"));
+    option.hidden=option.disabled;
+    if(names.sort().join(",")===current)select.value=option.value;
+  }
+}
+
+$("#security-config-form").addEventListener("submit",async event=>{event.preventDefault();try{const result=await api("/v1/admin/config",{method:"PUT",json:{retention_hours:Number($("#config-retention").value),max_upload_mb:Number($("#config-upload").value),multipart_chunk_mb:Number($("#config-chunk").value),upload_session_hours:Number($("#config-upload-session").value),max_active_uploads_per_user:Number($("#config-active-uploads").value),max_staged_gb_per_user:Number($("#config-staged-gb").value),min_free_gb:Number($("#config-min-free-gb").value),scanners:$("#config-scanners").value,...(!$("#config-clam-max-files").disabled?{clamav_max_files:Number($("#config-clam-max-files").value)}:{}),clamav_host:$("#config-clam-host").value,clamav_port:Number($("#config-clam-port").value),yara_rules:$("#config-yara").value}});const message=result.clamav_restart_required?
+  "文件数上限已保存为待生效；需停机执行 fingerprint（应用上限）、preflight，再启动。此项需要重启 ClamAV。" :
+  result.restart_required?"生产配置已暂存，数据面已关闭；需停机完成指纹、预检并启动。未修改 ClamAV 文件数上限。":"应用配置已保存并生效；ClamAV 文件数上限未变更。";
+  $("#security-config-status").textContent=message;toast(message);await loadAdmin();}catch(err){toast(err.message);}});
 $("#admin-user-form").addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/users",{method:"POST",json:{username:$("#admin-new-user").value,password:$("#admin-new-password").value,global_admin:$("#admin-new-global").checked}});event.target.reset();toast("本地账号已创建");await loadAdmin();}catch(err){toast(err.message);}});
 $("#service-identity-form").addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/service-identities",{method:"POST",json:{username:$("#service-identity-user").value}});event.target.reset();toast("非交互服务身份已创建");await loadAdmin();}catch(err){toast(err.message);}});
 async function updateServiceIdentity(username,enabled){try{await api(`/v1/admin/service-identities/${encodeURIComponent(username)}`,{method:"PUT",json:{enabled}});toast("服务身份状态已更新");await loadAdmin();}catch(err){toast(err.message);}}
@@ -180,9 +425,9 @@ $("#service-token-form").addEventListener("submit",async event=>{event.preventDe
 async function revokeServiceToken(token){if(!window.confirm(`撤销服务令牌“${token.label}”？`))return;try{await api(`/v1/admin/service-tokens/${token.id}`,{method:"DELETE"});toast("服务令牌已撤销");await loadAdmin();}catch(err){toast(err.message);}}
 async function resetUserPassword(username){const password=window.prompt(`为 ${username} 设置新密码（至少 8 位）`);if(!password)return;try{await api(`/v1/admin/users/${encodeURIComponent(username)}`,{method:"PUT",json:{password}});toast("密码已重置");}catch(err){toast(err.message);}}
 async function updateUser(username,changes){try{await api(`/v1/admin/users/${encodeURIComponent(username)}`,{method:"PUT",json:changes});toast("账号配置已更新");await loadAdmin();}catch(err){toast(err.message);}}
-async function updateApprover(username,approver){try{await api(`/v1/admin/users/${encodeURIComponent(username)}/approver`,{method:"PUT",json:{approver}});toast(approver?"已授予平台审批员身份":"已取消审批员身份");await loadAdmin();}catch(err){toast(err.message);}}
-$("#outbound-policy-form").addEventListener("submit",async event=>{event.preventDefault();const allowed=[...document.querySelectorAll(".outbound-class:checked")].map(input=>input.value);try{await api("/v1/admin/outbound-policy",{method:"PUT",json:{enabled:$("#outbound-enabled").checked,approval_provider:$("#outbound-provider").value,approval_timeout_hours:Number($("#outbound-approval-hours").value),download_ttl_hours:Number($("#outbound-download-hours").value),allowed_classifications:allowed}});toast("全局外发策略已保存");}catch(err){toast(err.message);}});
-$("#network-policy-form").addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/network-policy",{method:"PUT",json:{inbound_upload_cidrs:cidrLines("#inbound-cidrs"),outbound_upload_cidrs:cidrLines("#outbound-cidrs")}});toast("全局上传来源 IP 策略已保存");}catch(err){toast(err.message);}});
+async function updateApprover(username,approver){try{await api(`/v1/admin/users/${encodeURIComponent(username)}/approver`,{method:"PUT",json:{approver}});toast(approver?"已授予平台审批员身份":"已取消平台审批员身份");await loadAdmin();}catch(err){toast(err.message);}}
+$("#outbound-policy-form").addEventListener("submit",async event=>{event.preventDefault();const allowed=[...document.querySelectorAll(".outbound-class:checked")].map(input=>input.value);try{await api("/v1/admin/outbound-policy",{method:"PUT",json:{enabled:$("#outbound-enabled").checked,approval_provider:$("#outbound-provider").value,approval_timeout_hours:Number($("#outbound-approval-hours").value),download_ttl_hours:Number($("#outbound-download-hours").value),allowed_classifications:allowed}});toast("外发通道策略已保存");await loadAdmin();}catch(err){toast(err.message);}});
+$("#network-policy-form").addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/network-policy",{method:"PUT",json:{inbound_upload_cidrs:cidrLines("#inbound-cidrs"),outbound_upload_cidrs:cidrLines("#outbound-cidrs")}});toast("来源 IP 策略已保存");await loadAdmin();}catch(err){toast(err.message);}});
 function renderLdapSyncStatus(lastRun){
   const box=$("#ldap-sync-status");
   if(!lastRun){box.hidden=true;return;}
@@ -197,9 +442,7 @@ $("#ldap-sync-form").addEventListener("submit",async event=>{event.preventDefaul
     bind_dn:$("#ldap-sync-bind-dn").value.trim(),user_filter:$("#ldap-sync-filter").value.trim(),
     username_attribute:$("#ldap-sync-attr").value.trim(),approver_group_dn:$("#ldap-sync-group").value.trim(),
     deprovision_missing:$("#ldap-sync-deprovision").checked};
-  if($("#ldap-sync-password").value)body.bind_password=$("#ldap-sync-password").value;
   const result=await api("/v1/admin/ldap-sync",{method:"PUT",json:body});
-  $("#ldap-sync-password").value="";$("#ldap-sync-password").placeholder=result.bind_password_set?"已配置，留空保持不变":"";
   toast(result.production_staged?"LDAP 同步配置已保存（生产环境：已触发配置指纹漂移，需按变更流程完成指纹与重启）":"LDAP 同步配置已保存");
 }catch(err){toast(err.message);}});
 $("#ldap-sync-run").addEventListener("click",async event=>{event.preventDefault();const button=event.target;button.disabled=true;
@@ -213,14 +456,42 @@ function cidrLines(selector){return $(selector).value.split(/[\n,]/).map(value=>
 async function revokeUserSessions(username){if(!window.confirm(`撤销 ${username} 的全部人工会话？该用户必须重新登录。`))return;try{await api(`/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,{method:"POST",json:{confirmation:username}});if(username===state.user){sessionStorage.removeItem("sfss_token");state.token="";showLogin();return;}toast("该用户的人工会话已全部撤销");await loadAdmin();}catch(err){toast(err.message);}}
 $("#revoke-all-sessions").onclick=async()=>{const phrase=window.prompt("紧急操作会让所有人员立即重新登录。请输入：REVOKE ALL HUMAN SESSIONS");if(phrase!=="REVOKE ALL HUMAN SESSIONS")return;try{await api("/v1/admin/sessions/revoke-all",{method:"POST",json:{confirmation:phrase}});sessionStorage.removeItem("sfss_token");state.token="";showLogin();}catch(err){toast(err.message);}};
 async function objectAction(object,action){if(action==="expire"&&!window.confirm(`让文件“${object.filename}”立即过期？`))return;try{await api(`/v1/admin/${object.direction||"objects"}/${object.id}/${action}`,{method:"POST"});toast(action==="rescan"?"重新扫描已提交":"对象已过期");await loadAdmin();}catch(err){toast(err.message);}}
-async function decideOutboundTransfer(transfer,approved){const comment=window.prompt(approved?"审批意见（批准）":"拒绝原因",approved?"同意外发":"不符合外发策略");if(comment===null)return;try{await api(`/v1/outbound/${transfer.id}/decision`,{method:"POST",json:{approved,comment}});toast(approved?"外发已批准并放行至绿区":"外发已拒绝");const inAdmin=!$("#admin-view").hidden;inAdmin?await loadAdmin():await loadOutbound();}catch(err){toast(err.message);}}
+async function decideOutboundTransfer(transfer,approved){const comment=window.prompt(approved?"审批意见（批准）":"拒绝原因",approved?"同意外发":"不符合外发策略");if(comment===null)return;try{await api(`/v1/outbound/${transfer.id}/decision`,{method:"POST",json:{approved,comment}});toast(approved?"外发已批准并放行至绿区":"外发已拒绝");await loadOutbound();if(state.globalAdmin)await loadAdmin();}catch(err){toast(err.message);}}
 
-const scannerNames={clamav:"ClamAV 病毒扫描",mock:"开发模拟扫描器",yara:"YARA 规则","builtin-semiconductor":"内容分类器",integrity:"完整性校验","post-scan-integrity":"扫描后完整性",pipeline:"扫描管线","runtime-policy":"运行时策略",classifier:"内容分类"};
+const scannerNames={clamav:"ClamAV 病毒扫描",mock:"开发模拟扫描器",yara:"YARA 规则","builtin-semiconductor":"内容分类器",integrity:"完整性校验","post-scan-integrity":"扫描后完整性",pipeline:"扫描管线","runtime-policy":"运行时策略",classifier:"内容分类","type-policy":"文件类型策略","classification-policy":"分类策略",maintenance:"扫描时限",startup:"服务重启"};
 function formatScanDetail(raw){
   let results=[];try{results=typeof raw==="string"?JSON.parse(raw):(raw||[])}catch{return String(raw||"—")}
-  if(!results.length)return "暂无扫描记录";
-  return results.map(r=>`${scannerNames[r.scanner]||r.scanner}：${r.status==="clean"?"通过":r.status==="infected"?"检出威胁":r.status}${r.detail?`（${r.detail}）`:""}`).join("\n");
+  if(!Array.isArray(results)||!results.length)return "暂无扫描记录";
+  results=results.filter(r=>r&&typeof r==="object");
+  return results.map(r=>`${scannerNames[r.scanner]||r.scanner}：${r.status==="clean"?"通过":r.status==="infected"?"命中拦截规则":r.status==="error"?"扫描或策略异常":r.status}${r.detail?`（${r.detail}）`:""}`).join("\n");
 }
+function scanReason(object){
+  let details=[];try{details=typeof object.scan_detail==="string"?JSON.parse(object.scan_detail):(object.scan_detail||[])}catch{}
+  if(!Array.isArray(details))details=[];
+  details=details.filter(r=>r&&typeof r==="object"&&r.status!=="clean");
+  // Older records did not persist the type-policy verdict.
+  if(object.type_conflict&&!details.some(r=>r.scanner==="type-policy"))details.push({scanner:"type-policy",status:"error",detail:"文件扩展名与实际内容类型不一致"});
+  if(object.direction!=="outbound"&&object.type_known===0&&!details.some(r=>r.scanner==="type-policy"))details.push({scanner:"type-policy",status:"error",detail:"无法识别文件内容类型"});
+  return details.length?formatScanDetail(details):"未记录明确原因，请查看扫描详情或联系管理员";
+}
+function appendScanReason(cell,object){
+  if(["pending_scan","scanning"].includes(object.state))return;
+  const blocked=["quarantined","rejected"].includes(object.state);
+  if(blocked){
+    const reason=document.createElement("div");reason.className="scan-reason";reason.textContent=scanReason(object);cell.append(reason);
+  }
+  cell.append(actionButton("扫描详情",()=>openEvidenceDialog("文件扫描详情",[
+    `文件：${object.filename}`,`对象：${object.id}`,`状态：${(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state}`,
+    `更新时间：${new Date(object.updated_at*1000).toLocaleString()}`,blocked?scanReason(object):"",formatScanDetail(object.scan_detail)
+  ])));
+}
+function showAuditDetail(event){
+  let detail=event.details;try{if(typeof detail==="string")detail=JSON.parse(detail)}catch{}
+  const results=detail&&typeof detail==="object"?(detail.scan_detail||detail.results):null;
+  openEvidenceDialog("审计事件详情",[`对象：${event.object_id||"—"}`,`动作：${event.action}`,`结果：${event.outcome}`,
+    results?formatScanDetail(results):"",typeof detail==="string"?detail:JSON.stringify(detail||{},null,2)]);
+}
+
 function openEvidenceDialog(title,lines,previewText){
   document.querySelectorAll("dialog.report-dialog").forEach(existing=>existing.remove());
   const dialog=document.createElement("dialog");dialog.className="report-dialog";
@@ -284,16 +555,22 @@ async function multipartUpload(file,direction,progress,purpose){
   const record=await api(`/v1/uploads/${session.id}/complete`,{method:"POST",headers:zoneHeaders});localStorage.removeItem(key);return record;
 }
 function uploadProgress(button,prefix){return(done,total)=>{const percent=Math.floor(done*100/total);button.textContent=`${prefix} ${percent}%`;};}
-$("#upload-form").addEventListener("submit",async event=>{event.preventDefault();const file=$("#file-input").files[0];if(!file)return;const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{toast("正在分片上传至隔离区…");await multipartUpload(file,"inbound",uploadProgress(button,"上传中"));event.target.reset();toast("上传完成，扫描任务已提交");await loadObjects();}catch(err){toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并扫描";}});
-$("#outbound-upload-form").addEventListener("submit",async event=>{event.preventDefault();const file=$("#outbound-file").files[0];if(!file)return;const purpose=($("#outbound-purpose").value||"").trim();if(!purpose){toast("请填写外发用途，审批员将据此判断");return;}const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{toast("正在从红区分片上传…");await multipartUpload(file,"outbound",uploadProgress(button,"上传中"),purpose);event.target.reset();toast("外发申请已提交");await loadOutbound();}catch(err){toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并发起审批";}});
+$("#upload-form").addEventListener("submit",async event=>{event.preventDefault();const file=$("#file-input").files[0];if(!file)return;const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{$("#upload-result").textContent="正在上传…";toast("正在分片上传至隔离区…");await multipartUpload(file,"inbound",uploadProgress(button,"上传中"));event.target.reset();$("#upload-result").textContent="上传完成，扫描任务已提交。结果和原因会显示在下方文件列表。";toast("上传完成，扫描任务已提交");await loadObjects();}catch(err){$("#upload-result").textContent=`上传失败：${err.message}。可重新选择同一文件继续。`;toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并扫描";}});
+$("#outbound-upload-form").addEventListener("submit",async event=>{event.preventDefault();const file=$("#outbound-file").files[0];if(!file)return;const purpose=($("#outbound-purpose").value||"").trim();if(!purpose){toast("请填写外发用途，审批员将据此判断");return;}const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{$("#outbound-upload-result").textContent="正在上传…";toast("正在从红区分片上传…");await multipartUpload(file,"outbound",uploadProgress(button,"上传中"),purpose);event.target.reset();$("#outbound-upload-result").textContent="外发申请已提交，结果和原因会显示在下方列表。";toast("外发申请已提交");await loadOutbound();}catch(err){$("#outbound-upload-result").textContent=`上传失败：${err.message}。可重新选择同一文件继续。`;toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并发起审批";}});
 
-async function loadOutbound(){
-  try{const data=await api("/v1/outbound");const rows=$("#outbound-rows");rows.replaceChildren();
+async function loadOutbound(append=false){
+  if(state.outboundLoading){if(!append)state.outboundRefreshPending=true;return;}
+  const cursor=append?state.outboundCursor:null;
+  if(append&&!cursor)return;
+  state.outboundLoading=true;
+  const generation=state.sessionGeneration;
+  try{if(!append){state.outboundCursor=null;state.outboundCount=0;$("#outbound-rows").replaceChildren();}const query=new URLSearchParams({limit:"100"});if(cursor)query.set("cursor",cursor);const data=await api(`/v1/outbound?${query}`);const rows=$("#outbound-rows");
+  if(generation!==state.sessionGeneration)return;
   data.transfers.filter(transfer=>portal!=="green"||transfer.state==="released_to_green").forEach(transfer=>{
     const tr=document.createElement("tr");const file=document.createElement("td");file.className="file-cell";
     const strong=document.createElement("strong");strong.textContent=transfer.filename;
     const small=document.createElement("small");small.textContent=transfer.sha256.slice(0,12)+"…";file.append(strong,small);
-    const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${transfer.state}`;badge.textContent=outboundStatusNames[transfer.state]||transfer.state;status.append(badge);
+    const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${transfer.state}`;badge.textContent=outboundStatusNames[transfer.state]||transfer.state;status.append(badge);appendScanReason(status,{...transfer,direction:"outbound"});
     const actions=document.createElement("td");
     const canDecide=(portal==="combined"||portal==="admin")&&transfer.state==="pending_approval"&&(state.approver||state.globalAdmin);
     if(canDecide){actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));}
@@ -301,27 +578,37 @@ async function loadOutbound(){
     if(!actions.childNodes.length)actions.textContent="—";
     const expiry=transfer.download_expires_at||transfer.approval_expires_at;
     tr.append(file,cell(transfer.classification||"—"),status,cell(transfer.uploader),cell(transfer.approval_actor||"—"),cell(expiry?new Date(expiry*1000).toLocaleString():"—"),actions);rows.append(tr);});
-  }catch(err){toast(err.message);}
+  state.outboundCount+=data.transfers.length;state.outboundCursor=data.next_cursor||null;$("#outbound-page-status").textContent=`已显示 ${state.outboundCount} 条`;$("#outbound-load-more").hidden=!state.outboundCursor;
+  }catch(err){toast(err.message);}finally{state.outboundLoading=false;if(state.outboundRefreshPending){state.outboundRefreshPending=false;void loadOutbound();}}
 }
-$("#outbound-refresh").onclick=loadOutbound;
+$("#outbound-load-more").onclick=()=>loadOutbound(true);
 
 function formatSize(bytes){if(bytes<1024)return `${bytes} B`;if(bytes<1048576)return `${(bytes/1024).toFixed(1)} KB`;return `${(bytes/1048576).toFixed(1)} MB`;}
 function cell(text,className){const td=document.createElement("td");td.textContent=text;if(className)td.className=className;return td;}
-async function loadObjects(){ try{const data=await api("/v1/objects");const visible=data.objects.filter(obj=>portal!=="red"||obj.state==="released");$("#object-count").textContent=`${visible.length} 个对象`;const rows=$("#object-rows");rows.replaceChildren();visible.forEach(obj=>{const tr=document.createElement("tr");const fileTd=document.createElement("td");fileTd.className="file-cell";const strong=document.createElement("strong");strong.textContent=obj.filename;const small=document.createElement("small");small.textContent=new Date(obj.created_at*1000).toLocaleString();fileTd.append(strong,small);tr.append(fileTd,cell(obj.media_type),cell(obj.sha256.slice(0,12)+"…","hash"));const statusTd=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${obj.state}`;badge.textContent=statusNames[obj.state]||obj.state;statusTd.append(badge);tr.append(statusTd,cell(formatSize(obj.size)));const action=document.createElement("td");if(portal!=="green"&&obj.state==="released"){const button=document.createElement("button");button.className="secondary download";button.textContent="红区下载";button.onclick=()=>downloadObject(obj);action.append(button);}else action.textContent="—";tr.append(action);rows.append(tr);});}catch(err){toast(err.message);} }
+async function loadObjects(append=false){ if(state.objectLoading){if(!append)state.objectRefreshPending=true;return;}const cursor=append?state.objectCursor:null;if(append&&!cursor)return;state.objectLoading=true;const generation=state.sessionGeneration;try{if(!append){state.objectCursor=null;state.objectCount=0;$("#object-rows").replaceChildren();}const query=new URLSearchParams({limit:"100"});if(cursor)query.set("cursor",cursor);const data=await api(`/v1/objects?${query}`);if(generation!==state.sessionGeneration)return;const visible=data.objects.filter(obj=>portal!=="red"||obj.state==="released");state.objectCount+=visible.length;$("#object-count").textContent=`${state.objectCount} 个对象`;$("#object-page-status").textContent=`已显示 ${state.objectCount} 个`;state.objectCursor=data.next_cursor||null;$("#objects-load-more").hidden=!state.objectCursor;const rows=$("#object-rows");visible.forEach(obj=>{const tr=document.createElement("tr");const fileTd=document.createElement("td");fileTd.className="file-cell";const strong=document.createElement("strong");strong.textContent=obj.filename;const small=document.createElement("small");small.textContent=new Date(obj.created_at*1000).toLocaleString();fileTd.append(strong,small);tr.append(fileTd,cell(obj.media_type),cell(obj.sha256.slice(0,12)+"…","hash"));const statusTd=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${obj.state}`;badge.textContent=statusNames[obj.state]||obj.state;statusTd.append(badge);appendScanReason(statusTd,obj);tr.append(statusTd,cell(formatSize(obj.size)));const action=document.createElement("td");if(portal!=="green"&&obj.state==="released"){const button=document.createElement("button");button.className="secondary download";button.textContent="红区下载";button.onclick=()=>downloadObject(obj);action.append(button);}else action.textContent="—";tr.append(action);rows.append(tr);});}catch(err){toast(err.message);}finally{state.objectLoading=false;if(state.objectRefreshPending){state.objectRefreshPending=false;void loadObjects();}}}
+$("#objects-load-more").onclick=()=>loadObjects(true);
 async function downloadObject(obj){try{await downloadFile(`/v1/objects/${obj.id}/download`,obj,"red");toast("红区下载完成");}catch(err){if(err.name!=="AbortError")toast(err.message);}}
 async function downloadOutbound(transfer){try{await downloadFile(`/v1/outbound/${transfer.id}/download`,transfer,"green");toast("绿区下载完成");}catch(err){if(err.name!=="AbortError")toast(err.message);}}
-
-document.querySelectorAll(".tab").forEach(button=>button.onclick=async()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("active",b===button));document.querySelectorAll(".tab-panel").forEach(panel=>panel.hidden=panel.id!==`tab-${button.dataset.tab}`);if(button.dataset.tab==="outbound")await loadOutbound();if(button.dataset.tab==="files")await loadObjects();});
-$("#refresh").onclick=async()=>{if(!$("#tab-outbound").hidden)await loadOutbound();else await loadObjects();toast("状态已刷新");};
 
 (async()=>{
   // 恢复会话:若 sessionStorage 里的会话属于其他门户,自动跳转过去而不是报错
   if(state.token){
     const entrance=await findSessionEntrance();
     if(entrance && entrance!=="development" && portal!=="combined" && entrance!==portal){
-      toast(`当前会话属于${entrance==="admin"?"管理后台":entrance+"门户"},正在跳转`);
+      toast(`当前会话属于${entrance==="admin"?"管理员后台":zoneNames[entrance]+"门户"},正在跳转`);
       location.replace(entrance==="admin"?"/admin":`/${entrance}`); return;
     }
   }
-  try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";showApp();await loadHealth();await renderWorkspace();}catch{showLogin();}
+  try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";applyServerZones(me.zones);showApp();await loadHealth();await renderConsole();}catch{showLogin();}
 })();
+
+// Refresh the visible page while visible so asynchronous scan verdicts appear after upload.
+setInterval(()=>{
+  if(document.hidden||(!state.token&&!state.cookieSession))return;
+  if(state.page==="transfer-inbound"&&state.objectCount<=100)void loadObjects();
+  if(state.page==="transfer-outbound"&&state.outboundCount<=100)void loadOutbound();
+},300000);
+
+document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden&&state.page==="monitor-scanners"&&state.globalAdmin)void loadClamavDatabase();
+});

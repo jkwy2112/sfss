@@ -12,11 +12,12 @@ from dataclasses import replace
 from types import MethodType
 from unittest.mock import patch
 
-from sfss.auth import LocalAuthenticator
+from sfss.auth import LocalAuthenticator, ServiceTokens
 from sfss.approvals import relay_signature
 from sfss.config import Settings
 from sfss.db import Store
 from sfss.jobs import InlineJobQueue
+from sfss.pagination import encode_cursor
 from sfss.scanners import MockScanner
 from sfss.server import ThreadingUnixHTTPServer, make_handler, prepare_unix_socket, shutdown_handler
 from sfss.service import SFSSService
@@ -264,6 +265,16 @@ class HttpTest(unittest.TestCase):
                 status, _, script = self.request("GET", "/app.js")
                 self.assertEqual(200, status); self.assertIn(title.encode(), script)
 
+    def test_brand_assets_are_served_and_traversal_is_rejected(self):
+        status, headers, body = self.request("GET", "/assets/logo-horizontal-white.png")
+        self.assertEqual(200, status)
+        self.assertEqual("image/png", headers["Content-Type"])
+        self.assertTrue(body.startswith(b"\x89PNG"))
+        for path in ("/assets/../server.py", "/assets/logo%2e%2e%2f.py", "/assets/missing.png",
+                     "/assets/notes.txt", "/assets/sub/dir/logo.png"):
+            status, _, _ = self.request("GET", path, headers={"Authorization": "Bearer a"})
+            self.assertEqual(404, status, path)
+
     def test_range_request_rejects_invalid_offset(self):
         body = b"range content"
         status, _, payload = self.request("POST", "/v1/objects", body, {
@@ -446,7 +457,47 @@ class HttpTest(unittest.TestCase):
         })
         self.assertEqual(401, status)
 
+    def test_clamav_management_permissions_and_unavailable_updater(self):
+        body = json.dumps({"username":"admin", "password":"admin123"}).encode()
+        status, _, payload = self.request("POST", "/v1/auth/login", body,
+            {"Content-Type":"application/json", "Content-Length":str(len(body))})
+        token = json.loads(payload)["token"]
+        admin_headers = {"Authorization":f"Bearer {token}"}
+        with patch("sfss.signature_updater.request", side_effect=OSError("socket missing")) as updater:
+            status, _, _ = self.request("GET", "/v1/admin/clamav", headers={"Authorization":"Bearer a"})
+            self.assertEqual(403, status)
+            status, _, _ = self.request("POST", "/v1/admin/clamav", headers=admin_headers)
+            self.assertEqual(403, status)
+            updater.assert_not_called()
+            with patch("sfss.server.socket.create_connection") as connect:
+                scanner = connect.return_value.__enter__.return_value
+                scanner.recv.side_effect = [b"ClamAV 1.5.4/", b"28087/Sun Aug  9 06:24:56 2026\n"]
+                status, _, payload = self.request("GET", "/v1/admin/clamav", headers=admin_headers)
+            self.assertEqual(200, status)
+            result = json.loads(payload)
+            self.assertFalse(result["update"]["available"])
+            self.assertEqual("28087", result["version"]["database_version"])
+            status, _, _ = self.request("POST", "/v1/admin/clamav", headers={**admin_headers,"X-SFSS-CSRF":"1"})
+            self.assertEqual(503, status)
+
+    def test_offline_database_upload_is_admin_csrf_and_size_guarded(self):
+        body=json.dumps({"username":"admin","password":"admin123"}).encode()
+        _,_,payload=self.request("POST","/v1/auth/login",body,{"Content-Type":"application/json","Content-Length":str(len(body))})
+        headers={"Authorization":"Bearer "+json.loads(payload)["token"],"X-Database-Name":"bytecode.cvd","Content-Length":"512"}
+        with patch("sfss.signature_updater.upload",return_value={"accepted":True,"update":{"job_id":"test-job","sha256":"abc","status":"running"}}) as upload:
+            self.assertEqual(403,self.request("POST","/v1/admin/clamav/database",b"x"*512,headers)[0])
+            upload.assert_not_called()
+            safe={**headers,"X-SFSS-CSRF":"1"}
+            self.assertEqual(400,self.request("POST","/v1/admin/clamav/database",headers={**safe,"X-Database-Name":"../daily.cvd"})[0])
+            self.assertEqual(413,self.request("POST","/v1/admin/clamav/database",headers={**safe,"Content-Length":str(513*1024*1024)})[0])
+            upload.assert_not_called()
+            status,_,payload=self.request("POST","/v1/admin/clamav/database",b"x"*512,safe)
+            self.assertEqual(202,status)
+            self.assertEqual("test-job",json.loads(payload)["update"]["job_id"])
+            self.assertEqual(("bytecode.cvd",512),upload.call_args.args[1:])
+
     def test_admin_overview_is_global_admin_only(self):
+        quarantined = self.service.upload("unknown.bin", io.BytesIO(b"\x00\x01\x02\x03"), 4, "alice")
         body = json.dumps({"username": "admin", "password": "admin123"}).encode()
         status, _, payload = self.request("POST", "/v1/auth/login", body, {
             "Content-Type": "application/json", "Content-Length": str(len(body)),
@@ -456,6 +507,10 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(200, status)
         overview = json.loads(payload)
         self.assertGreaterEqual(overview["counts"]["users"], 3)
+        row = next(item for item in overview["objects"] if item["id"] == quarantined["id"])
+        self.assertEqual(quarantined["scan_detail"], row["scan_detail"])
+        self.assertEqual(0, row["type_known"])
+        self.assertIn("updated_at", row)
         status, _, _ = self.request("GET", "/v1/admin/overview", headers={"Authorization": "Bearer a"})
         self.assertEqual(403, status)
         status, _, _ = self.request("GET", "/v1/admin/sessions", headers={"Authorization": "Bearer a"})
@@ -468,6 +523,29 @@ class HttpTest(unittest.TestCase):
         })
         self.assertEqual(200, status)
         return json.loads(payload)["token"]
+
+    def test_clamav_max_files_reports_current_and_stages_valid_change(self):
+        with tempfile.TemporaryDirectory() as root:
+            policy=Path(root)/"clamd.conf";policy.write_text("MaxFiles 10000\n")
+            original=self.service.settings
+            self.service.settings=replace(original,clamav_config_file=str(policy))
+            try:
+                token=self.admin_token();headers={"Authorization":"Bearer "+token}
+                status,_,payload=self.request("GET","/v1/admin/config",headers=headers)
+                self.assertEqual(10000,json.loads(payload)["clamav_max_files_current"])
+                values={"retention_hours":24,"max_upload_mb":8,"min_free_gb":2,"scanners":"mock","clamav_host":"127.0.0.1","clamav_port":3310,"yara_rules":"","clamav_max_files":50000}
+                for invalid in (0,-1,200001,True,1.5):
+                    body=json.dumps({**values,"clamav_max_files":invalid}).encode()
+                    self.assertEqual(400,self.request("PUT","/v1/admin/config",body,{**headers,"Content-Length":str(len(body))})[0])
+                self.assertEqual("",self.service.store.get_config("clamav_max_files",""))
+                body=json.dumps(values).encode()
+                status,_,payload=self.request("PUT","/v1/admin/config",body,{**headers,"Content-Length":str(len(body))})
+                self.assertEqual(200,status);self.assertTrue(json.loads(payload)["clamav_restart_required"])
+                self.assertEqual("MaxFiles 10000\n",policy.read_text())
+                _,_,payload=self.request("GET","/v1/admin/config",headers=headers);config=json.loads(payload)
+                self.assertEqual(10000,config["clamav_max_files_current"]);self.assertEqual(50000,config["clamav_max_files"])
+                self.assertTrue(config["clamav_restart_required"])
+            finally:self.service.settings=original
 
     def test_admin_can_persist_policy_and_manage_local_user(self):
         token = self.admin_token()
@@ -779,6 +857,125 @@ class HttpTest(unittest.TestCase):
         self.assertIn(transfer["id"],
                       [row["id"] for row in json.loads(payload)["transfers"]])  # approver sees all
 
+    def test_outbound_metadata_lookup_enforces_personal_and_management_visibility(self):
+        own = self.service.upload_outbound("alice.txt", io.BytesIO(b"alice"), 5, "alice")
+        other = self.service.upload_outbound("reader.txt", io.BytesIO(b"reader"), 6, "reader")
+        status, _, payload = self.request("GET", f"/v1/outbound/{own['id']}", headers={
+            "Authorization":"Bearer a", "X-SFSS-Zone":"red"})
+        self.assertEqual(200, status)
+        self.assertEqual(own["id"], json.loads(payload)["id"])
+        self.assertEqual(404, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            "Authorization":"Bearer a", "X-SFSS-Zone":"red"})[0])
+        self.assertEqual(404, self.request("GET", f"/v1/outbound/{own['id']}", headers={
+            "Authorization":"Bearer a", "X-SFSS-Zone":"green"})[0])
+        self.service.decide_outbound(own["id"], True, "approved", "approver")
+        self.service.decide_outbound(other["id"], True, "approved", "approver")
+        self.assertEqual(200, self.request("GET", f"/v1/outbound/{own['id']}", headers={
+            "Authorization":"Bearer a", "X-SFSS-Zone":"green"})[0])
+        self.assertEqual(404, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            "Authorization":"Bearer a", "X-SFSS-Zone":"green"})[0])
+        self.assertEqual(200, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            "Authorization":"Bearer p", "X-SFSS-Gateway-Role":"admin"})[0])
+        self.assertEqual(403, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            "Authorization":"Bearer r", "X-SFSS-Gateway-Role":"admin"})[0])
+
+    def test_outbound_metadata_management_route_obeys_admin_source_network_policy(self):
+        other = self.service.upload_outbound("reader.txt", io.BytesIO(b"reader"), 6, "reader")
+        self.service.settings = replace(
+            self.service.settings, require_trusted_proxy=True,
+            trusted_zone_proxy_cidrs="127.0.0.1/32", admin_source_cidrs="10.0.0.0/8")
+        common = {"Authorization":"Bearer p", "X-SFSS-Gateway-Role":"admin"}
+        self.assertEqual(403, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            **common, "X-Forwarded-For":"192.168.1.2"})[0])
+        self.assertEqual(200, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            **common, "X-Forwarded-For":"10.23.1.2"})[0])
+        self.assertEqual(403, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            "Authorization":"Bearer a", "X-SFSS-Gateway-Role":"admin",
+            "X-Forwarded-For":"10.23.1.2"})[0])
+
+    def test_outbound_metadata_service_token_keeps_zone_permission_and_owner_scope(self):
+        self.service.store.execute(
+            "INSERT INTO users(username,principal_type) VALUES('outbound-agent','service')")
+        token, _ = ServiceTokens(self.service.store).issue(
+            label="red agent", username="outbound-agent", zone="red",
+            permissions=["outbound_upload"], expires_at=9999999999, created_by="admin")
+        own = self.service.upload_outbound("agent.txt", io.BytesIO(b"agent"), 5, "outbound-agent")
+        other = self.service.upload_outbound("alice.txt", io.BytesIO(b"alice"), 5, "alice")
+        headers = {"Authorization":f"Bearer {token}", "X-SFSS-Zone":"red"}
+        self.assertEqual(200, self.request("GET", f"/v1/outbound/{own['id']}", headers=headers)[0])
+        self.assertEqual(404, self.request("GET", f"/v1/outbound/{other['id']}", headers=headers)[0])
+        self.assertEqual(403, self.request("GET", f"/v1/outbound/{own['id']}", headers={
+            "Authorization":f"Bearer {token}", "X-SFSS-Zone":"green"})[0])
+
+    def test_green_outbound_metadata_service_token_requires_released_owned_transfer_and_download_scope(self):
+        self.service.store.execute(
+            "INSERT INTO users(username,principal_type) VALUES('green-agent','service')")
+        tokens = ServiceTokens(self.service.store)
+        good, _ = tokens.issue(label="green receiver", username="green-agent", zone="green",
+                               permissions=["outbound_download"], expires_at=9999999999,
+                               created_by="admin")
+        wrong_permission, _ = tokens.issue(
+            label="wrong permission", username="green-agent", zone="green",
+            permissions=["outbound_upload"], expires_at=9999999999, created_by="admin")
+        wrong_zone, _ = tokens.issue(
+            label="wrong zone", username="green-agent", zone="red",
+            permissions=["outbound_download"], expires_at=9999999999, created_by="admin")
+        own = self.service.upload_outbound("agent.txt", io.BytesIO(b"agent"), 5, "green-agent")
+        other = self.service.upload_outbound("alice.txt", io.BytesIO(b"alice"), 5, "alice")
+        def request(token, transfer_id):
+            return self.request("GET", f"/v1/outbound/{transfer_id}", headers={
+                "Authorization":f"Bearer {token}", "X-SFSS-Zone":"green"})[0]
+        self.assertEqual(404, request(good, own["id"]))  # not released to green yet
+        self.service.decide_outbound(own["id"], True, "approved", "approver")
+        self.service.decide_outbound(other["id"], True, "approved", "approver")
+        self.assertEqual(200, request(good, own["id"]))
+        self.assertEqual(404, request(good, other["id"]))
+        self.assertEqual(403, request(wrong_permission, own["id"]))
+        self.assertEqual(403, request(wrong_zone, own["id"]))
+
+    def test_lists_keyset_paginate_more_than_500_and_validate_inputs(self):
+        created_at = 123456
+        object_rows = []
+        outbound_rows = []
+        for index in range(603):
+            record_id = f"page-{index:04d}"
+            uploader = "reader" if index % 13 == 0 else "alice"
+            object_rows.append((record_id, uploader, f"{record_id}.txt", 1, "a" * 64,
+                                "text/plain", 1, 0, "released", "/unused", created_at,
+                                created_at, created_at + 60))
+            outbound_rows.append((record_id, uploader, f"{record_id}.txt", 1, "a" * 64,
+                                  "text/plain", 1, 0, "GENERAL", "pending_approval", "/unused",
+                                  "[]", "local", created_at, created_at))
+        self.service.store.transaction([
+            ("INSERT INTO objects(id,uploader,filename,size,sha256,media_type,type_known,type_conflict,state,storage_path,created_at,updated_at,expires_at) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", row) for row in object_rows
+        ] + [
+            ("INSERT INTO outbound_transfers(id,uploader,filename,size,sha256,media_type,type_known,type_conflict,classification,state,storage_path,scan_detail,approval_provider,created_at,updated_at) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row) for row in outbound_rows
+        ])
+        for route, property_name in (("/v1/objects", "objects"), ("/v1/outbound", "transfers")):
+            headers = {"Authorization":"Bearer a", "X-SFSS-Zone":"red"}
+            status, _, payload = self.request("GET", route, headers=headers)
+            self.assertEqual(200, status)
+            first_page = json.loads(payload)
+            self.assertEqual(500, len(first_page[property_name]))
+            self.assertTrue(first_page["next_cursor"])
+            status, _, payload = self.request(
+                "GET", route + "?cursor=" + first_page["next_cursor"], headers=headers)
+            self.assertEqual(200, status)
+            last_page = json.loads(payload)
+            self.assertIsNone(last_page["next_cursor"])
+            seen = [item["id"] for item in first_page[property_name] + last_page[property_name]]
+            expected = [f"page-{index:04d}" for index in range(602, -1, -1)
+                        if index % 13 != 0]
+            self.assertEqual(expected, seen)
+        for suffix in ("?limit=501", "?limit=0", "?limit=no", "?limit=001", "?cursor=!!",
+                       f"?cursor={encode_cursor(2**63, 'page-0001')}",
+                       f"?cursor={encode_cursor(123, '\ud800')}",
+                       "?limit=10&limit=11", "?unexpected=x"):
+            self.assertEqual(400, self.request("GET", "/v1/objects" + suffix, headers={
+                "Authorization":"Bearer a", "X-SFSS-Zone":"green"})[0], suffix)
+
     def test_green_released_outbound_list_is_personal_even_for_admin(self):
         own = self.service.upload_outbound("own-release.txt", io.BytesIO(b"own"), 3, "alice")
         other = self.service.upload_outbound("other-release.txt", io.BytesIO(b"other"), 5, "reader")
@@ -878,6 +1075,32 @@ class HttpTest(unittest.TestCase):
         status, _, payload = self.request("GET", "/ready")
         self.assertEqual(503, status)
         self.assertEqual("degraded", json.loads(payload)["approval_relay"]["status"])
+
+    def test_readiness_and_metrics_include_worker_health_errors(self):
+        queue = self.service.queue
+        original = getattr(queue, "health", None)
+        queue.health = lambda: {"queued":4, "running":1, "completed":7, "failed":2,
+                                "workers":{"alive":1, "expected":2, "healthy":False,
+                                           "errors":1, "failures":3}}
+        try:
+            status, _, payload = self.request("GET", "/ready")
+            self.assertEqual(503, status)
+            result = json.loads(payload)
+            self.assertEqual(4, result["queue"]["queued"])
+            self.assertEqual({"alive":1, "expected":2, "healthy":False,
+                              "errors":1, "failures":3}, result["queue"]["workers"])
+            status, _, payload = self.request("GET", "/metrics")
+            self.assertEqual(200, status)
+            metrics = payload.decode()
+            self.assertIn('sfss_scan_workers{state="alive"} 1', metrics)
+            self.assertIn('sfss_scan_workers{state="expected"} 2', metrics)
+            self.assertIn('sfss_scan_workers{state="healthy"} 0', metrics)
+            self.assertIn('sfss_scan_jobs{state="queued"} 4', metrics)
+        finally:
+            if original is None:
+                del queue.health
+            else:
+                queue.health = original
 
     def test_readiness_detects_production_secret_file_drift(self):
         secret = Path(self.temp.name) / "manifest-hmac.key"
