@@ -1,0 +1,10 @@
+**
+!requirements-production.txt
+!src/
+!src/**
+src/**/__pycache__/
+src/**/*.pyc
+!deploy/
+!deploy/docker-production-inbound/
+!deploy/docker-production-inbound/Dockerfile.core
+!deploy/docker-production-inbound/core-entrypoint.py

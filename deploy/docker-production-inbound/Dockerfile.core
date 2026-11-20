@@ -1,0 +1,17 @@
+ARG PYTHON_IMAGE
+FROM ${PYTHON_IMAGE}
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update \
+    && apt-get -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y --no-install-recommends yara ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 sfss && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin sfss
+COPY requirements-production.txt /opt/sfss/requirements-production.txt
+RUN pip install --no-cache-dir --require-hashes -r /opt/sfss/requirements-production.txt
+COPY src /opt/sfss/src
+COPY deploy/docker-production-inbound/core-entrypoint.py /opt/sfss/core-entrypoint.py
+RUN printf '#!/bin/sh\nexec python -m sfss.operations "$@"\n' > /usr/local/bin/sfss-admin \
+    && chmod 0755 /usr/local/bin/sfss-admin
+ENV PYTHONPATH=/opt/sfss/src PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+USER 10001:10001
+WORKDIR /opt/sfss
+ENTRYPOINT ["python", "/opt/sfss/core-entrypoint.py"]

@@ -4,6 +4,8 @@ This directory is a hardened deployment **template**, not a production security 
 
 Use [the four-zone architecture and firewall matrix](../docs/FOUR_ZONE_ARCHITECTURE.md) as the network-review baseline and [security traceability](../docs/SECURITY_TRACEABILITY.md) to distinguish repository controls from evidence that must be collected in the target environment.
 
+单机入站部署与一键测试见 [Docker 部署说明](docker-production-inbound/README.md)，实测结果见 [Docker 验收记录](../docs/DOCKER_INBOUND_ACCEPTANCE.md)。
+
 ## Two-system split deployment
 
 Production **must** run SFSS as two independently deployed single-purpose systems, selected with `SFSS_DEPLOYMENT_MODE`:
@@ -11,10 +13,10 @@ Production **must** run SFSS as two independently deployed single-purpose system
 - **System 1 — inbound (`SFSS_DEPLOYMENT_MODE=inbound`)**: 绿区上传 → isolation → scanning → release → 红区下载 (red read-only download). It uses `sfss-inbound.env.example`, `systemd/sfss-inbound.service`, data tree `/srv/sfss-inbound`, socket `/run/sfss-inbound/sfss.sock`, blue core `nginx/blue-core-inbound.conf`, and the `green-inbound.conf` / `red-inbound.conf` / `admin-inbound.conf` gateways.
 - **System 2 — outbound (`SFSS_DEPLOYMENT_MODE=outbound`)**: 红区上传 → isolation → scanning → classification → approval (WeCom relay) → released-green buffer → 绿区下载. It uses `sfss-outbound.env.example`, `systemd/sfss-outbound.service`, data tree `/srv/sfss-outbound`, socket `/run/sfss-outbound/sfss.sock`, blue core `nginx/blue-core-outbound.conf`, and the `red-outbound.conf` / `green-outbound.conf` / `admin-outbound.conf` gateways. The approval-relay callback is exposed only on this system's management gateway.
 
-Each system is a complete, separately hardened SFSS instance: its own database, its own project/member provisioning, its own LDAP binding and admin entrance, its own tokens, its own audit chain, and its own Unix socket. The split is enforced end to end, not just by routing:
+Each system is a complete, separately hardened SFSS instance: its own database, its own identity/personal-space provisioning, its own LDAP binding and admin entrance, its own tokens, its own audit chain, and its own Unix socket. The split is enforced end to end, not just by routing:
 
 - Startup validation rejects `combined` mode in production and rejects a database that contains records of the other workflow (`_validate_deployment_database_scope`), so a data directory can never be shared or migrated between systems without failing closed.
-- Every route, service method, upload session, network-policy direction, scan job kind, project role, and service-token scope of the non-deployed workflow returns 404/400 at that system; the durable scan queue is constructed with only the deployed job kind.
+- Every route, service method, upload session, network-policy direction, scan job kind and service-token scope of the non-deployed workflow returns 404/400 at that system; the durable scan queue is constructed with only the deployed job kind.
 - Zone gateways of each system only expose the method-allowlisted routes of that workflow, so the other direction is unreachable at the edge as well as the core.
 
 The single-system `sfss.env.example`, `systemd/sfss.service`, `blue-core.conf`, and the combined `green/red/admin.conf` gateways remain for local development and evaluation only; production rejects `SFSS_DEPLOYMENT_MODE=combined`. Run each system's initialize/fingerprint/preflight drill independently against its own data directory, and never share `/etc/sfss` secret files, credentials, or HMAC keys between the two systems.
@@ -32,13 +34,13 @@ There is no green-to-red route. Gateway-to-blue traffic uses mTLS. Each blue Ngi
 
 Production startup forbids every TCP application listener and accepts only an absolute Unix socket directly below the runtime directory of its deployment mode (`/run/sfss-inbound` or `/run/sfss-outbound`; `/run/sfss` is for the development combined mode). The socket is created mode `0660`; systemd owns its parent runtime directory mode `0750`, and shutdown removes only the exact socket inode created by that process. Add the blue Nginx worker identity to the `sfss` group so it can traverse the runtime directory and connect, but keep the data tree mode `0700` so group membership does not grant data access. Do not widen socket permissions as a convenience; scale-out requires the reviewed HA service/data architecture and an equivalent authenticated workload boundary.
 
-Green and red gateway templates also enforce an HTTP method allowlist per route before traffic reaches blue. Green permits inbound upload creation/parts and approved outbound reads; red permits released inbound reads and outbound upload creation/parts. This is defense in depth—the SFSS core independently repeats zone, gateway-role, project-role, token-scope, and method checks.
+Green and red gateway templates also enforce an HTTP method allowlist per route before traffic reaches blue. Green permits inbound upload creation/parts and approved outbound reads; red permits released inbound reads and outbound upload creation/parts. This is defense in depth—the SFSS core independently repeats zone, gateway-role, personal-ownership, token-scope, and method checks.
 
 The deployment templates do not expose the legacy direct-upload POST routes. Production mode also rejects them in the core, so large transfers must use multipart sessions and retain resumability, part hashes, capacity reservations, and continuous authorization checks.
 
 Data-zone gateways expose only the minimal `/health` liveness result. Detailed `/ready` and `/metrics` are routed only by the yellow management gateway, additionally restricted by management source CIDRs in Nginx and SFSS. Configure the monitoring collector through this mTLS management path; never scrape blue directly or re-expose operational metrics on green/red DNS names.
 
-At minimum, alert on `/ready` returning non-200, any `sfss_scanner_up` value of zero, scan jobs accumulating in `failed` or `queued`, storage approaching the configured reserve, a stale/failed maintenance run, approval callback errors, and transfers remaining in an intermediate state beyond the approved service-level objective. Send alerts and audit events to the internal monitoring/SIEM platform without adding project, user, object, or filename labels to time-series data.
+At minimum, alert on `/ready` returning non-200, any `sfss_scanner_up` value of zero, scan jobs accumulating in `failed` or `queued`, storage approaching the configured reserve, a stale/failed maintenance run, approval callback errors, and transfers remaining in an intermediate state beyond the approved service-level objective. Send alerts and audit events to the internal monitoring/SIEM platform without adding identity, object, or filename labels to time-series data.
 
 ## Required setup
 
@@ -75,7 +77,7 @@ set +a
 
 Repeat the same drill for the outbound system with `/etc/sfss/sfss-outbound.env` and `/srv/sfss-outbound`. `initialize` refuses an existing database. The fingerprint excludes raw credentials/HMAC values but includes their configured file paths, every other effective setting (including `SFSS_DEPLOYMENT_MODE`), and persisted administrator-editable system configuration. Any later setting/configuration change makes startup or `/ready` fail until an authorized change process records the new fingerprint. A running production process also blocks data-plane requests, callbacks, scans, and approved promotion on drift; only observability and tightly bounded rollback/credential-containment routes remain. Do not bypass this 503 gate. Stop intake, review the audited change, restore the accepted values or approve a new fingerprint through change control, run preflight, and restart. The preflight command exits nonzero unless production configuration, runtime/release identity, fingerprint, read-only data/audit/payload verification, persisted identity/approval policy, scanner health, disk reserve, the LDAP client package, and an authenticated LDAPS TLS handshake all pass. Archive the JSON result with the release evidence. The LDAPS check validates connectivity and the server certificate but deliberately does not store or exercise a user's password; a separately controlled real bind/login test is still required.
 
-The preflight records installed LDAP dependency versions. `ldap3` 2.9.1 is the latest stable release currently published on PyPI, but its age is itself a review concern, not a security endorsement. Run an approved software-composition/vulnerability scan on the exact wheel set and review the project's maintenance status before each release. A future version or alternate LDAP client must go through compatibility, AD, fail-closed, and thread-safety testing before updating the lock.
+The preflight records installed LDAP dependency versions. `ldap3` 2.9.1 is the pinned candidate version; the pin is not a security endorsement or a claim that it is the latest release. Run an approved software-composition/vulnerability scan on the exact wheel set and review the project's maintenance status before each release. A future version or alternate LDAP client must go through compatibility, AD, fail-closed, and thread-safety testing before updating the lock.
 
 Generate the canonical file inventory from the final read-only/staged artifact directory, with the output outside that directory:
 
@@ -97,18 +99,18 @@ SIGTERM triggers graceful shutdown: the core stops accepting requests, wakes the
 
 ## Transfer Agent identities and token rotation
 
-Create a different non-interactive SFSS service identity for each project, zone, and operational direction. Identities and tokens are per-system: green inbound senders and red inbound receivers exist only on the inbound system; red outbound senders and green outbound receivers exist only on the outbound system. Point each Agent at the DNS name of the matching system's zone gateway. Assign only the matching project role, then issue the narrowest token from the administrator configuration page. Never issue an Agent token to a human LDAP identity and never reuse an interactive bearer session in automation.
+Create a different non-interactive SFSS service identity for each personal space and deployment, with a separate token per zone and operational direction. Identities and tokens are per-system: green inbound senders and red inbound receivers exist only on the inbound system; red outbound senders and green outbound receivers exist only on the outbound system. Point each Agent at the DNS name of the matching system's zone gateway. Use the same service identity for sender/receiver tokens accessing one personal space, then issue the narrowest token from the administrator configuration page. Never issue an Agent token to a human LDAP identity and never reuse an interactive bearer session in automation.
 
 Set `SFSS_AGENT_PRODUCTION=true` (or pass `--production`) in every managed invocation. The production Agent refuses raw token/HMAC environment or command-line values, plain HTTP, missing CA/mTLS identity, unsigned downloads, and output overwrite. Treat a failure of this gate as a deployment error rather than removing the flag.
 
-| Agent placement | Project role | Token zone/scope |
-|---|---|---|
-| Green inbound sender | `uploader` | `green` / `inbound_upload` |
-| Red inbound receiver | `downloader` | `red` / `inbound_download` |
-| Red outbound sender | `red_uploader` | `red` / `outbound_upload` |
-| Green outbound receiver | `green_downloader` | `green` / `outbound_download` |
+| Agent placement | Token zone/scope |
+|---|---|
+| Green inbound sender | `green` / `inbound_upload` |
+| Red inbound receiver | `red` / `inbound_download` |
+| Red outbound sender | `red` / `outbound_upload` |
+| Green outbound receiver | `green` / `outbound_download` |
 
-The raw token is returned only once and the database retains only its SHA-256 digest. Have the approved secret manager materialize it as a root-managed, Agent-readable mode-`0600` regular file and set `SFSS_AGENT_TOKEN_FILE`; do not put it in a command line, environment file, unit file, shell history, source repository, URL, or logs. Production `SFSS_SERVICE_TOKEN_MAX_TTL_SECONDS` is at most 2592000 (30 days); issuance rejects a longer request, while startup and preflight reject any still-active historical token created with a longer original lifetime. Set a shorter operational lifetime where possible, maintain overlapping old/new tokens only for the rotation window, validate the new token on the correct mTLS gateway, then explicitly revoke the old one. Disabling the service identity or archiving the project revokes all associated tokens. Certificate and token rotation are independent: both must be completed and audited.
+The raw token is returned only once and the database retains only its SHA-256 digest. Have the approved secret manager materialize it as a root-managed, Agent-readable mode-`0600` regular file and set `SFSS_AGENT_TOKEN_FILE`; do not put it in a command line, environment file, unit file, shell history, source repository, URL, or logs. Production `SFSS_SERVICE_TOKEN_MAX_TTL_SECONDS` is at most 2592000 (30 days); issuance rejects a longer request, while startup and preflight reject any still-active historical token created with a longer original lifetime. Set a shorter operational lifetime where possible, maintain overlapping old/new tokens only for the rotation window, validate the new token on the correct mTLS gateway, then explicitly revoke the old one. Disabling the service identity revokes all associated tokens. Certificate and token rotation are independent: both must be completed and audited.
 
 Size `SFSS_AGENT_TIMEOUT_SECONDS` from the slowest approved link and multipart chunk size, within the enforced 30–86400 second range. The Agent performs one full streaming source-hash pass before the per-part upload passes so the server can reject any hybrid or changed-file assembly; include that disk-read cost in transfer windows and benchmarks. It streams slices instead of retaining whole parts in RAM, but parallelism still consumes file descriptors, disk bandwidth, gateway connections, and scanner/staging capacity. Benchmark the default four workers, reduce it where links or storage are constrained, and never increase it solely to mask an undersized gateway. Use a new output path for downloads; `--overwrite` is an explicit destructive exception, not a routine flag.
 

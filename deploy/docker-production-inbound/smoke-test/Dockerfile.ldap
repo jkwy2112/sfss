@@ -1,0 +1,10 @@
+# Synthetic QA directory only; never part of the production service set.
+ARG PYTHON_IMAGE
+FROM ${PYTHON_IMAGE}
+USER root
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y --no-install-recommends slapd ldap-utils \
+    && rm -rf /var/lib/apt/lists/*
+COPY ldap-entrypoint.sh /smoke-ldap-entrypoint.sh
+ENTRYPOINT ["/bin/sh", "/smoke-ldap-entrypoint.sh"]

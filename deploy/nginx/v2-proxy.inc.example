@@ -1,0 +1,10 @@
+proxy_pass http://sfss_v2_api;
+proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Proto https;                 # 受信 https 断言（恒覆盖）
+proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+proxy_set_header X-SFSS-Gateway-CN $sfss_v2_gateway_cn;   # 恒覆盖，绝不透传客户端值
+proxy_set_header X-SFSS-Zone "";                          # V2 不消费区域自报头，一律清空
+proxy_set_header X-SFSS-Gateway-Role "";
+proxy_set_header X-Request-ID $request_id;
+proxy_set_header Connection "";

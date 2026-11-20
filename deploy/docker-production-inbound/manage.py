@@ -1,0 +1,896 @@
+#!/usr/bin/env python3
+"""Explicit, fail-closed single-host deployment operations; no shell evaluation."""
+import argparse
+import hashlib
+import fcntl
+import stat
+import time
+import uuid
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from urllib.parse import urlparse
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+PIN = re.compile(r"(?:[^\s]+@)?sha256:[0-9a-f]{64}\Z")
+TLS_FILES = {
+    "blue": ("server.pem", "server-key.pem", "client-ca.pem", "client-ca.crl.pem"),
+    **{role: ("server.pem", "server-key.pem", "client.pem", "client-key.pem", "blue-ca.pem", "blue-ca.crl.pem")
+       for role in ("green", "red", "admin")},
+}
+
+
+def parse_env(path):
+    values = {}
+    for number, raw in enumerate(Path(path).read_text().splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            raise ValueError(f"invalid literal env line {number}")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if any(character in value for character in ("$", "`", "\x00", "\r", "\n", "\"", "'")):
+            raise ValueError(f"unsafe env value at line {number}; use literal values and secret files")
+        if key in values:
+            raise ValueError(f"duplicate env key: {key}")
+        values[key] = value
+    return values
+
+
+def emit(result):
+    print(json.dumps(result, sort_keys=True), flush=True)
+
+
+def docker_environment():
+    # Compose gives ambient variables precedence over --env-file. Keep only Docker
+    # transport/credential settings and process basics; deployment values come
+    # exclusively from the reviewed literal file.
+    allowed = {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR",
+               "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"}
+    return {key:value for key,value in os.environ.items() if key in allowed}
+
+
+def run(args, *, capture=False):
+    result = subprocess.run([str(item) for item in args], check=True, text=True,
+                            stdout=subprocess.PIPE if capture else sys.stderr, env=docker_environment())
+    return result.stdout.strip() if capture else None
+
+
+def sha(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("hash input must be a regular file")
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        after = os.fstat(stream.fileno())
+        identity = lambda info: (info.st_dev, info.st_ino, info.st_size,
+                                 info.st_mtime_ns, info.st_ctime_ns)
+        if identity(before) != identity(after):
+            raise ValueError("hash input changed during verification")
+        return digest.hexdigest()
+
+
+def regular(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected a regular non-link file: {path}")
+    return path
+
+
+def outside(path, root):
+    return path != root and root not in path.parents
+
+
+def configuration(values):
+    for key in ("HOST_STATE_DIR", "HOST_SECRETS_DIR", "HOST_TLS_DIR"):
+        if key not in values or not Path(values[key]).is_absolute():
+            raise ValueError(f"{key} must be an absolute path")
+        original = Path(values[key])
+        if original.resolve() != original:
+            raise ValueError(f"{key} must not contain symlinks or relative components")
+    state, secrets = Path(values["HOST_STATE_DIR"]), Path(values["HOST_SECRETS_DIR"])
+    for path in (state, secrets):
+        if not outside(path, REPO) or path == Path("/"):
+            raise ValueError("runtime state and secrets must be outside the source repository")
+    if not outside(secrets, state) or not outside(state, secrets):
+        raise ValueError("secret directory and state directory must be separate trees")
+    project = values.get("COMPOSE_PROJECT_NAME", "sfss-inbound-production")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project):
+        raise ValueError("invalid compose project name")
+    values["COMPOSE_PROJECT_NAME"] = project
+    for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT"):
+        port = int(values.get(key, {"GREEN_PORT":8443, "RED_PORT":8444, "ADMIN_PORT":8445}[key]))
+        if not 1024 <= port <= 65535:
+            raise ValueError("gateway ports must be between1024 and65535")
+        values[key] = str(port)
+    if len({values[key] for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT")}) != 3:
+        raise ValueError("gateway host ports must be distinct")
+    ipaddress.ip_address(values.get("BIND_ADDRESS", "127.0.0.1"))
+    for key in ("GATEWAY_SUBNET", "SCANNER_SUBNET", "IDENTITY_SUBNET"):
+        default = {"GATEWAY_SUBNET":"172.29.10.0/24", "SCANNER_SUBNET":"172.29.11.0/24",
+                   "IDENTITY_SUBNET":"172.29.12.0/24"}[key]
+        network = ipaddress.ip_network(values.get(key, default))
+        if network.version != 4 or network.num_addresses < 16:
+            raise ValueError("deployment networks require IPv4 subnets with at least 16 addresses")
+        values[key] = str(network)
+    for key, network_key in (("BLUE_ADDRESS", "GATEWAY_SUBNET"), ("CLAMAV_ADDRESS", "SCANNER_SUBNET")):
+        expected = str(ipaddress.ip_network(values[network_key]).network_address + 10)
+        if key in values and values[key] != expected:
+            raise ValueError(f"{key} is derived from the reviewed subnet")
+        values[key] = expected
+    endpoint = values.get("LDAP_ENDPOINT_IP", "")
+    hostname = urlparse(values.get("SFSS_LDAP_URI", "")).hostname
+    if endpoint:
+        endpoint = str(ipaddress.ip_address(endpoint))
+        if not hostname or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", hostname):
+            raise ValueError("LDAP endpoint mapping requires a valid LDAP hostname")
+    values["LDAP_HOSTNAME"] = hostname if endpoint else "unused.invalid"
+    values["LDAP_ADDRESS"] = endpoint or "127.0.0.1"
+    return state, secrets
+
+
+class Deployment:
+    def __init__(self, answers):
+        self.values = parse_env(answers)
+        self.state, self.secrets = configuration(self.values)
+        self.config = self.state / "config"
+        self.lock_path = self.config / "images.lock.json"
+        self.compose_env = self.config / "compose.env"
+
+    def lock(self, core=False):
+        regular(self.lock_path)
+        lock = json.loads(self.lock_path.read_text())
+        for name in ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE") + (("CORE_IMAGE", "UPDATER_IMAGE") if core else ()):
+            if not PIN.fullmatch(lock.get(name, "")):
+                raise ValueError(f"unlocked image: {name}; run lock-images/build explicitly")
+            observed = run(["docker", "image", "inspect", lock[name], "--format", "{{.Id}}"], capture=True)
+            if lock.get(name + "_ID") != observed:
+                raise ValueError(f"local image identity changed: {name}")
+        expected = {**self.values, **{key:value for key,value in lock.items() if key.endswith("_IMAGE")}}
+        expected = {key:value for key,value in expected.items() if not key.startswith("SFSS_")}
+        if parse_env(self.compose_env) != expected:
+            raise ValueError("compose.env differs from the reviewed answers and immutable image lock")
+        if core:
+            effective = json.loads(self.compose("config", "--format", "json", capture=True))
+            for name, service in effective["services"].items():
+                expected_image = lock["UPDATER_IMAGE"] if name == "updater" else lock["CORE_IMAGE"] if name == "core" else lock["CLAMAV_IMAGE"] if name == "clamav" else lock["NGINX_IMAGE"]
+                if service.get("image") != expected_image:
+                    raise ValueError(f"effective service image differs from image lock: {name}")
+                if service.get("privileged") or service.get("cap_add") or service.get("devices") or service.get("pid") == "host" or service.get("ipc") == "host":
+                    raise ValueError(f"effective service adds unreviewed host privileges: {name}")
+                if service.get("user") != "10001:10001" or not service.get("read_only") or service.get("cap_drop") != ["ALL"]:
+                    raise ValueError(f"effective service sandbox differs from reviewed baseline: {name}")
+                for volume in service.get("volumes", []):
+                    if volume.get("type") != "bind":
+                        raise ValueError("only reviewed host bind paths are allowed")
+                    path = Path(volume["source"])
+                    if not (path == self.secrets or path == self.state or self.state in path.parents):
+                        raise ValueError("effective volume is outside the deployment's reviewed paths")
+            expected_mounts = {
+                "core": {(str(self.state / "data"), "/srv/sfss-inbound", False),
+                         (str(self.state / "socket"), "/run/sfss-inbound", False),
+                         (str(self.state / "updater-socket"), "/run/sfss-updater", True),
+                         (str(self.config / "clamd.conf"), "/etc/sfss/clamd.conf", True),
+                         (str(self.secrets), "/run/credentials/sfss-inbound", True),
+                         (str(self.config / "ldap-ca.pem"), "/etc/sfss/pki/ldap-ca.pem", True),
+                         (str(self.config / "production.yar"), "/etc/sfss/rules/production.yar", True)},
+                "blue": {(str(self.config / "blue.conf"), "/etc/nginx/nginx.conf", True),
+                         (str(self.state / "tls/blue"), "/etc/sfss/tls", True),
+                         (str(self.state / "socket"), "/run/sfss-inbound", True)},
+                "updater": {(str(self.config / "updater-freshclam.conf"), "/etc/sfss/freshclam.conf", True),
+                            (str(self.state / "clamdb"), "/var/lib/clamav", False),
+                            (str(self.state / "updater-socket"), "/run/sfss-updater", False)},
+                "clamav": {(str(self.config / "clamd.conf"), "/etc/clamav/clamd.conf", True),
+                           (str(self.state / "clamdb"), "/var/lib/clamav", True),
+                           (str(self.state / "scanner-tmp"), "/tmp", False)},
+                **{role: {(str(self.config / f"{role}.conf"), "/etc/nginx/nginx.conf", True),
+                          (str(self.config / f"sfss-in-{role}-proxy.inc"), f"/etc/nginx/sfss-in-{role}-proxy.inc", True),
+                          (str(self.state / "tls" / role), "/etc/sfss/tls", True)} for role in ("green", "red", "admin")},
+            }
+            for name, expected in expected_mounts.items():
+                actual = {(volume["source"], volume["target"], volume.get("read_only", False))
+                          for volume in effective["services"][name].get("volumes", [])}
+                if actual != expected:
+                    raise ValueError(f"effective per-component mounts differ from baseline: {name}")
+            for name in ("blue", "green", "red", "admin"):
+                service = effective["services"][name]
+                if service.get("entrypoint") != ["nginx"] or service.get("command") != ["-g", "daemon off;"]:
+                    raise ValueError(f"effective nginx entrypoint differs from baseline: {name}")
+            if effective["services"]["core"].get("entrypoint") or effective["services"]["core"].get("command"):
+                raise ValueError("core must use the sealed image's single-process entrypoint")
+            if effective["services"]["clamav"].get("entrypoint") != ["clamd"]:
+                raise ValueError("ClamAV must run clamd directly as UID10001")
+            if effective["services"]["updater"].get("entrypoint") != ["python3", "/opt/updater.py"] or effective["services"]["updater"].get("command"):
+                raise ValueError("updater must use the fixed signature updater entrypoint")
+            expected_networks = {"updater":{"updates"}, "core":{"scanner","identity"}, "clamav":{"scanner"}, "blue":{"gateway"},
+                                 "green":{"gateway"}, "red":{"gateway"}, "admin":{"gateway"}}
+            if set(effective["services"]) != set(expected_networks):
+                raise ValueError("effective service inventory differs from reviewed deployment")
+            for name, expected_connections in expected_networks.items():
+                service = effective["services"][name]
+                if set(service.get("networks", {})) != expected_connections:
+                    raise ValueError(f"effective network connections differ from baseline: {name}")
+                if "no-new-privileges:true" not in service.get("security_opt", []):
+                    raise ValueError(f"no-new-privileges protection is missing: {name}")
+                if not service.get("mem_limit") or not service.get("pids_limit") or not service.get("cpus"):
+                    raise ValueError(f"effective service lacks reviewed resource limits: {name}")
+            if not effective["networks"]["scanner"].get("internal"):
+                raise ValueError("scanner network must be private and internal")
+            for name in ("core", "blue", "clamav", "updater"):
+                if effective["services"][name].get("ports"):
+                    raise ValueError("core, blue ingress and scanner must have no host published ports")
+        return lock
+
+    def save_lock(self, lock):
+        self.config.mkdir(parents=True, exist_ok=True, mode=0o755)
+        self.lock_path.write_text(json.dumps(lock, sort_keys=True, indent=2) + "\n")
+        self.write_compose_env(lock)
+
+    def write_compose_env(self, lock):
+        items = {**self.values, **{key:value for key,value in lock.items() if key.endswith("_IMAGE")}}
+        # Compose reads this literal file; input parser rejects interpolation metacharacters.
+        self.compose_env.write_text("".join(f"{key}={value}\n" for key,value in sorted(items.items())
+                                           if not key.startswith("SFSS_")))
+
+    def compose(self, *args, capture=False):
+        return run(["docker", "compose", "--env-file", self.compose_env, "-f", HERE / "compose.yaml", *args], capture=capture)
+
+    def change_compose_prefix(self, compose_override=None):
+        prefix = ["docker", "compose", "--env-file", self.compose_env, "-f", HERE / "compose.yaml"]
+        if compose_override:
+            override = regular(Path(compose_override).absolute())
+            prefix += ["-f", override]
+            baseline = json.loads(self.compose("config", "--format", "json", capture=True))
+            effective = json.loads(run([*prefix, "config", "--format", "json"], capture=True))
+            # Test fixtures may add networks and services, but must not replace
+            # production images, commands, mounts, privileges or environment.
+            for name, original in baseline["services"].items():
+                observed = effective.get("services", {}).get(name, {})
+                if ({k:v for k,v in original.items() if k != "networks"} !=
+                        {k:v for k,v in observed.items() if k != "networks"}):
+                    raise ValueError(f"compose override changes protected service configuration: {name}")
+                for network, value in original.get("networks", {}).items():
+                    if network not in observed.get("networks", {}) or (observed["networks"][network] or {}) != (value or {}):
+                        raise ValueError(f"compose override changes protected service network: {name}")
+            for name, network in baseline.get("networks", {}).items():
+                if effective.get("networks", {}).get(name) != network:
+                    raise ValueError(f"compose override changes protected network: {name}")
+        return prefix
+
+    def apply_clamav(self, compose_override=None):
+        """Apply saved policy without rebuilding images or discarding data."""
+        self.lock(core=True)
+        prefix = self.change_compose_prefix(compose_override)
+        snapshot = self.state / "changes" / ("clamav-" + uuid.uuid4().hex)
+        snapshot.mkdir(parents=True, mode=0o700)
+        shutil.copytree(self.config, snapshot / "config")
+        try:
+            run([*prefix, "stop", "core"])
+            fingerprint = self.fingerprint()
+            preflight = self.preflight()
+            if preflight.get("status") != "ok" or not preflight.get("production_candidate"):
+                raise ValueError("production preflight did not approve this configuration")
+            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360",
+                 "clamav", "updater"])
+            # Recreate core so its env_file supplies the new accepted fingerprint.
+            run([*prefix, "up", "-d", "--no-deps", "--force-recreate", "--pull", "never", "--no-build",
+                 "--wait", "--wait-timeout", "360", "core"])
+            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360",
+                 "blue", "green", "red", "admin"])
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            try:
+                run([*prefix, "stop", "core"])
+            except (OSError, subprocess.CalledProcessError) as stop_error:
+                raise ValueError(f"ClamAV change failed; core stop also failed: {stop_error}; "
+                                 f"check service state manually; configuration snapshot: {snapshot}; cause: {exc}") from exc
+            raise ValueError(f"ClamAV change failed; core remains stopped; configuration snapshot: {snapshot}; cause: {exc}") from exc
+        return {"status":"ok", "operation":"apply-clamav", "fingerprint":fingerprint,
+                "preflight":preflight, "configuration_snapshot":str(snapshot),
+                "persistent_data_preserved":True, "images_rebuilt":False}
+
+    def update_domain(self, zone, domain, certificate, private_key, compose_override=None):
+        if zone not in ("admin", "green", "red"):
+            raise ValueError("--zone must be admin, green or red")
+        if not domain or len(domain) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in domain.split(".")):
+            raise ValueError("--domain must be a DNS hostname without scheme, port or path")
+        domain = domain.lower()
+        try:
+            ipaddress.ip_address(domain)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("--domain must be a DNS hostname, not an IP address")
+        if not certificate or not private_key:
+            raise ValueError("update-domain requires --certificate (PEM chain) and --private-key")
+        certificate, private_key = regular(Path(certificate).absolute()), regular(Path(private_key).absolute())
+        cert_bytes, key_bytes = certificate.read_bytes(), private_key.read_bytes()
+        # Validate the exact staged bytes that will be installed.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="sfss-domain-") as scratch:
+            cert_path, key_path = Path(scratch) / "server.pem", Path(scratch) / "server-key.pem"
+            cert_path.write_bytes(cert_bytes)
+            key_path.write_bytes(key_bytes)
+            os.chmod(key_path, 0o600)
+            # OpenSSL checkhost may report a mismatch with a zero exit status.
+            try:
+                matched = run(["openssl", "x509", "-in", cert_path, "-noout", "-checkhost", domain], capture=True)
+            except subprocess.CalledProcessError as exc:
+                raise ValueError("certificate does not cover the new domain") from exc
+            if "does match certificate" not in matched:
+                raise ValueError("certificate does not cover the new domain")
+            extensions = run(["openssl", "x509", "-in", cert_path, "-noout", "-ext", "subjectAltName"], capture=True)
+            if "DNS:" not in extensions:
+                raise ValueError("server certificate must contain a DNS subjectAltName")
+            run(["openssl", "x509", "-in", cert_path, "-noout", "-checkend", "0"], capture=True)
+            start = run(["openssl", "x509", "-in", cert_path, "-noout", "-startdate"], capture=True)
+            from datetime import datetime, timezone
+            valid_from = datetime.strptime(start.split("=", 1)[1], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+            if valid_from.timestamp() > time.time():
+                raise ValueError("certificate is not yet valid")
+            cert_public = run(["openssl", "x509", "-in", cert_path, "-pubkey", "-noout"], capture=True)
+            key_public = run(["openssl", "pkey", "-in", key_path, "-passin", "pass:", "-pubout"], capture=True)
+            if cert_public != key_public:
+                raise ValueError("certificate and private key do not match")
+        lock = self.lock(core=True)
+        prefix = self.change_compose_prefix(compose_override)
+        nginx_path = regular(self.config / (zone + ".conf"))
+        original = nginx_path.read_text()
+        pattern = r"(?m)^(\s*server_name\s+)([^;\n]+);"
+        if len(re.findall(pattern, original)) != 1:
+            raise ValueError("gateway server_name directive is ambiguous")
+        previous = re.search(pattern, original).group(2).strip()
+        replacement = re.sub(pattern, lambda match: match.group(1) + domain + ";", original)
+        snapshot = self.state / "changes" / ("domain-" + uuid.uuid4().hex)
+        snapshot.mkdir(parents=True, mode=0o700)
+        shutil.copytree(self.config, snapshot / "config")
+        staging = snapshot / "new-tls"
+        staging.mkdir(mode=0o700)
+        (staging / "server.pem").write_bytes(cert_bytes)
+        (staging / "server-key.pem").write_bytes(key_bytes)
+        os.chmod(staging / "server-key.pem", 0o400)
+        tls = self.state / "tls" / zone
+        script = """import os,shutil,stat
+from pathlib import Path
+target=Path('/tls'); backup=Path('/change/old-tls'); backup.mkdir(mode=0o700)
+for name in ('server.pem','server-key.pem'):
+ p=target/name
+ if not stat.S_ISREG(p.lstat().st_mode): raise SystemExit('TLS target must be a regular file')
+ shutil.copy2(p,backup/name)
+ os.chmod(backup/name,0o400)
+for name in ('server.pem','server-key.pem'):
+ p=target/name
+ # Keep the existing inode so running bind mounts can observe the change.
+ p.write_bytes((Path('/change/new-tls')/name).read_bytes())
+ os.chown(p,10001,10001); os.chmod(p,0o400 if 'key' in name else 0o444)
+"""
+        try:
+            run([*prefix, "stop", "core"])
+            run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+                 "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
+                 "--mount", f"type=bind,src={snapshot},dst=/change", "--mount", f"type=bind,src={tls},dst=/tls",
+                 lock["PYTHON_IMAGE"], "python", "-c", script])
+            nginx_path.write_text(replacement)
+            result = self.apply_clamav(compose_override)
+            run([*prefix, "exec", "-T", zone, "nginx", "-t"])
+            run([*prefix, "exec", "-T", zone, "nginx", "-s", "reload"])
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            try:
+                run([*prefix, "stop", "core"])
+            except (OSError, subprocess.CalledProcessError) as stop_error:
+                raise ValueError(f"domain change failed; core stop also failed: {stop_error}; check service state manually; snapshot: {snapshot}; cause: {exc}") from exc
+            raise ValueError(f"domain change failed; core remains stopped; snapshot: {snapshot}; cause: {exc}") from exc
+        return {**result, "operation":"update-domain", "zone":zone, "previous_domain":previous,
+                "domain":domain, "domain_snapshot":str(snapshot), "dns_updated":False}
+
+    def offline(self):
+        listing = self.compose("ps", "--all", "--format", "json", "core", capture=True)
+        if listing:
+            records = json.loads(listing) if listing.startswith("[") else [json.loads(line) for line in listing.splitlines()]
+            if any(row.get("State") not in {"exited", "created", "dead"} for row in records):
+                raise ValueError("stop the core before an offline operation; run down")
+
+    def validate_state(self, initialize=False):
+        script = ("import runpy; from pathlib import Path; "
+                  "runpy.run_path('/opt/sfss/core-entrypoint.py',run_name='sfss_guard')['validate_tree']"
+                  f"(Path('/srv/sfss-inbound'), require_database={not initialize!r})")
+        self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script)
+
+    def admin(self, *args):
+        self.validate_state(initialize=args[0] == "initialize")
+        output = self.compose("run", "--rm", "--no-deps", "--entrypoint", "sfss-admin", "core", *args, capture=True)
+        return json.loads(output)
+
+    def lock_images(self, offline=False):
+        defaults = {"PYTHON_IMAGE":"python:3.12-slim-bookworm", "NGINX_IMAGE":"nginx:stable-alpine",
+                    "CLAMAV_IMAGE":"clamav/clamav:1.5.4"}
+        if (self.state / "data" / "sfss.db").exists():
+            raise ValueError("image lock refresh requires a new release state tree; do not mutate an existing deployment")
+        lock = {"format":1}
+        for name, default in defaults.items():
+            source = self.values.get(name + "_SOURCE", default)
+            if "CHANGE-ME" in source or source.endswith(":latest") or (":" not in source and "@" not in source):
+                raise ValueError("image sources require an explicit version or digest")
+            if not offline:
+                run(["docker", "pull", source])
+            document = json.loads(run(["docker", "image", "inspect", source], capture=True))[0]
+            candidates = document.get("RepoDigests", [])
+            repository = source.split("@", 1)[0].rsplit(":", 1)[0]
+            selected = next((digest for digest in candidates if digest.split("@", 1)[0] == repository), None)
+            if not selected and len(candidates) == 1:
+                selected = candidates[0]
+            if not selected or not PIN.fullmatch(selected):
+                raise ValueError(f"registry digest unavailable for {source}")
+            lock[name] = selected
+            lock[name + "_ID"] = document["Id"]
+            lock[name + "_SOURCE"] = source
+        lock["python"] = run(["docker", "run", "--rm", "--network", "none", "--read-only", lock["PYTHON_IMAGE"],
+                              "python", "-c", "import platform; print(platform.python_version())"], capture=True)
+        self.save_lock(lock)
+        return {"status":"ok", "lock":str(self.lock_path), "images":lock}
+
+    def render(self, lock):
+        required = ("SFSS_RELEASE_ID", "SFSS_LDAP_URI", "SFSS_LDAP_BASE_DN", "SFSS_BOOTSTRAP_ADMINS",
+                    "SFSS_ADMIN_SOURCE_CIDRS", "SFSS_LDAP_CA_FILE", "SFSS_YARA_RULES")
+        for name in required:
+            if not self.values.get(name) or re.search(r"CHANGE-ME|REPLACE_WITH", self.values[name]):
+                raise ValueError(f"real deployment value is required: {name}")
+        allowed_cidrs = [str(ipaddress.ip_network(value.strip())) for value in self.values["SFSS_ADMIN_SOURCE_CIDRS"].split(",")]
+        if any(ipaddress.ip_network(value).prefixlen == 0 for value in allowed_cidrs):
+            raise ValueError("management source allowlist must not include all IPv4 or IPv6 sources")
+        if not self.values["SFSS_LDAP_URI"].startswith("ldaps://"):
+            raise ValueError("production requires LDAPS")
+        try:
+            ipaddress.ip_address(urlparse(self.values["SFSS_LDAP_URI"]).hostname)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("LDAP URI must use the certificate DNS name; use LDAP_ENDPOINT_IP for a static address")
+        source = parse_env(REPO / "deploy" / "sfss-inbound.env.example")
+        fixed = {"SFSS_ENVIRONMENT":"production", "SFSS_DEPLOYMENT_MODE":"inbound", "SFSS_AUTH_BACKEND":"ldap",
+                 "SFSS_DEV_TOKENS_ENABLED":"false", "SFSS_LOCAL_CREDENTIALS":"", "SFSS_ALLOW_LOCAL_APPROVAL":"false",
+                 "SFSS_ALLOW_BASIC_AUTH":"false", "SFSS_REQUIRE_TRUSTED_PROXY":"true", "SFSS_REQUIRE_FORWARDED_HTTPS":"true",
+                 "SFSS_TRUSTED_ZONE_PROXY_CIDRS":"127.0.0.1/32,::1/128", "SFSS_SCANNERS":"clamav,yara",
+                 "SFSS_CLAMAV_CONFIG_FILE":"/etc/sfss/clamd.conf",
+                 "SFSS_DATA_DIR":"/srv/sfss-inbound", "SFSS_CLAMAV_HOST":self.values["CLAMAV_ADDRESS"],
+                 "SFSS_MANIFEST_HMAC_KEY_FILE":"/run/credentials/sfss-inbound/manifest-hmac"}
+        for key, value in fixed.items():
+            if key in self.values and self.values[key] != value:
+                raise ValueError(f"deployment invariant cannot be overridden: {key}")
+        source.update({key:value for key,value in self.values.items() if key.startswith("SFSS_")})
+        source.update(fixed)
+        ca = regular(self.values["SFSS_LDAP_CA_FILE"])
+        yara = regular(self.values["SFSS_YARA_RULES"])
+        shutil.copyfile(ca, self.config / "ldap-ca.pem")
+        shutil.copyfile(yara, self.config / "production.yar")
+        os.chmod(self.config / "ldap-ca.pem", 0o444)
+        os.chmod(self.config / "production.yar", 0o444)
+        source.update({"SFSS_EXPECTED_PYTHON_VERSION":lock["python"], "SFSS_EXPECTED_CONFIG_SHA256":"0"*64,
+                       "SFSS_LDAP_CA_FILE":"/etc/sfss/pki/ldap-ca.pem", "SFSS_LDAP_CA_SHA256":sha(ca),
+                       "SFSS_YARA_RULES":"/etc/sfss/rules/production.yar", "SFSS_YARA_RULES_SHA256":sha(yara),
+                       "SFSS_ADMIN_SOURCE_CIDRS":",".join(allowed_cidrs), "SFSS_LDAP_SYNC_BIND_PASSWORD_FILE":""})
+        sync = self.values.get("SFSS_LDAP_SYNC_BIND_PASSWORD_FILE", "")
+        if sync:
+            if Path(sync) != self.secrets / "ldap-sync-bind-password":
+                raise ValueError("optional LDAP sync credential must be HOST_SECRETS_DIR/ldap-sync-bind-password")
+            source["SFSS_LDAP_SYNC_BIND_PASSWORD_FILE"] = "/run/credentials/sfss-inbound/ldap-sync-bind-password"
+        # Raw secret values and approval-relay settings have no place in inbound deployment answers.
+        for key in source:
+            if key.startswith("SFSS_APPROVAL_RELAY_") or key == "SFSS_MANIFEST_HMAC_KEY":
+                raise ValueError(f"unsupported inbound setting: {key}")
+        self.write_core(source)
+        header = """worker_processes 2;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 1024; }
+http {
+  include /etc/nginx/mime.types;
+  access_log /dev/stdout;
+  client_body_temp_path /tmp/client_body;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+"""
+        for role in ("blue", "green", "red", "admin"):
+            original = "blue-core-inbound.conf" if role == "blue" else f"{role}-inbound.conf"
+            content = (REPO / "deploy" / "nginx" / original).read_text()
+            content = content.replace("listen 443 ssl http2;", "listen 8443 ssl http2;")
+            content = content.replace("/run/sfss-inbound/sfss.sock", "/run/sfss-inbound/core.sock")
+            replacements = {f"{role}-fullchain.pem":"server.pem", f"{role}-key.pem":"server-key.pem",
+                            "blue-fullchain.pem":"server.pem", "blue-key.pem":"server-key.pem",
+                            "zone-gateway-ca.pem":"client-ca.pem", "zone-gateway-ca.crl.pem":"client-ca.crl.pem"}
+            for before, after in replacements.items():
+                content = content.replace(before, after)
+            if role == "admin":
+                content = content.replace("allow 10.20.10.0/24;", "\n".join(f"allow {cidr};" for cidr in allowed_cidrs))
+            (self.config / f"{role}.conf").write_text(header + content + "\n}\n")
+            if role != "blue":
+                inc = (REPO / "deploy" / "nginx" / f"sfss-in-{role}-proxy.inc").read_text()
+                inc = inc.replace("proxy_pass https://blue-in-sfss.internal:8443;",
+                                  "proxy_pass https://" + self.values["BLUE_ADDRESS"] + ":8443;")
+                inc = inc.replace(f"{role}-gateway-client.pem", "client.pem").replace(f"{role}-gateway-client-key.pem", "client-key.pem")
+                (self.config / f"sfss-in-{role}-proxy.inc").write_text(inc)
+        clamd = (REPO / "deploy" / "clamav" / "clamd.conf.example").read_text()
+        clamd = clamd.replace("User clamav", "# Already runs as UID10001").replace("TCPAddr 127.0.0.1", "TCPAddr 0.0.0.0")
+        (self.config / "clamd.conf").write_text(clamd.replace("SelfCheck 600", "SelfCheck 30"))
+        (self.config / "updater-freshclam.conf").write_text("DatabaseDirectory /var/lib/clamav\nDatabaseOwner sfss\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\nScriptedUpdates yes\nTestDatabases yes\nConnectTimeout 20\nReceiveTimeout 120\n")
+        for path in self.config.iterdir():
+            if path.name != "core.env":
+                os.chmod(path, 0o644)
+
+    def write_core(self, values):
+        (self.config / "core.env").write_text("".join(f"{key}={value}\n" for key,value in sorted(values.items())))
+        os.chmod(self.config / "core.env", 0o600)
+
+    def prepare(self):
+        lock = self.lock()
+        if any((self.state / child).exists() for child in ("data", "socket", "clamdb", "scanner-tmp", "updater-socket", "tls")):
+            raise ValueError("prepare is fresh-only; existing paths require offline review, never automatic permission repair")
+        tls = Path(self.values["HOST_TLS_DIR"])
+        for role, names in TLS_FILES.items():
+            for name in names:
+                regular(tls / role / name)
+        self.render(lock)
+        for role, names in TLS_FILES.items():
+            destination = self.state / "tls" / role
+            destination.mkdir(parents=True, mode=0o755)
+            for name in names:
+                shutil.copyfile(regular(tls / role / name), destination / name)
+        secrets_existed = self.secrets.exists()
+        self.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
+        script = '''import os,secrets,stat
+from pathlib import Path
+for name,mode in (("data",0o700),("socket",0o750),("clamdb",0o700),("scanner-tmp",0o700),("updater-socket",0o700)):
+ p=Path("/state")/name; p.mkdir(mode=mode); os.chown(p,10001,10001)
+for p in Path("/state/tls").rglob("*"):
+ if p.is_file(): os.chown(p,10001,10001); p.chmod(0o400 if "key" in p.name else 0o444)
+p=Path("/secrets"); s=p.lstat()
+if not stat.S_ISDIR(s.st_mode): raise SystemExit("secret directory is not real")
+if SECRETS_EXISTED and (s.st_uid!=10001 or s.st_gid!=10001 or stat.S_IMODE(s.st_mode)!=0o700): raise SystemExit("existing secret directory metadata invalid; never repaired")
+for child in p.iterdir():
+ s=child.lstat()
+ if not stat.S_ISREG(s.st_mode) or s.st_uid!=10001 or s.st_gid!=10001 or stat.S_IMODE(s.st_mode) not in (0o400,0o600): raise SystemExit("existing secret ownership/mode invalid; never repaired")
+f=p/"manifest-hmac"
+try: fd=os.open(f,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
+except FileExistsError: pass
+else:
+ os.write(fd,secrets.token_hex(64).encode()+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
+if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
+'''
+        script = script.replace("SECRETS_EXISTED", repr(secrets_existed))
+        run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+             "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
+             "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={self.state},dst=/state",
+             "--mount", f"type=bind,src={self.secrets},dst=/secrets", lock["PYTHON_IMAGE"], "python", "-c", script])
+        # Copy the reviewed image's bundled signatures once into the fresh persistent tree.
+        run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+             "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE", "--entrypoint", "sh",
+             "--mount", f"type=bind,src={self.state / 'clamdb'},dst=/signatures", lock["CLAMAV_IMAGE"], "-ec",
+             "cp /var/lib/clamav/*.cvd* /signatures/; chown 10001:10001 /signatures/*; chmod 0600 /signatures/*"])
+        return {"status":"ok", "operation":"prepare", "state":str(self.state), "fresh":True}
+
+    def build(self):
+        lock = self.lock()
+        release = self.values.get("SFSS_RELEASE_ID", "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", release) or "CHANGE-ME" in release:
+            raise ValueError("valid release ID required before build")
+        if (self.state / "data" / "sfss.db").exists():
+            raise ValueError("build requires a fresh release state tree; existing deployment must retain its immutable image")
+        tag = "sfss-inbound-production:" + release.lower()
+        run(["docker", "build", "--build-arg", f"PYTHON_IMAGE={lock['PYTHON_IMAGE']}", "-t", tag,
+             "-f", HERE / "Dockerfile.core", REPO])
+        lock["CORE_IMAGE"] = run(["docker", "image", "inspect", tag, "--format", "{{.Id}}"], capture=True)
+        lock["CORE_IMAGE_ID"] = lock["CORE_IMAGE"]
+        updater_tag = "sfss-inbound-updater:" + release.lower()
+        updater_iid = self.config / (".updater-iid-" + uuid.uuid4().hex)
+        try:
+            run(["docker", "build", "--build-arg", f"CLAMAV_IMAGE={lock['CLAMAV_IMAGE']}",
+                 "--iidfile", updater_iid, "-t", updater_tag, "-f", HERE / "Dockerfile.updater", REPO])
+            updater_image = updater_iid.read_text().strip()
+            if not PIN.fullmatch(updater_image):
+                raise ValueError("updater build returned an invalid immutable image ID")
+            observed = run(["docker", "image", "inspect", updater_tag, "--format", "{{.Id}}"], capture=True)
+            if observed != updater_image:
+                raise ValueError("updater image tag changed after build")
+            lock["UPDATER_IMAGE"] = updater_image
+            lock["UPDATER_IMAGE_ID"] = updater_image
+        finally:
+            updater_iid.unlink(missing_ok=True)
+        lock["release_id"] = release
+        artifacts = [path for path in (REPO / "src").rglob("*") if path.is_file() and "__pycache__" not in path.parts]
+        artifacts += [REPO / "requirements-production.txt", HERE / "Dockerfile.core", HERE / "core-entrypoint.py",
+                      HERE / "Dockerfile.updater", HERE / "Dockerfile.updater.dockerignore"]
+        lock["source_sha256"] = hashlib.sha256(b"".join(path.relative_to(REPO).as_posix().encode() + bytes.fromhex(sha(path))
+            for path in sorted(artifacts))).hexdigest()
+        self.save_lock(lock)
+        return {"status":"ok", "operation":"build", "image":lock["CORE_IMAGE"], "updater_image":lock["UPDATER_IMAGE"], "python":lock["python"]}
+
+    def apply_pending_scanner_policy(self):
+        script = "import sqlite3,json; c=sqlite3.connect('file:/srv/sfss-inbound/sfss.db?mode=ro',uri=True); r=c.execute(\"SELECT value FROM system_config WHERE key='clamav_max_files'\").fetchone(); print(json.dumps({'max_files':int(r[0]) if r else None}))"
+        result = json.loads(self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script, capture=True))
+        value = result.get("max_files")
+        if value is None:
+            return
+        if type(value) is not int or not 1 <= value <= 200000:
+            raise ValueError("pending ClamAV MaxFiles is invalid")
+        path = regular(self.config / "clamd.conf")
+        content = path.read_text()
+        pattern = r"(?m)^MaxFiles [0-9]+$"
+        if len(re.findall(pattern, content)) != 1:
+            raise ValueError("deployed ClamAV MaxFiles directive is ambiguous")
+        replacement = re.sub(pattern, "MaxFiles " + str(value), content)
+        if replacement != content:
+            self.compose("stop", "clamav")
+            # Rewrite the existing bind-mounted inode, with all scanners offline.
+            path.write_text(replacement)
+
+    def fingerprint(self):
+        self.lock(core=True)
+        self.offline()
+        self.apply_pending_scanner_policy()
+        result = self.admin("config-fingerprint")
+        values = parse_env(self.config / "core.env")
+        values["SFSS_EXPECTED_CONFIG_SHA256"] = result["sha256"]
+        self.write_core(values)
+        self.seal_configuration()
+        return result
+
+    def configuration_inventory(self):
+        paths = [self.config / name for name in ("core.env", "ldap-ca.pem", "production.yar", "blue.conf", "green.conf", "red.conf", "admin.conf",
+                 "sfss-in-green-proxy.inc", "sfss-in-red-proxy.inc", "sfss-in-admin-proxy.inc", "clamd.conf", "updater-freshclam.conf")]
+        inventory = {path.name:sha(regular(path)) for path in paths}
+        inventory["compose.yaml"] = sha(HERE / "compose.yaml")
+        script = """import hashlib,json,stat
+from pathlib import Path
+result={}
+for path in sorted(Path('/tls').rglob('*')):
+ info=path.lstat()
+ if stat.S_ISDIR(info.st_mode): continue
+ if not stat.S_ISREG(info.st_mode) or info.st_uid!=10001 or info.st_gid!=10001:
+  raise SystemExit('TLS file ownership or type drifted')
+ expected=0o400 if 'key' in path.name else 0o444
+ if stat.S_IMODE(info.st_mode)!=expected: raise SystemExit('TLS file mode drifted')
+ result[str(path.relative_to('/tls'))]=hashlib.sha256(path.read_bytes()).hexdigest()
+print(json.dumps(result,sort_keys=True))
+"""
+        lock = json.loads(self.lock_path.read_text())
+        tls = run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--user", "10001:10001",
+                   "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={self.state / 'tls'},dst=/tls,readonly",
+                   lock["PYTHON_IMAGE"], "python", "-c", script], capture=True)
+        inventory.update({"tls/" + key:value for key,value in json.loads(tls).items()})
+        script = """import hashlib,json,stat
+from pathlib import Path
+result={}
+for path in sorted(Path('/secrets').iterdir()):
+ info=path.lstat()
+ if not stat.S_ISREG(info.st_mode) or info.st_uid!=10001 or info.st_gid!=10001 or stat.S_IMODE(info.st_mode) not in (0o400,0o600):
+  raise SystemExit('secret file ownership, type or mode drifted')
+ result[path.name]=hashlib.sha256(path.read_bytes()).hexdigest()
+print(json.dumps(result,sort_keys=True))
+"""
+        secrets = run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--user", "10001:10001",
+                       "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={self.secrets},dst=/secrets,readonly",
+                       lock["PYTHON_IMAGE"], "python", "-c", script], capture=True)
+        inventory.update({"secrets/" + key:value for key,value in json.loads(secrets).items()})
+        return inventory
+
+    def seal_configuration(self):
+        (self.config / "deployment.lock.json").write_text(json.dumps(self.configuration_inventory(), sort_keys=True, indent=2) + "\n")
+        os.chmod(self.config / "deployment.lock.json", 0o600)
+
+    def validate_configuration_seal(self):
+        regular(self.config / "deployment.lock.json")
+        if json.loads((self.config / "deployment.lock.json").read_text()) != self.configuration_inventory():
+            raise ValueError("deployment configuration or TLS artifacts changed; review offline and explicitly fingerprint again")
+
+    def refresh_signatures(self):
+        lock = self.lock(core=True)
+        self.offline()
+        self.compose("stop", "clamav", "updater")
+        source = ("DatabaseDirectory /var/lib/clamav\nDatabaseMirror " + self.values.get("CLAMAV_DATABASE_MIRROR", "database.clamav.net") +
+                  "\nDNSDatabaseInfo current.cvd.clamav.net\nChecks 12\nScriptedUpdates yes\nTestDatabases yes\n")
+        mirror = self.values.get("CLAMAV_DATABASE_MIRROR", "database.clamav.net")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]+", mirror):
+            raise ValueError("ClamAV signature mirror must be a DNS hostname")
+        freshclam = self.config / "freshclam.conf"
+        temporary = self.config / (".freshclam-" + uuid.uuid4().hex)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(source)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, freshclam)
+        run(["docker", "run", "--rm", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+             "--security-opt", "no-new-privileges:true", "--pids-limit", "128", "--memory", "1g", "--cpus", "1",
+             "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700",
+             "--mount", f"type=bind,src={self.state / 'clamdb'},dst=/var/lib/clamav",
+             "--mount", f"type=bind,src={freshclam},dst=/etc/clamav/freshclam.conf,readonly",
+             "--entrypoint", "sh", lock["CLAMAV_IMAGE"], "-ec", "umask 077; exec freshclam --stdout --config-file=/etc/clamav/freshclam.conf"])
+        return {"status":"ok", "operation":"refresh-signatures", "mirror":mirror, "database":str(self.state / "clamdb")}
+
+    def check_nginx(self, role, lock):
+        if role not in ("blue", "green", "red", "admin"):
+            raise ValueError("unknown nginx role")
+        arguments = ["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
+                     "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                     "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700",
+                     "--mount", f"type=bind,src={self.config / (role + '.conf')},dst=/etc/nginx/nginx.conf,readonly",
+                     "--mount", f"type=bind,src={self.state / 'tls' / role},dst=/etc/sfss/tls,readonly"]
+        if role == "blue":
+            arguments += ["--mount", f"type=bind,src={self.state / 'socket'},dst=/run/sfss-inbound,readonly"]
+        else:
+            filename = f"sfss-in-{role}-proxy.inc"
+            arguments += ["--mount", f"type=bind,src={self.config / filename},dst=/etc/nginx/{filename},readonly"]
+        run([*arguments, "--entrypoint", "nginx", lock["NGINX_IMAGE"], "-t"])
+
+    def preflight(self):
+        lock = self.lock(core=True)
+        self.offline()
+        self.validate_configuration_seal()
+        for role in ("blue", "green", "red", "admin"):
+            self.check_nginx(role, lock)
+        try:
+            self.compose("up", "-d", "--force-recreate", "--pull", "never", "--wait", "--wait-timeout", "360", "clamav")
+            result = self.admin("preflight")
+        finally:
+            self.compose("stop", "clamav")
+        return result
+
+    def prepare_new_directory(self, path):
+        path = Path(path)
+        if path.exists() or path.resolve() != path:
+            raise ValueError("operation directory must be new, absolute and free of symlinks")
+        path.mkdir(parents=True, mode=0o700)
+        run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
+             "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
+             "--mount", f"type=bind,src={path},dst=/operation", self.lock()["PYTHON_IMAGE"],
+             "python", "-c", "import os; os.chown('/operation',10001,10001); os.chmod('/operation',0o700)"])
+
+    def export(self, command, output):
+        self.offline()
+        self.validate_state()
+        if not output or not Path(output).is_absolute():
+            raise ValueError("an absolute --output destination is required")
+        destination = Path(output)
+        if destination.resolve() != destination or not outside(destination, self.state) or not outside(destination, self.secrets) or destination.exists():
+            raise ValueError("output must be new, outside state/secrets, and free of symlinks")
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        scratch = self.state / "exports" / uuid.uuid4().hex
+        self.prepare_new_directory(scratch)
+        result = json.loads(run(["docker", "compose", "--env-file", self.compose_env, "-f", HERE / "compose.yaml", "run", "--rm", "--no-deps",
+                                 "--volume", f"{scratch}:/export", "--entrypoint", "sfss-admin", "core", command,
+                                 "--data-dir", "/srv/sfss-inbound", "--output", "/export/artifact"], capture=True))
+        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            subprocess.run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
+                            "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={scratch},dst=/export,readonly",
+                            self.lock()["PYTHON_IMAGE"], "python", "-c", "import shutil,sys; shutil.copyfileobj(open('/export/artifact','rb'),sys.stdout.buffer)"],
+                           stdout=stream, check=True, env=docker_environment())
+            stream.flush()
+            os.fsync(stream.fileno())
+        if result.get("sha256") and sha(destination) != result["sha256"]:
+            raise ValueError("export copy SHA-256 differs from the application evidence")
+        return {**result, "output":str(destination), "retained_job_artifact":str(scratch / "artifact")}
+
+    def restore(self, archive, expected_sha256, output):
+        lock = self.lock(core=True)
+        self.offline()
+        self.validate_state()
+        if not archive or not Path(archive).is_absolute() or not output or not Path(output).is_absolute():
+            raise ValueError("restore requires absolute --archive and --output paths")
+        source, destination = regular(archive), Path(output)
+        if source.resolve() != source or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256 or ""):
+            raise ValueError("restore requires a non-link archive and a trusted64hex --expected-sha256")
+        if not outside(destination, self.state) or not outside(destination, self.secrets):
+            raise ValueError("restore drill output must be separate from source state and secrets")
+        if sha(source) != expected_sha256:
+            raise ValueError("backup SHA-256 does not match the trusted expected value")
+        # Copy into a new UID10001 private job directory, never alter archive input.
+        scratch = self.state / "restore-inputs" / uuid.uuid4().hex
+        scratch.mkdir(parents=True, mode=0o755)
+        staged = scratch / "archive.tar"
+        shutil.copyfile(source, staged)
+        os.chmod(staged, 0o400)
+        run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+             "--cap-add", "CHOWN", "--mount", f"type=bind,src={staged},dst=/archive", lock["PYTHON_IMAGE"],
+             "python", "-c", "import os; os.chown('/archive',10001,10001)"])
+        self.prepare_new_directory(destination)
+        args = ["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700",
+                "--mount", f"type=bind,src={staged},dst=/archive.tar,readonly", "--mount", f"type=bind,src={destination},dst=/srv",
+                "--entrypoint", "sfss-admin", lock["CORE_IMAGE"]]
+        result = json.loads(run([*args, "restore", "--archive", "/archive.tar", "--target", "/srv/sfss-inbound",
+                                 "--expected-sha256", expected_sha256], capture=True))
+        verification = json.loads(run([*args, "verify", "--data-dir", "/srv/sfss-inbound"], capture=True))
+        return {**result, "output":str(destination / "sfss-inbound"), "verification":verification,
+                "source_data_preserved":True, "source_archive_sha256":sha(source)}
+
+    def operate(self, command, output=None, offline_images=False, compose_override=None):
+        if compose_override and command != "apply-clamav":
+            raise ValueError("--compose-override is available only with apply-clamav or update-domain")
+        if command == "apply-clamav": return self.apply_clamav(compose_override)
+        if command == "lock-images": return self.lock_images(offline=offline_images)
+        if command == "prepare": return self.prepare()
+        if command == "build": return self.build()
+        self.lock(core=True)
+        if command == "initialize":
+            self.offline()
+            result = self.admin("initialize", "--data-dir", "/srv/sfss-inbound")
+            return {**result, "fingerprint":self.fingerprint()}
+        if command == "fingerprint": return self.fingerprint()
+        if command == "refresh-signatures": return self.refresh_signatures()
+        if command == "preflight": return self.preflight()
+        if command == "up":
+            result = self.preflight()
+            if result.get("status") != "ok" or not result.get("production_candidate"):
+                raise ValueError("production preflight did not approve this configuration")
+            self.compose("up", "-d", "--pull", "never", "--no-build")
+            return {"status":"ok", "operation":"up", "preflight":result}
+        if command == "down":
+            self.compose("down")
+            return {"status":"ok", "operation":"down", "persistent_data_preserved":True}
+        if command == "status":
+            listing = self.compose("ps", "--all", "--format", "json", capture=True)
+            containers = ([] if not listing else json.loads(listing) if listing.startswith("[") else
+                          [json.loads(line) for line in listing.splitlines()])
+            return {"status":"ok", "containers":containers}
+        if command in ("backup", "export-audit"):
+            return self.export(command, output)
+        if command == "restore":
+            raise ValueError("restore requires --archive and --expected-sha256")
+        raise ValueError(f"unknown command: {command}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env", required=True, help="literal deployment answers file")
+    parser.add_argument("command", choices=("lock-images", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "update-domain"))
+    parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
+    parser.add_argument("--zone", choices=("admin", "green", "red"))
+    parser.add_argument("--domain", help="new gateway DNS hostname")
+    parser.add_argument("--certificate", help="new PEM server certificate chain")
+    parser.add_argument("--private-key", help="matching unencrypted PEM private key")
+    parser.add_argument("--output")
+    parser.add_argument("--archive")
+    parser.add_argument("--expected-sha256")
+    parser.add_argument("--offline-images", action="store_true", help="lock existing reviewed registry-digest images without pulling (lock-images only)")
+    args = parser.parse_args()
+    try:
+        if args.offline_images and args.command != "lock-images":
+            raise ValueError("--offline-images is available only with lock-images")
+        if args.compose_override and args.command not in ("apply-clamav", "update-domain"):
+            raise ValueError("--compose-override is available only with apply-clamav or update-domain")
+        if args.command != "update-domain" and any((args.zone, args.domain, args.certificate, args.private_key)):
+            raise ValueError("domain options are available only with update-domain")
+        deployment = Deployment(args.env)
+        deployment.state.mkdir(parents=True, exist_ok=True, mode=0o755)
+        lock_path = deployment.state / ".operation.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "r+") as guard:
+            fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.command == "update-domain":
+                result = deployment.update_domain(args.zone, args.domain, args.certificate, args.private_key, args.compose_override)
+            else:
+                result = (deployment.restore(args.archive, args.expected_sha256, args.output) if args.command == "restore" else
+                          deployment.operate(args.command, args.output, args.offline_images, args.compose_override))
+            emit(result)
+    except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+        emit({"status":"error", "operation":args.command, "detail":str(exc)})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

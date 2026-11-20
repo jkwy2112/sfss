@@ -1,0 +1,59 @@
+# blue 入口 → V2 多区域 API（Unix socket）示例配置。
+# 信任模型与 v1 相同：blue 验证区域网关 mTLS 证书后，把已验证的证书 CN
+# 覆盖写入 X-SFSS-Gateway-CN；V2 ASGI（sfss-v2-api --unix-socket）只信这个头，
+# 并要求 X-Forwarded-Proto=https。proxy_set_header 恒覆盖客户端同名头。
+
+limit_req_zone $ssl_client_fingerprint zone=sfss_v2_api:10m rate=200r/s;
+limit_conn_zone $ssl_client_fingerprint zone=sfss_v2_conn:10m;
+limit_req_zone $binary_remote_addr zone=sfss_v2_login:10m rate=5r/m;
+
+# 从已验证的证书 DN 提取 CN；任何未匹配（含无证书/无效证书）都得到空值。
+map $ssl_client_s_dn $sfss_v2_gateway_cn {
+    default "";
+    ~(^|,)CN=(?<v2_cn>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(,|$) $v2_cn;
+}
+map $sfss_v2_gateway_cn $sfss_v2_allowed {
+    default 1;
+    ""      0;
+}
+
+upstream sfss_v2_api {
+    server unix:/run/sfss-v2/api.sock;
+    keepalive 32;
+}
+
+server {
+    listen 8444 ssl;
+    server_name blue-v2.sfss.internal;
+
+    ssl_certificate /etc/sfss/tls/server.pem;
+    ssl_certificate_key /etc/sfss/tls/server-key.pem;
+    ssl_client_certificate /etc/sfss/tls/gateway-ca.pem;
+    ssl_crl /etc/sfss/tls/gateway-ca.crl.pem;
+    ssl_verify_client on;
+    ssl_verify_depth 2;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    server_tokens off;
+
+    client_max_body_size 8m;          # 分片上限由 V2 API 自身强制（4 MiB/片）
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    limit_conn sfss_v2_conn 256;
+    limit_req zone=sfss_v2_api burst=500 nodelay;
+
+    if ($sfss_v2_allowed = 0) { return 403; }
+
+    # 登录限速：防口令爆破（与 v1 网关同策略）
+    location = /v2/sessions {
+        limit_except POST { deny all; }
+        limit_req zone=sfss_v2_login burst=5 nodelay;
+        include /etc/nginx/v2-proxy.inc;
+    }
+
+    location / {
+        include /etc/nginx/v2-proxy.inc;
+    }
+}

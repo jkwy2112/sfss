@@ -1,0 +1,182 @@
+name: ${COMPOSE_PROJECT_NAME}
+x-hardened: &hardened
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 256
+  restart: unless-stopped
+  stop_grace_period: 3700s
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "5"}
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700
+x-nginx: &nginx
+  <<: *hardened
+  image: ${NGINX_IMAGE:?run lock-images}
+  entrypoint: [nginx]
+  command: [-g, "daemon off;"]
+  mem_limit: 256m
+  cpus: 1.0
+services:
+  core:
+    <<: *hardened
+    image: ${CORE_IMAGE:?run build}
+    mem_limit: 2g
+    cpus: 2.0
+    env_file: ${HOST_STATE_DIR}/config/core.env
+    volumes:
+      - type: bind
+        source: ${HOST_STATE_DIR}/data
+        target: /srv/sfss-inbound
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/socket
+        target: /run/sfss-inbound
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_SECRETS_DIR}
+        target: /run/credentials/sfss-inbound
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/config/ldap-ca.pem
+        target: /etc/sfss/pki/ldap-ca.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/config/production.yar
+        target: /etc/sfss/rules/production.yar
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/config/clamd.conf
+        target: /etc/sfss/clamd.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/updater-socket
+        target: /run/sfss-updater
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [scanner, identity]
+    extra_hosts: ["${LDAP_HOSTNAME:-unused.invalid}=${LDAP_ADDRESS:-127.0.0.1}"]
+    depends_on:
+      clamav: {condition: service_healthy}
+      updater: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('/run/sfss-inbound/core.sock'); s.close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+  blue:
+    <<: *nginx
+    volumes:
+      - ${HOST_STATE_DIR}/config/blue.conf:/etc/nginx/nginx.conf:ro
+      - ${HOST_STATE_DIR}/tls/blue:/etc/sfss/tls:ro
+      - type: bind
+        source: ${HOST_STATE_DIR}/socket
+        target: /run/sfss-inbound
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      gateway:
+        aliases: [blue-in-sfss.internal]
+        ipv4_address: ${BLUE_ADDRESS:-172.29.10.10}
+    depends_on:
+      core: {condition: service_healthy}
+  green:
+    <<: *nginx
+    volumes:
+      - ${HOST_STATE_DIR}/config/green.conf:/etc/nginx/nginx.conf:ro
+      - ${HOST_STATE_DIR}/config/sfss-in-green-proxy.inc:/etc/nginx/sfss-in-green-proxy.inc:ro
+      - ${HOST_STATE_DIR}/tls/green:/etc/sfss/tls:ro
+    networks: [gateway]
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:${GREEN_PORT:-8443}:8443"]
+    depends_on: [blue]
+  red:
+    <<: *nginx
+    volumes:
+      - ${HOST_STATE_DIR}/config/red.conf:/etc/nginx/nginx.conf:ro
+      - ${HOST_STATE_DIR}/config/sfss-in-red-proxy.inc:/etc/nginx/sfss-in-red-proxy.inc:ro
+      - ${HOST_STATE_DIR}/tls/red:/etc/sfss/tls:ro
+    networks: [gateway]
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:${RED_PORT:-8444}:8443"]
+    depends_on: [blue]
+  admin:
+    <<: *nginx
+    volumes:
+      - ${HOST_STATE_DIR}/config/admin.conf:/etc/nginx/nginx.conf:ro
+      - ${HOST_STATE_DIR}/config/sfss-in-admin-proxy.inc:/etc/nginx/sfss-in-admin-proxy.inc:ro
+      - ${HOST_STATE_DIR}/tls/admin:/etc/sfss/tls:ro
+    networks: [gateway]
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:${ADMIN_PORT:-8445}:8443"]
+    depends_on: [blue]
+  updater:
+    <<: *hardened
+    image: ${UPDATER_IMAGE:?run build}
+    entrypoint: [python3, /opt/updater.py]
+    mem_limit: 3g
+    cpus: 1.0
+    volumes:
+      - ${HOST_STATE_DIR}/config/updater-freshclam.conf:/etc/sfss/freshclam.conf:ro
+      - type: bind
+        source: ${HOST_STATE_DIR}/clamdb
+        target: /var/lib/clamav
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/updater-socket
+        target: /run/sfss-updater
+        bind: {create_host_path: false}
+    networks: [updates]
+    healthcheck:
+      test: [CMD, python3, -c, "import runpy; assert runpy.run_path('/opt/updater.py')['request']('status')['available']"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+  clamav:
+    image: ${CLAMAV_IMAGE:?run lock-images}
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 3g
+    cpus: 2.0
+    restart: unless-stopped
+    stop_grace_period: 60s
+    entrypoint: [clamd]
+    command: [--foreground=true, --config-file=/etc/clamav/clamd.conf]
+    volumes:
+      - ${HOST_STATE_DIR}/config/clamd.conf:/etc/clamav/clamd.conf:ro
+      - type: bind
+        source: ${HOST_STATE_DIR}/clamdb
+        target: /var/lib/clamav
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/scanner-tmp
+        target: /tmp
+        bind: {create_host_path: false}
+    networks:
+      scanner:
+        ipv4_address: ${CLAMAV_ADDRESS:-172.29.11.10}
+    healthcheck:
+      test: [CMD-SHELL, "printf 'nPING\\n' | nc -w 3 127.0.0.1 3310 | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+networks:
+  gateway:
+    ipam:
+      config: [{subnet: "${GATEWAY_SUBNET:-172.29.10.0/24}"}]
+  scanner:
+    internal: true
+    ipam:
+      config: [{subnet: "${SCANNER_SUBNET:-172.29.11.0/24}"}]
+  identity:
+    ipam:
+      config: [{subnet: "${IDENTITY_SUBNET:-172.29.12.0/24}"}]
+  updates: {}

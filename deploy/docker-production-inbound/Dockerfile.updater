@@ -1,0 +1,10 @@
+ARG CLAMAV_IMAGE
+FROM ${CLAMAV_IMAGE}
+USER root
+RUN apk add --no-cache python3 \
+    && addgroup -g 10001 sfss \
+    && adduser -D -H -u 10001 -G sfss -s /sbin/nologin sfss
+COPY src/sfss/signature_updater.py /opt/updater.py
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+USER 10001:10001
+ENTRYPOINT ["python3", "/opt/updater.py"]

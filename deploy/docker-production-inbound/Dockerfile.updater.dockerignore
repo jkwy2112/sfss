@@ -1,0 +1,7 @@
+**
+!src/
+!src/sfss/
+!src/sfss/signature_updater.py
+!deploy/
+!deploy/docker-production-inbound/
+!deploy/docker-production-inbound/Dockerfile.updater
