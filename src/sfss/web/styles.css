@@ -310,14 +310,7 @@ tbody tr:hover { background: var(--tbl-hover) }
                           width: 3px; border-radius: 2px; background: var(--xt-accent-strong) }
 .nav-ico { width: 18px; text-align: center; flex: none; opacity: .85; font-size: 13px }
 .nav-item { gap: 8px }
-/* ---------- 待审批外发卡片（系统组每个子页面） ---------- */
-.pending-hook:empty { display: none }
-.pending-card { padding: 16px 20px; border-left: 4px solid var(--xt-accent-strong) }
-.pending-card table { margin-top: 10px }
-.pending-card.pending-ok { border-left-color: var(--xt-success) }
-.pending-head { display: flex; align-items: center; justify-content: space-between; gap: 14px }
-.pending-head strong { color: var(--xt-brand-text) }
-.pending-ok { color: var(--xt-text-muted) }
+/* ---------- 空态单元格 ---------- */
 .empty-cell { text-align: center; color: var(--xt-text-muted); padding: 24px !important }
 .sidenav-foot { margin-top: auto; padding: 14px 12px 2px; border-top: 1px solid var(--xt-card-border);
                 color: var(--xt-text-muted); font-size: 13px; display: flex; align-items: center; gap: 8px }

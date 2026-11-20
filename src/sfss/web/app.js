@@ -400,30 +400,6 @@ function renderPendingApprovals(list){
   const count=Array.isArray(list)?list.length:0;
   const badge=$("#pending-approvals-badge");
   if(badge){ badge.hidden=count<=0; badge.textContent=String(count); }
-  const visible=(list||[]).slice(0,5);
-  document.querySelectorAll(".pending-hook").forEach(hook=>{
-    hook.replaceChildren();
-    if(count<=0){
-      const ok=document.createElement("div");ok.className="card info pending-card pending-ok";
-      ok.textContent="待审批外发：0 条——当前没有等待处理的外发申请。";hook.append(ok);return;
-    }
-    const card=document.createElement("div");card.className="card pending-card";
-    const head=document.createElement("div");head.className="pending-head";
-    const title=document.createElement("strong");title.textContent=`待审批外发：${count} 条`;
-    const go=document.createElement("button");go.type="button";go.className="secondary";go.textContent="前往审批";
-    go.onclick=()=>{ void showPage("approvals"); };
-    head.append(title,go);
-    const table=document.createElement("table");
-    const thead=document.createElement("thead");const htr=document.createElement("tr");
-    ["文件","分类","申请人","截止时间"].forEach(h=>{const th=document.createElement("th");th.textContent=h;htr.append(th);});
-    thead.append(htr);table.append(thead);
-    const tbody=document.createElement("tbody");
-    visible.forEach(transfer=>{const tr=document.createElement("tr");
-      const expiry=transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—";
-      tr.append(cell(transfer.filename),cell(transfer.classification||"—"),cell(transfer.uploader),cell(expiry));
-      tbody.append(tr);});
-    table.append(tbody);card.append(head,table);hook.append(card);
-  });
 }
 
 async function loadAdmin(){
