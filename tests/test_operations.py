@@ -39,6 +39,11 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual(result["sha256"], restored_result["archive_sha256"])
         self.assertEqual("ok", restored_result["verified"]["status"])
         self.assertEqual(verification["audit"]["head"], verify_data(restored)["audit"]["head"])
+        restored_payload = restored / Path(self.service.get_object(self.service.store.one(
+            "SELECT id FROM objects LIMIT 1")["id"])["storage_path"]).relative_to(self.root)
+        self.assertEqual(0o700, restored.stat().st_mode & 0o777)
+        self.assertEqual(0o600, (restored / "sfss.db").stat().st_mode & 0o777)
+        self.assertEqual(0o400, restored_payload.stat().st_mode & 0o777)
 
     def test_explicit_initialization_and_configuration_fingerprint(self):
         root = Path(self.temp.name) / "fresh-data"
@@ -81,6 +86,46 @@ class OperationsTest(unittest.TestCase):
                 info.mode = 0o600; info.size = len(value); output.addfile(info, io.BytesIO(value))
         with self.assertRaisesRegex(OperationError, "duplicate path"):
             restore(archive, Path(self.temp.name) / "duplicate-restore")
+        self.assertFalse((Path(self.temp.name) / "duplicate-restore").exists())
+
+    def test_restore_rejects_file_directory_path_conflicts(self):
+        import tarfile
+        for order in (0, 1):
+            with self.subTest(order=order):
+                archive = Path(self.temp.name) / f"path-conflict-{order}.tar"
+                with tarfile.open(archive, "w") as output:
+                    root = tarfile.TarInfo("sfss-data"); root.type = tarfile.DIRTYPE; root.mode = 0o700
+                    output.addfile(root)
+                    entries = [("sfss-data/node", b"file"),
+                               ("sfss-data/node/child", b"child"),
+                               ("sfss-data/backup-manifest.json", b"{}")]
+                    if order: entries.reverse()
+                    for name, contents in entries:
+                        info = tarfile.TarInfo(name); info.mode = 0o600; info.size = len(contents)
+                        output.addfile(info, io.BytesIO(contents))
+                target = Path(self.temp.name) / f"path-conflict-restore-{order}"
+                with self.assertRaisesRegex(OperationError, "file/directory path conflict"):
+                    restore(archive, target)
+                self.assertFalse(target.exists())
+
+    def test_restore_rejects_traversal_links_and_special_members(self):
+        import tarfile
+        malicious = (("sfss-data/../outside", tarfile.REGTYPE, ""),
+                     ("sfss-data/symlink", tarfile.SYMTYPE, "../../outside"),
+                     ("sfss-data/hardlink", tarfile.LNKTYPE, "sfss-data/backup-manifest.json"),
+                     ("sfss-data/fifo", tarfile.FIFOTYPE, ""))
+        for index, (name, kind, linkname) in enumerate(malicious):
+            with self.subTest(name=name):
+                archive = Path(self.temp.name) / f"malicious-{index}.tar"
+                with tarfile.open(archive, "w") as output:
+                    root = tarfile.TarInfo("sfss-data"); root.type = tarfile.DIRTYPE; root.mode = 0o700
+                    output.addfile(root)
+                    info = tarfile.TarInfo(name); info.type = kind; info.mode = 0o600
+                    info.linkname = linkname; info.size = 1 if kind == tarfile.REGTYPE else 0
+                    output.addfile(info, io.BytesIO(b"x") if kind == tarfile.REGTYPE else None)
+                target = Path(self.temp.name) / f"malicious-restore-{index}"
+                with self.assertRaises(OperationError): restore(archive, target)
+                self.assertFalse(target.exists())
 
     def test_offline_audit_export_is_chained_restricted_and_content_addressed(self):
         output = Path(self.temp.name) / "audit.jsonl"
@@ -164,6 +209,16 @@ class OperationsTest(unittest.TestCase):
         strict = preflight(self.service.settings)
         self.assertEqual("degraded", strict["status"])
         self.assertIn("configuration", strict["failed_checks"])
+
+    def test_preflight_blocks_legacy_ldap_secret_without_disclosing_it(self):
+        sentinel = "legacy-credential-sentinel"
+        self.service.store.execute(
+            "INSERT INTO ldap_sync_state(id,bind_secret) VALUES(1,?)", (sentinel,))
+        result = preflight(self.service.settings, require_production=False)
+        self.assertEqual("error", result["checks"]["identity_policy"]["status"])
+        serialized = json.dumps(result)
+        self.assertIn("legacy LDAP bind secret", serialized)
+        self.assertNotIn(sentinel, serialized)
 
     def test_preflight_refuses_a_running_data_directory(self):
         lock = acquire_runtime_lock(self.root)

@@ -32,11 +32,15 @@ def human_session_zone(headers) -> str:
     Production gateways overwrite both headers after authenticating each other
     with mTLS.  The development value keeps the local single-portal workflow
     usable without pretending that a browser-supplied header is trustworthy.
+    自定义区域（P3 注册表）要求 role 与 zone 成对出现；green/red 保留兼容分支。
     """
+    from .zones import MANAGEMENT_ROLE, ZONE_ID_PATTERN
     role = headers.get("X-SFSS-Gateway-Role", "").strip().lower()
     zone = headers.get("X-SFSS-Zone", "").strip().lower()
-    if role == "admin":
-        return "admin"
+    if role == MANAGEMENT_ROLE:
+        return MANAGEMENT_ROLE
+    if zone and zone == role and ZONE_ID_PATTERN.fullmatch(zone):
+        return zone
     if zone in {"green", "red"}:
         return zone
     return "development"
@@ -53,8 +57,12 @@ class Identity:
 
 class ServiceTokens:
     ALLOWED_PERMISSIONS = {"inbound_upload", "inbound_download", "outbound_upload", "outbound_download"}
+    DEFAULT_DATA_ZONES = frozenset({"green", "red"})
 
-    def __init__(self, store): self.store = store
+    def __init__(self, store, data_zones=None):
+        self.store = store
+        # 可签发令牌的区域集合：由部署的区域注册表提供，默认保持既有 green/red。
+        self.data_zones = frozenset(data_zones) if data_zones else self.DEFAULT_DATA_ZONES
 
     @staticmethod
     def token_hash(token: str) -> str:
@@ -63,7 +71,8 @@ class ServiceTokens:
     def issue(self, *, label: str, username: str, zone: str,
               permissions, expires_at: int, created_by: str, audit=None):
         normalized = tuple(sorted(set(permissions)))
-        if zone not in {"green", "red"} or not normalized or not set(normalized).issubset(self.ALLOWED_PERMISSIONS):
+        # 区域合法性由部署的区域注册表决定（P3 前为硬编码 green/red）。
+        if zone not in self.data_zones or not normalized or not set(normalized).issubset(self.ALLOWED_PERMISSIONS):
             raise ValueError("invalid service token scope")
         principal = self.store.one(
             "SELECT principal_type,enabled FROM users WHERE username=?", (username,))
@@ -116,13 +125,15 @@ class Authenticator(ABC):
 
 class PersistentSessions:
     def __init__(self, store, ttl_seconds: int, idle_seconds: int,
-                 max_sessions_per_user: int, auth_backend: str):
+                 max_sessions_per_user: int, auth_backend: str, allowed_zones=None):
         self.store = store
         self.ttl_seconds = max(60, ttl_seconds)
         self.idle_seconds = max(60, idle_seconds)
         self.max_sessions_per_user = max(1, max_sessions_per_user)
         if auth_backend not in {"local", "ldap"}: raise ValueError("invalid session authentication backend")
         self.auth_backend = auth_backend
+        # 会话可绑定入口：默认保持既有集合；部署时传入区域注册表的 session_ids。
+        self.allowed_zones = frozenset(allowed_zones) if allowed_zones else HUMAN_SESSION_ZONES
 
     @staticmethod
     def token_hash(token: str) -> str:
@@ -130,7 +141,7 @@ class PersistentSessions:
 
     def issue(self, username: str, zone: str = "development", *, audit=None, pre_statements=(),
               credential_guard=None) -> str:
-        if zone not in HUMAN_SESSION_ZONES:
+        if zone not in self.allowed_zones:
             raise AuthenticationError("invalid session entrance")
         token = secrets.token_urlsafe(32); now = int(time.time())
         prefix = tuple(pre_statements)
@@ -164,7 +175,7 @@ class PersistentSessions:
         return token
 
     def authenticate(self, token: str, requested_zone: str = "development") -> Identity:
-        if requested_zone not in HUMAN_SESSION_ZONES:
+        if requested_zone not in self.allowed_zones:
             raise AuthenticationError("invalid session entrance")
         digest = self.token_hash(token); now = int(time.time())
         row = self.store.one(
@@ -200,7 +211,7 @@ class LocalAuthenticator(Authenticator):
 
     def __init__(self, tokens: Dict[str, str], credentials: Optional[Dict[str, str]] = None, store=None,
                  session_ttl_seconds: int = 8 * 3600, session_idle_seconds: int = 30 * 60,
-                 max_sessions_per_user: int = 3):
+                 max_sessions_per_user: int = 3, allowed_zones=None):
         self.tokens = tokens
         self.static_tokens = set(tokens)
         self.token_expiries: Dict[str, int] = {}
@@ -209,7 +220,8 @@ class LocalAuthenticator(Authenticator):
         self.credentials = credentials or {}
         self.store = store
         self.sessions = (PersistentSessions(store, self.session_ttl_seconds, session_idle_seconds,
-                                            max_sessions_per_user, "local") if store else None)
+                                            max_sessions_per_user, "local",
+                                            allowed_zones=allowed_zones) if store else None)
         self.service_tokens = ServiceTokens(store) if store else None
         if store:
             for username, password in self.credentials.items():
@@ -247,7 +259,8 @@ class LocalAuthenticator(Authenticator):
         return Identity(username, zone=issued_zone)
 
     def login(self, username: str, password: str, zone: str = "development", *, audit=None) -> str:
-        if zone not in HUMAN_SESSION_ZONES: raise AuthenticationError("invalid session entrance")
+        allowed = self.sessions.allowed_zones if self.sessions else HUMAN_SESSION_ZONES
+        if zone not in allowed: raise AuthenticationError("invalid session entrance")
         credential_guard = None
         if self.store:
             account = self.store.one(
@@ -350,7 +363,8 @@ class LDAPAuthenticator(Authenticator):
                  session_ttl_seconds: int = 8 * 3600, ca_file: str = "", allow_basic: bool = True,
                  session_idle_seconds: int = 30 * 60, max_sessions_per_user: int = 3,
                  bootstrap_admins: str = "", fallback_admin: str = "",
-                 fallback_credentials: Optional[Dict[str, str]] = None):
+                 fallback_credentials: Optional[Dict[str, str]] = None,
+                 allowed_zones=None):
         self.server_uri = server_uri
         self.base_dn = base_dn
         self.user_template = user_template
@@ -363,7 +377,8 @@ class LDAPAuthenticator(Authenticator):
         self.fallback_admin = (fallback_admin or "").strip()
         self.fallback_credentials = dict(fallback_credentials or {})
         self.sessions = (PersistentSessions(store, session_ttl_seconds, session_idle_seconds,
-                                            max_sessions_per_user, "ldap") if store else None)
+                                            max_sessions_per_user, "ldap",
+                                            allowed_zones=allowed_zones) if store else None)
         self.service_tokens = ServiceTokens(store) if store else None
 
     def authenticate(self, headers) -> Identity:

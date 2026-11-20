@@ -21,11 +21,12 @@ from .auth import (AuthenticationError, LDAPAuthenticator, LocalAuthenticator, S
                    human_session_zone, local_credentials, local_tokens, valid_username)
 from .approvals import relay_signature
 from .ldap_sync import (LdapSyncError, ldap_sync_document, run_ldap_sync,
-                        save_ldap_sync_config)
+                        save_ldap_sync_config, legacy_ldap_secret_present)
 from .config import Settings, trusted_artifact_sha256
 from .db import Store
 from .jobs import SQLiteJobQueue
 from .operations import OperationError, acquire_runtime_lock
+from .pagination import CursorError, decode_cursor, encode_cursor
 from .scanners import build_scanners
 from .service import SFSSService, ServiceError
 from . import __version__
@@ -150,6 +151,7 @@ def build_authenticator(settings: Settings, store=None):
             tokens, local_credentials(settings.local_credentials), store,
             settings.session_ttl_seconds, settings.session_idle_seconds,
             settings.max_sessions_per_user,
+            allowed_zones=settings.zone_registry.session_ids,
         )
     if settings.auth_backend == "ldap":
         return LDAPAuthenticator(
@@ -292,6 +294,11 @@ def make_handler(service: SFSSService, authenticator):
                           "approved", "approval_rejected", "released_to_green", "expired"):
                 lines.append(f'sfss_outbound_transfers{{state="{state}"}} {outbound.get(state, 0)}')
             queue = service.queue.health() if hasattr(service.queue, "health") else {}
+            workers = queue.get("workers", {})
+            lines += ["# TYPE sfss_scan_workers gauge",
+                      f'sfss_scan_workers{{state="alive"}} {int(workers.get("alive", 0))}',
+                      f'sfss_scan_workers{{state="expected"}} {int(workers.get("expected", 0))}',
+                      f'sfss_scan_workers{{state="healthy"}} {int(bool(workers.get("healthy", True)))}']
             lines.append("# TYPE sfss_scan_jobs gauge")
             for state in ("queued", "running", "completed", "failed"):
                 lines.append(f'sfss_scan_jobs{{state="{state}"}} {int(queue.get(state, 0))}')
@@ -442,6 +449,13 @@ def make_handler(service: SFSSService, authenticator):
         def gateway_role(self):
             return self.headers.get("X-SFSS-Gateway-Role", "").strip().lower()
 
+        def zone_registry(self):
+            return service.settings.zone_registry
+
+        def zone_has(self, capability: str) -> bool:
+            """当前断言的区域是否具备该传输能力（区域能力来自部署注册表）。"""
+            return self.zone() in service.settings.zone_registry.zones_with(capability)
+
         def is_trusted_proxy(self):
             return (getattr(getattr(self, "server", None), "sfss_unix_socket", False) or
                     ip_in_cidrs(self.peer_address(), service.settings.trusted_zone_proxy_cidrs))
@@ -456,32 +470,37 @@ def make_handler(service: SFSSService, authenticator):
 
         def enforce_gateway_boundary(self, path):
             settings = service.settings
+            method = getattr(self, "_request_method", "")
             if settings.require_trusted_proxy and not self.is_trusted_proxy():
                 raise ServiceError(403, "request did not arrive through a trusted zone gateway")
             if settings.require_forwarded_https and self.headers.get("X-Forwarded-Proto", "").lower() != "https":
                 raise ServiceError(403, "trusted gateway did not assert HTTPS")
             if settings.require_trusted_proxy:
+                registry = settings.zone_registry
                 role = self.gateway_role()
-                if role not in {"green", "red", "admin"}:
+                if role not in registry.ids:
                     raise ServiceError(403, "trusted gateway identity is missing or invalid")
-                if role in {"green", "red"} and self.zone() != role:
+                if registry.is_data(role) and self.zone() != role:
                     raise ServiceError(403, "gateway identity and asserted zone do not match")
-                if role == "admin" and self.zone() in {"green", "red"}:
+                if registry.is_management(role) and self.zone() in registry.data_ids:
                     raise ServiceError(403, "management gateway cannot assert a data zone")
-                method = getattr(self, "_request_method", "")
                 management_route = (
-                    path == ["admin"] or path[:2] == ["v1", "admin"] or
+                    path in ([f"{zone_id}"] for zone_id in registry.management_ids) or
+                    path == ["v1", "admin"] or path[:2] == ["v1", "admin"] or
                     path in (["ready"], ["metrics"], ["v1", "integrations", "wecom", "callback"]) or
+                    (method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"] and
+                     registry.is_management(self.gateway_role())) or
                     (len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "decision")
                 )
-                if management_route and role != "admin":
+                if management_route and not registry.is_management(role):
                     raise ServiceError(403, "operation is available only through the management gateway")
-                if path == ["green"] and role != "green":
-                    raise ServiceError(403, "green portal requires the green gateway")
-                if path == ["red"] and role != "red":
-                    raise ServiceError(403, "red portal requires the red gateway")
-            is_admin = (path in (["admin"], ["ready"], ["metrics"]) or path[:2] == ["v1", "admin"] or
-                        path == ["v1", "integrations", "wecom", "callback"])
+                if len(path) == 1 and path[0] in registry.data_ids and role != path[0]:
+                    raise ServiceError(403, "zone portal requires its matching zone gateway")
+            is_admin = (path in ([f"{zone_id}"] for zone_id in service.settings.zone_registry.management_ids) or
+                        path in (["ready"], ["metrics"]) or path[:2] == ["v1", "admin"] or
+                        path == ["v1", "integrations", "wecom", "callback"] or
+                        (method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"] and
+                         service.settings.zone_registry.is_management(self.gateway_role())))
             if is_admin and not ip_in_cidrs(self.client_ip(), settings.admin_source_cidrs):
                 raise ServiceError(403, "management plane source address is not allowed")
 
@@ -560,10 +579,17 @@ def make_handler(service: SFSSService, authenticator):
             if path[:2] == ["v1", "outbound"] and len(path) >= 3:
                 if len(path) == 4 and path[3] == "decision":
                     raise ServiceError(403, "service tokens cannot approve transfers")
-                permission = "outbound_download" if identity.zone == "green" else "outbound_upload"
+                zone_caps = service.settings.zone_registry.capabilities_of(identity.zone)
+                permission = "outbound_download" if "outbound_download" in zone_caps else "outbound_upload"
                 if len(path) == 4 and path[3] == "download":
                     record = service.store.one("SELECT uploader FROM outbound_transfers WHERE id=?", (path[2],))
                     if record and record["uploader"] != identity.username:
+                        raise ServiceError(404, "outbound transfer not found")
+                elif len(path) == 3 and method == "GET":
+                    record = service.store.one(
+                        "SELECT uploader,state FROM outbound_transfers WHERE id=?", (path[2],))
+                    if record and (record["uploader"] != identity.username or
+                                   ("outbound_download" in zone_caps and record["state"] != "released_to_green")):
                         raise ServiceError(404, "outbound transfer not found")
                 self.require_service_permission(identity, permission); return
             raise ServiceError(403, "service token cannot access this endpoint")
@@ -643,6 +669,44 @@ def make_handler(service: SFSSService, authenticator):
                 if length < 0:
                     self._force_close = True; raise ServiceError(400, "invalid Content-Length")
 
+        def list_parameters(self):
+            try:
+                values = parse_qs(urlparse(self.path).query, keep_blank_values=True,
+                                  strict_parsing=True, max_num_fields=3)
+            except ValueError as exc:
+                raise ServiceError(400, "invalid list query") from exc
+            if set(values) - {"limit", "cursor"} or any(len(items) != 1 for items in values.values()):
+                raise ServiceError(400, "invalid list query")
+            raw_limit = values.get("limit", ["500"])[0]
+            if (not raw_limit.isascii() or not raw_limit.isdecimal() or len(raw_limit) > 3):
+                raise ServiceError(400, "limit must be an integer from 1 to 500")
+            limit = int(raw_limit)
+            if not 1 <= limit <= 500 or str(limit) != raw_limit:
+                raise ServiceError(400, "limit must be an integer from 1 to 500")
+            raw_cursor = values.get("cursor", [None])[0]
+            try:
+                cursor = decode_cursor(raw_cursor) if raw_cursor is not None else None
+            except CursorError as exc:
+                raise ServiceError(400, "invalid cursor") from exc
+            return limit, cursor
+
+        def paged_rows(self, table, where, parameters, limit, cursor):
+            if table not in {"objects", "outbound_transfers"}:
+                raise ValueError("unsupported pagination table")
+            clauses = [where]
+            args = list(parameters)
+            if cursor is not None:
+                clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+                args.extend((cursor[0], cursor[0], cursor[1]))
+            args.append(limit + 1)
+            rows = service.store.all(
+                f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} "
+                "ORDER BY created_at DESC,id DESC LIMIT ?", args)
+            more = len(rows) > limit
+            rows = rows[:limit]
+            next_cursor = encode_cursor(rows[-1]["created_at"], rows[-1]["id"]) if more and rows else None
+            return rows, next_cursor
+
         def dispatch(self, method):
             path = [unquote(piece) for piece in urlparse(self.path).path.split("/") if piece]
             if (path == ["v1", "integrations", "wecom", "callback"] or
@@ -656,12 +720,25 @@ def make_handler(service: SFSSService, authenticator):
                 service.require_workflow("inbound")
             if path != ["health"]: self.enforce_gateway_boundary(path)
             web_dir = Path(__file__).parent / "web"
-            if method == "GET" and (not path or path in (["green"], ["red"], ["admin"])):
+            if method == "GET" and (not path or (len(path) == 1 and
+                    path[0] in service.settings.zone_registry.ids)):
                 return self.respond_file(web_dir / "index.html", "text/html; charset=utf-8")
             if method == "GET" and path == ["app.js"]:
                 return self.respond_file(web_dir / "app.js", "text/javascript; charset=utf-8")
             if method == "GET" and path == ["styles.css"]:
                 return self.respond_file(web_dir / "styles.css", "text/css; charset=utf-8")
+            if method == "GET" and len(path) == 2 and path[0] == "assets":
+                # 静态品牌素材：仅允许白名单内的字面文件名，禁止目录穿越与任意文件读取。
+                import re as _re
+                name = path[1]
+                if not _re.fullmatch(r"[a-z0-9-]+\.(png|svg|ico|webp)", name):
+                    raise ServiceError(404, "not found")
+                asset = web_dir / "assets" / name
+                if not asset.is_file():
+                    raise ServiceError(404, "not found")
+                media = {"png": "image/png", "svg": "image/svg+xml",
+                         "ico": "image/x-icon", "webp": "image/webp"}[name.rsplit(".", 1)[1]]
+                return self.respond_file(asset, media)
             if method == "GET" and path == ["favicon.ico"]:
                 return self.respond(204)
             if method == "GET" and path == ["health"]:
@@ -683,14 +760,17 @@ def make_handler(service: SFSSService, authenticator):
                 maintenance_age = max(0, int(time.time()) - service.last_maintenance_at) if service.last_maintenance_at else None
                 maintenance_ok = (not service.last_maintenance_error and maintenance_age is not None and
                                   maintenance_age <= max(60, service.settings.maintenance_interval_seconds * 3))
+                queue = service.queue.health() if hasattr(service.queue, "health") else {}
+                worker_health = queue.get("workers", {})
+                workers_ok = bool(worker_health.get("healthy", True))
                 ready = (all(result["status"] == "clean" for result in results) and
                          storage["available_bytes"] > 0 and not relay_errors and
-                         not secret_errors and not artifact_errors and configuration_ok and maintenance_ok)
+                         not secret_errors and not artifact_errors and configuration_ok and maintenance_ok and workers_ok)
                 return self.respond(200 if ready else 503, {
                     "status":"ready" if ready else "degraded",
                     "deployment_mode":service.settings.deployment_mode,
                     "scanners":results,
-                    "queue":service.queue.health() if hasattr(service.queue, "health") else {},
+                    "queue":queue,
                     "storage":storage,
                     "maintenance":{"status":"ok" if maintenance_ok else "degraded",
                                    "last_run":service.last_maintenance_at,
@@ -768,7 +848,8 @@ def make_handler(service: SFSSService, authenticator):
             if method == "GET" and path == ["v1", "me"]:
                 return self.respond(200, {"username": actor, "global_admin": service.store.is_global_admin(actor),
                                           "approver": service.store.is_approver(actor),
-                                          "deployment_mode":service.settings.deployment_mode})
+                                          "deployment_mode":service.settings.deployment_mode,
+                                          "zones": service.settings.zone_registry.as_public_list()})
 
             if method == "GET" and path == ["v1", "admin", "overview"]:
                 if not service.store.is_global_admin(actor):
@@ -798,10 +879,10 @@ def make_handler(service: SFSSService, authenticator):
                     ORDER BY u.global_admin DESC,u.username
                 """)
                 objects = service.store.all(
-                    "SELECT id,uploader,filename,size,media_type,state,created_at FROM objects ORDER BY created_at DESC,id DESC LIMIT 100"
+                    "SELECT id,uploader,filename,size,media_type,state,created_at,updated_at,type_known,type_conflict,scan_detail FROM objects ORDER BY created_at DESC,id DESC LIMIT 100"
                 ) if inbound_enabled else []
                 outbound_objects = service.store.all(
-                    "SELECT id,uploader,filename,size,media_type,state,created_at FROM outbound_transfers ORDER BY created_at DESC,id DESC LIMIT 100"
+                    "SELECT id,uploader,filename,size,media_type,state,created_at,updated_at,type_known,type_conflict,scan_detail FROM outbound_transfers ORDER BY created_at DESC,id DESC LIMIT 100"
                 ) if outbound_enabled else []
                 pending_approvals = service.store.all(
                     "SELECT * FROM outbound_transfers WHERE state='pending_approval' "
@@ -819,11 +900,98 @@ def make_handler(service: SFSSService, authenticator):
                                           "storage": storage,
                                           "queue": service.queue.health() if hasattr(service.queue, "health") else {}})
 
+            if path == ["v1", "admin", "clamav", "database"] and method == "POST":
+                if not service.store.is_global_admin(actor):
+                    raise ServiceError(403, "platform administrator required")
+                if self.headers.get("X-SFSS-CSRF") != "1":
+                    raise ServiceError(403, "signature upload requires CSRF header")
+                from .signature_updater import upload as updater_upload, DATABASE_NAMES, MAX_DATABASE_BYTES
+                name = self.headers.get("X-Database-Name", "")
+                if name not in DATABASE_NAMES:
+                    raise ServiceError(400, "select main.cvd, daily.cvd or bytecode.cvd")
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                except ValueError as exc:
+                    raise ServiceError(400, "invalid database content length") from exc
+                if not 512 <= size <= MAX_DATABASE_BYTES:
+                    raise ServiceError(413, "official database size must be between 512 bytes and 512 MiB")
+                if hasattr(self, "connection"):
+                    self.connection.settimeout(min(30, service.settings.request_io_timeout_seconds))
+                try:
+                    result = updater_upload(self.rfile, name, size)
+                except (OSError, ValueError) as exc:
+                    self._force_close = True
+                    raise ServiceError(503, "database upload failed: " + str(exc)[:500]) from exc
+                if not result.get("accepted"):
+                    raise ServiceError(result.get("http_status", 400), result.get("error", "database upload rejected"))
+                self._body_consumed = True
+                update = result["update"]
+                self.audit(actor, "admin.clamav.upload", "accepted", details={
+                    "database_name": name, "size": size, "sha256": update.get("sha256"), "job_id": update.get("job_id")})
+                return self.respond(202, {"update": update})
+
+            if path == ["v1", "admin", "clamav"] and method in ("GET", "POST"):
+                if not service.store.is_global_admin(actor):
+                    raise ServiceError(403, "platform administrator required")
+                if method == "POST" and self.headers.get("X-SFSS-CSRF") != "1":
+                    raise ServiceError(403, "signature update requires CSRF header")
+                from .signature_updater import request as updater_request
+                try:
+                    update = updater_request("start" if method == "POST" else "status")
+                except (OSError, ValueError) as exc:
+                    if method == "POST":
+                        raise ServiceError(503, "signature updater unavailable") from exc
+                    update = {"available": False, "status": "idle", "job_id": None, "log": "",
+                              "started_at": None, "finished_at": None, "error": "signature updater unavailable"}
+                version = {"status": "unavailable", "engine_version": None, "database_version": None,
+                           "database_date": None, "detail": "ClamAV version unavailable"}
+                try:
+                    host = service.store.get_config("clamav_host", service.settings.clamav_host)
+                    port = int(service.store.get_config("clamav_port", str(service.settings.clamav_port)))
+                    with socket.create_connection((host, port), timeout=3) as scanner:
+                        scanner.sendall(b"nVERSION\n")
+                        response = bytearray()
+                        deadline = time.monotonic() + 3
+                        while len(response) < 1024:
+                            scanner.settimeout(max(0.01, deadline - time.monotonic()))
+                            chunk = scanner.recv(1024 - len(response))
+                            if not chunk:
+                                break
+                            response.extend(chunk)
+                            if b"\n" in chunk or b"\0" in chunk:
+                                break
+                            if time.monotonic() >= deadline:
+                                raise ValueError("incomplete VERSION response")
+                        detail = bytes(response).decode("ascii").strip("\0\n\r ")
+                        parts = detail.removeprefix("ClamAV ").split("/", 2)
+                        if not detail.startswith("ClamAV ") or len(parts) != 3 or not parts[1].isdigit():
+                            raise ValueError("invalid VERSION response")
+                        import re
+                        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-a-zA-Z0-9.]*)", parts[0]):
+                            raise ValueError("invalid engine version")
+                        time.strptime(parts[2], "%a %b %d %H:%M:%S %Y")
+                        version = {"status": "ok", "engine_version": parts[0],
+                                   "database_version": parts[1] if len(parts) > 1 else None,
+                                   "database_date": parts[2] if len(parts) > 2 else None, "detail": detail}
+                except (OSError, ValueError, UnicodeError):
+                    pass
+                self.audit(actor, "admin.clamav.update" if method == "POST" else "admin.clamav.read", "success")
+                return self.respond(202 if method == "POST" else 200,
+                                    {"update": update, "version": version,
+                                     "reload_interval_seconds": 30})
+
             if method == "GET" and path == ["v1", "admin", "config"]:
                 if not service.store.is_global_admin(actor):
                     raise ServiceError(403, "platform administrator required")
+                from .scanner_policy import read_max_files
+                try:
+                    current_max_files = read_max_files(service.settings.clamav_config_file)
+                except (OSError, ValueError):
+                    current_max_files = None
+                pending_max_files = service.store.get_config("clamav_max_files", "")
                 self.audit(actor, "admin.config.read", "success")
                 return self.respond(200, {
+                    "environment": service.settings.environment,
                     "retention_hours": int(service.store.get_config("retention_seconds", str(service.settings.retention_seconds))) // 3600,
                     "max_upload_mb": int(service.store.get_config("max_upload_bytes", str(service.settings.max_upload_bytes))) // (1024 * 1024),
                     "multipart_chunk_mb": int(service.store.get_config("multipart_chunk_bytes", str(service.settings.multipart_chunk_bytes))) // (1024 * 1024),
@@ -835,6 +1003,10 @@ def make_handler(service: SFSSService, authenticator):
                     "clamav_host": service.store.get_config("clamav_host", service.settings.clamav_host),
                     "clamav_port": int(service.store.get_config("clamav_port", str(service.settings.clamav_port))),
                     "clamav_stream_max_mb": service.settings.clamav_stream_max_bytes // (1024 * 1024),
+                    "clamav_max_files_current":current_max_files,
+                    "clamav_max_files":int(pending_max_files) if pending_max_files else current_max_files,
+                    "clamav_policy_available":current_max_files is not None,
+                    "clamav_restart_required":bool(pending_max_files and int(pending_max_files) != current_max_files),
                     "yara_rules": service.store.get_config("yara_rules", service.settings.yara_rules),
                     "service_token_max_hours": service.settings.service_token_max_ttl_seconds // 3600,
                 })
@@ -937,7 +1109,8 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(400, "YARA rules path is required")
                 if "yara" in scanner_names and not Path(yara_rules).is_absolute():
                     raise ServiceError(400, "YARA rules path must be absolute")
-                new_scanners = build_scanners(scanners, clamav_host, clamav_port, yara_rules)
+                new_scanners = build_scanners(scanners, clamav_host, clamav_port, yara_rules,
+                                              clamav_scan_timeout=service.settings.clamav_scan_timeout_seconds)
                 if service.settings.environment == "production":
                     unhealthy = [result for result in (scanner.health() for scanner in new_scanners)
                                  if result.status != "clean"]
@@ -953,6 +1126,19 @@ def make_handler(service: SFSSService, authenticator):
                     "min_free_bytes": str(min_free_gb * 1024 ** 3),
                     "clamav_host": clamav_host, "clamav_port": str(clamav_port), "yara_rules": yara_rules,
                 }
+                clamav_restart_required = False
+                if "clamav_max_files" in data:
+                    from .scanner_policy import read_max_files, validate_max_files
+                    try:
+                        requested_max_files = validate_max_files(data["clamav_max_files"])
+                    except ValueError as exc:
+                        raise ServiceError(400, str(exc)) from exc
+                    try:
+                        current_max_files = read_max_files(service.settings.clamav_config_file)
+                    except (OSError, ValueError) as exc:
+                        raise ServiceError(503, "deployed ClamAV policy is unavailable; file-count changes were not saved") from exc
+                    values["clamav_max_files"] = str(requested_max_files)
+                    clamav_restart_required = requested_max_files != current_max_files
                 projected = {row["key"]:row["value"] for row in service.store.all(
                     "SELECT key,value FROM system_config ORDER BY key")}
                 projected.update(values)
@@ -960,7 +1146,7 @@ def make_handler(service: SFSSService, authenticator):
                     ({"key":key, "value":value} for key, value in sorted(projected.items())))
                 accepted = (service.settings.environment != "production" or
                             observed_fingerprint == service.settings.expected_config_sha256)
-                response_status = "updated" if accepted else "staged"
+                response_status = "updated" if accepted and not clamav_restart_required else "staged"
                 updated_at = int(time.time())
                 statements = tuple((
                     "INSERT INTO system_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
@@ -976,7 +1162,9 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond(200, {"status":response_status,
                                           "configuration_accepted":accepted,
                                           "observed_sha256":observed_fingerprint,
-                                          "restart_required":not accepted})
+                                          "restart_required":not accepted,
+                                          "clamav_restart_required":clamav_restart_required,
+                                          "clamav_policy_status":"pending_restart" if clamav_restart_required else "unchanged"})
 
             if method == "POST" and path == ["v1", "admin", "service-identities"]:
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
@@ -1097,18 +1285,19 @@ def make_handler(service: SFSSService, authenticator):
                 if principal["principal_type"] != "service" or not principal["enabled"]:
                     raise ServiceError(409, "token owner must be an enabled service identity")
                 normalized = set(str(value) for value in permissions)
-                zone_permissions = {"green":{"inbound_upload","outbound_download"},
-                                    "red":{"inbound_download","outbound_upload"}}
+                # 区域能力来自部署的区域注册表：数据区只能签发其能力范围内的令牌。
+                zone_caps = service.settings.zone_registry.capabilities_of(zone)
                 deployed_permissions = ({"inbound_upload", "inbound_download"}
                                         if service.settings.deployment_mode == "inbound" else
                                         {"outbound_upload", "outbound_download"}
                                         if service.settings.deployment_mode == "outbound" else
                                         {"inbound_upload", "inbound_download", "outbound_upload", "outbound_download"})
-                if zone not in zone_permissions or not normalized or not normalized.issubset(zone_permissions[zone]):
+                if not zone_caps or not normalized or not normalized.issubset(zone_caps):
                     raise ServiceError(400, "service token permissions do not match its zone")
                 if not normalized.issubset(deployed_permissions):
                     raise ServiceError(400, "service token scope belongs to a workflow not deployed here")
-                raw, record = ServiceTokens(service.store).issue(
+                raw, record = ServiceTokens(service.store,
+                                            data_zones=service.settings.zone_registry.data_ids).issue(
                     label=label, username=username, zone=zone,
                     permissions=normalized, expires_at=int(time.time()) + expires_hours * 3600, created_by=actor,
                     audit=self.audit_payload(actor, "admin.service_token.create", "success",
@@ -1164,26 +1353,27 @@ def make_handler(service: SFSSService, authenticator):
 
 
             if method == "GET" and path == ["v1", "objects"]:
+                limit, cursor = self.list_parameters()
                 is_admin = service.store.is_global_admin(actor)
-                if self.zone() == "red":
-                    rows = service.store.all(
-                        "SELECT * FROM objects WHERE state='released' AND (uploader=? OR ?) "
-                        "ORDER BY created_at DESC,id DESC LIMIT 500", (actor, int(is_admin)))
+                parameters = []
+                if self.zone_has("inbound_download"):
+                    where = "state='released' AND (uploader=? OR ?)"
+                    parameters = [actor, int(is_admin)]
                 elif is_admin:
-                    rows = service.store.all(
-                        "SELECT * FROM objects ORDER BY created_at DESC,id DESC LIMIT 500")
+                    where = "1=1"
                 else:
-                    rows = service.store.all(
-                        "SELECT * FROM objects WHERE uploader=? ORDER BY created_at DESC,id DESC LIMIT 500",
-                        (actor,))
+                    where = "uploader=?"
+                    parameters = [actor]
+                rows, next_cursor = self.paged_rows("objects", where, parameters, limit, cursor)
                 self.audit(actor, "object.list", "success", details={"count":len(rows)})
-                return self.respond(200, {"objects": [public_object(row) for row in rows]})
+                return self.respond(200, {"objects": [public_object(row) for row in rows],
+                                         "next_cursor": next_cursor})
 
             if method == "POST" and path == ["v1", "objects"]:
                 if service.settings.environment == "production":
                     raise ServiceError(405, "direct uploads are disabled in production; use multipart upload sessions")
-                if self.zone() != "green":
-                    raise ServiceError(403, "uploads are accepted only from the green zone")
+                if not self.zone_has("inbound_upload"):
+                    raise ServiceError(403, "uploads are accepted only from a zone with inbound_upload capability")
                 service.require_source_ip("inbound", self.client_ip())
                 filename = self.headers.get("X-Filename", "")
                 if not service._valid_filename(filename):
@@ -1203,14 +1393,14 @@ def make_handler(service: SFSSService, authenticator):
                 obj = service.get_object(path[2])
                 if obj["uploader"] != actor and not service.store.is_global_admin(actor):
                     raise ServiceError(404, "object not found")
-                if self.zone() == "red" and obj["state"] != "released":
+                if self.zone_has("inbound_download") and obj["state"] != "released":
                     raise ServiceError(404, "object not found")
                 self.audit(actor, "object.read_metadata", "success", path[2])
                 return self.respond(200, public_object(obj))
 
             if method in {"GET", "HEAD"} and len(path) == 4 and path[:2] == ["v1", "objects"] and path[3] == "download":
-                if self.zone() != "red":
-                    raise ServiceError(403, "downloads are served only to the red zone")
+                if not self.zone_has("inbound_download"):
+                    raise ServiceError(403, "downloads are served only to a zone with inbound_download capability")
                 obj = service.object_for_download(path[2], actor)
                 source = Path(obj["storage_path"])
                 if not self.respond_download(obj, source, method): return
@@ -1218,31 +1408,54 @@ def make_handler(service: SFSSService, authenticator):
                            {"sha256": obj["sha256"], "size": obj["size"], "range": self.headers.get("Range")})
                 return
 
+            if method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"]:
+                transfer_id = path[2]
+                transfer = service.store.one(
+                    "SELECT * FROM outbound_transfers WHERE id=?", (transfer_id,))
+                if not transfer:
+                    raise ServiceError(404, "outbound transfer not found")
+                is_management = service.settings.zone_registry.is_management(self.gateway_role())
+                if is_management:
+                    if not (service.store.is_global_admin(actor) or service.store.is_approver(actor)):
+                        raise ServiceError(403, "outbound management permission required")
+                elif self.zone_has("outbound_download"):
+                    if transfer["uploader"] != actor or transfer["state"] != "released_to_green":
+                        raise ServiceError(404, "outbound transfer not found")
+                elif self.zone_has("outbound_upload"):
+                    if transfer["uploader"] != actor:
+                        raise ServiceError(404, "outbound transfer not found")
+                elif transfer["uploader"] != actor and not (
+                        service.store.is_global_admin(actor) or service.store.is_approver(actor)):
+                    raise ServiceError(404, "outbound transfer not found")
+                self.audit(actor, "outbound.read_metadata", "success", transfer_id)
+                return self.respond(200, public_outbound(transfer))
+
             if method == "GET" and path == ["v1", "outbound"]:
+                limit, cursor = self.list_parameters()
                 is_admin = service.store.is_global_admin(actor)
                 sees_all = is_admin or service.store.is_approver(actor)
-                if self.zone() == "green":
-                    # The green portal is a personal space: an approved release
-                    # is visible only to its submitter (the intended green
-                    # receiver). Admins/approvers inspect everything through
-                    # the management console instead.
-                    rows = service.store.all(
-                        "SELECT * FROM outbound_transfers WHERE state='released_to_green' AND uploader=? "
-                        "ORDER BY created_at DESC,id DESC LIMIT 500", (actor,))
+                parameters = []
+                if self.zone_has("outbound_download"):
+                    # 接收区门户是个人空间：已批准放行只对提交人可见；
+                    # 管理员/审批员通过管理控制台查看全部。
+                    where = "state='released_to_green' AND uploader=?"
+                    parameters = [actor]
                 elif sees_all:
-                    rows = service.store.all(
-                        "SELECT * FROM outbound_transfers ORDER BY created_at DESC,id DESC LIMIT 500")
+                    where = "1=1"
                 else:
-                    rows = service.store.all(
-                        "SELECT * FROM outbound_transfers WHERE uploader=? ORDER BY created_at DESC,id DESC LIMIT 500",
-                        (actor,))
+                    where = "uploader=?"
+                    parameters = [actor]
+                rows, next_cursor = self.paged_rows(
+                    "outbound_transfers", where, parameters, limit, cursor)
                 self.audit(actor, "outbound.list", "success", details={"count":len(rows)})
-                return self.respond(200, {"transfers": [public_outbound(row) for row in rows]})
+                return self.respond(200, {"transfers": [public_outbound(row) for row in rows],
+                                         "next_cursor": next_cursor})
 
             if method == "POST" and path == ["v1", "outbound"]:
                 if service.settings.environment == "production":
                     raise ServiceError(405, "direct uploads are disabled in production; use multipart upload sessions")
-                if self.zone() != "red": raise ServiceError(403, "outbound uploads are accepted only from the red zone")
+                if not self.zone_has("outbound_upload"):
+                    raise ServiceError(403, "outbound uploads are accepted only from a zone with outbound_upload capability")
                 service.require_source_ip("outbound", self.client_ip())
                 filename = self.headers.get("X-Filename", "")
                 if not service._valid_filename(filename): raise ServiceError(400, "valid X-Filename header required")
@@ -1257,7 +1470,7 @@ def make_handler(service: SFSSService, authenticator):
 
             if method == "POST" and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "decision":
                 data = self.read_json()
-                if self.zone() in {"green", "red"}:
+                if service.settings.zone_registry.is_data(self.zone()):
                     raise ServiceError(403, "approval decisions are available only from the management plane")
                 if not isinstance(data.get("approved"), bool): raise ServiceError(400, "approved must be boolean")
                 transfer = service.decide_outbound(path[2], data["approved"], str(data.get("comment", ""))[:1000], actor)
@@ -1265,7 +1478,8 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond(200, public_outbound(transfer))
 
             if method in {"GET", "HEAD"} and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "download":
-                if self.zone() != "green": raise ServiceError(403, "outbound downloads are served only to the green zone")
+                if not self.zone_has("outbound_download"):
+                    raise ServiceError(403, "outbound downloads are served only to a zone with outbound_download capability")
                 transfer = service.outbound_for_download(path[2], actor); source = Path(transfer["storage_path"])
                 if not self.respond_download(transfer, source, method): return
                 self.audit(actor, "outbound.download", "success", path[2],
@@ -1274,8 +1488,9 @@ def make_handler(service: SFSSService, authenticator):
 
             if method == "POST" and path == ["v1", "uploads"]:
                 data = self.read_json(); direction = str(data.get("direction", ""))
-                required_zone = "green" if direction == "inbound" else "red" if direction == "outbound" else ""
-                if not required_zone or self.zone() != required_zone:
+                allowed_sources = service.settings.zone_registry.zones_with(direction + "_upload") \
+                    if direction in {"inbound", "outbound"} else frozenset()
+                if not allowed_sources or self.zone() not in allowed_sources:
                     raise ServiceError(403, "upload session is not allowed from this zone")
                 self.require_service_permission(identity, "inbound_upload" if direction == "inbound" else "outbound_upload")
                 service.require_source_ip(direction, self.client_ip())
@@ -1293,8 +1508,8 @@ def make_handler(service: SFSSService, authenticator):
 
             if method == "GET" and len(path) == 3 and path[:2] == ["v1", "uploads"]:
                 session = service.get_upload_session(path[2], actor)
-                expected_zone = "green" if session["direction"] == "inbound" else "red"
-                if self.zone() in {"green", "red"} and self.zone() != expected_zone:
+                expected = service.settings.zone_registry.zones_with(session["direction"] + "_upload")
+                if service.settings.zone_registry.is_data(self.zone()) and self.zone() not in expected:
                     raise ServiceError(403, "upload session is not visible from this zone")
                 self.audit(actor, "upload.session.read", "success", path[2],
                            {"direction":session["direction"], "state":session["state"]})
@@ -1302,8 +1517,8 @@ def make_handler(service: SFSSService, authenticator):
 
             if method == "DELETE" and len(path) == 3 and path[:2] == ["v1", "uploads"]:
                 session = service.get_upload_session(path[2], actor)
-                expected_zone = "green" if session["direction"] == "inbound" else "red"
-                if self.zone() in {"green", "red"} and self.zone() != expected_zone:
+                expected = service.settings.zone_registry.zones_with(session["direction"] + "_upload")
+                if service.settings.zone_registry.is_data(self.zone()) and self.zone() not in expected:
                     raise ServiceError(403, "upload cancellation is not allowed from this zone")
                 service.cancel_upload_session(path[2], actor)
                 self.audit(actor, "upload.session.cancel", "success", path[2],
@@ -1312,8 +1527,8 @@ def make_handler(service: SFSSService, authenticator):
 
             if method == "PUT" and len(path) == 5 and path[:2] == ["v1", "uploads"] and path[3] == "parts":
                 session = service.get_upload_session(path[2], actor)
-                expected_zone = "green" if session["direction"] == "inbound" else "red"
-                if self.zone() != expected_zone: raise ServiceError(403, "upload part is not allowed from this zone")
+                if self.zone() not in service.settings.zone_registry.zones_with(session["direction"] + "_upload"):
+                    raise ServiceError(403, "upload part is not allowed from this zone")
                 service.require_source_ip(session["direction"], self.client_ip())
                 try: part_number = int(path[4]); length = int(self.headers.get("Content-Length", "0"))
                 except ValueError as exc: raise ServiceError(400, "invalid part number or Content-Length") from exc
@@ -1328,8 +1543,8 @@ def make_handler(service: SFSSService, authenticator):
 
             if method == "POST" and len(path) == 4 and path[:2] == ["v1", "uploads"] and path[3] == "complete":
                 session = service.get_upload_session(path[2], actor)
-                expected_zone = "green" if session["direction"] == "inbound" else "red"
-                if self.zone() != expected_zone: raise ServiceError(403, "upload completion is not allowed from this zone")
+                if self.zone() not in service.settings.zone_registry.zones_with(session["direction"] + "_upload"):
+                    raise ServiceError(403, "upload completion is not allowed from this zone")
                 service.require_source_ip(session["direction"], self.client_ip())
                 record = service.complete_upload_session(path[2], actor)
                 self.audit(actor, "upload.session.complete", "success", record["id"],
@@ -1468,6 +1683,10 @@ def create_runtime(settings: Settings):
     settings.data_dir.chmod(0o700)
     store = Store(settings.data_dir / "sfss.db")
     _validate_deployment_database_scope(settings, store)
+    if settings.environment == "production" and legacy_ldap_secret_present(store):
+        raise ValueError(
+            "legacy LDAP bind secret remains in the database; follow the offline migration "
+            "and audited clearing steps in docs/LDAP_SYNC_CREDENTIALS.md before production startup")
     fingerprint = settings.configuration_fingerprint(
         store.all("SELECT key,value FROM system_config ORDER BY key"))
     if settings.environment == "production" and fingerprint != settings.expected_config_sha256:
@@ -1535,6 +1754,7 @@ def create_runtime(settings: Settings):
         store.get_config("clamav_host", settings.clamav_host),
         int(store.get_config("clamav_port", str(settings.clamav_port))),
         store.get_config("yara_rules", settings.yara_rules),
+        clamav_scan_timeout=settings.clamav_scan_timeout_seconds,
     )
     if settings.environment == "production":
         for scanner in scanners:
@@ -1564,7 +1784,9 @@ def create_runtime(settings: Settings):
 
 
 def _validate_deployment_database_scope(settings: Settings, store: Store):
-    if settings.deployment_mode == "combined":
+    # combined 仅限开发评估；bidirectional 是显式接受统一故障域的单核心生产模式。
+    # 两者都同时承载双向工作流，不存在“另一半工作流的记录”可拒绝。
+    if settings.deployment_mode in {"combined", "bidirectional"}:
         return
     if settings.deployment_mode == "inbound":
         checks = (
@@ -1622,7 +1844,7 @@ def validate_listener(settings: Settings, host, unix_socket):
     if unix_socket:
         path = Path(unix_socket)
         if not path.is_absolute(): raise ValueError("SFSS Unix socket path must be absolute")
-        expected_parent = (Path("/run/sfss") if settings.deployment_mode == "combined" else
+        expected_parent = (Path("/run/sfss") if settings.deployment_mode in {"combined", "bidirectional"} else
                            Path(f"/run/sfss-{settings.deployment_mode}"))
         if settings.environment == "production" and path.parent != expected_parent:
             raise ValueError(f"production SFSS Unix socket must be directly under {expected_parent}")

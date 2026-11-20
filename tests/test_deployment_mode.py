@@ -233,6 +233,69 @@ class OutboundSystemTest(DeploymentModeTestBase):
         self.assertIn("outbound_requeued", stats)
 
 
+class BidirectionalSystemTest(DeploymentModeTestBase):
+    """单核心双向模式：P2 统一部署的生产形态，双向工作流共存于一个故障域。"""
+
+    deployment_mode = "bidirectional"
+
+    def setUp(self):
+        super().setUp()
+        self.store.execute("UPDATE users SET approver=1 WHERE username='admin'")
+        self.service.set_outbound_policy({"enabled": True, "approval_provider": "local",
+                                          "allowed_classifications": ["GENERAL"],
+                                          "approval_timeout_hours": 24,
+                                          "download_ttl_hours": 24}, "admin")
+
+    def test_both_transfer_directions_are_served(self):
+        body = b"design handoff"
+        status, _, payload = self.request("POST", "/v1/objects", body, {
+            "Authorization": "Bearer a", "X-SFSS-Zone": "green", "X-Filename": "design.txt",
+            "Content-Length": str(len(body)),
+        })
+        self.assertEqual(202, status)
+        object_id = json.loads(payload)["id"]
+        status, _, downloaded = self.request(
+            "GET", f"/v1/objects/{object_id}/download",
+            headers=self.login_headers("a", "red"))
+        self.assertEqual(200, status)
+        self.assertEqual(body, downloaded)
+        request = json.dumps({"direction": "outbound", "filename": "release.txt",
+                              "total_size": 16, "purpose": "customer delivery"}).encode()
+        status, _, payload = self.request("POST", "/v1/uploads", request, {
+            "Authorization": "Bearer r", "X-SFSS-Zone": "red",
+            "Content-Type": "application/json", "Content-Length": str(len(request)),
+        })
+        self.assertEqual(201, status)
+        self.assertEqual("outbound", json.loads(payload)["direction"])
+
+    def test_zone_bound_sessions_reject_cross_zone_replay(self):
+        # 单核心合并后同域名 Cookie/令牌只剩区域绑定这一道防线，必须拒绝跨区重放。
+        body = json.dumps({"username": "admin", "password": "admin123"}).encode()
+        status, _, payload = self.request("POST", "/v1/auth/login", body, {
+            "X-SFSS-Zone": "green", "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        })
+        self.assertEqual(200, status)
+        token = json.loads(payload)["token"]
+        status, _, _ = self.request("GET", "/v1/me",
+                                    headers={"Authorization": f"Bearer {token}", "X-SFSS-Zone": "green"})
+        self.assertEqual(200, status)
+        status, _, _ = self.request("GET", "/v1/me",
+                                    headers={"Authorization": f"Bearer {token}", "X-SFSS-Zone": "red"})
+        self.assertEqual(401, status)
+        replay = json.dumps({"direction": "inbound", "filename": "replay.txt",
+                             "total_size": 16}).encode()
+        status, _, _ = self.request("POST", "/v1/uploads", replay, {
+            "Authorization": f"Bearer {token}", "X-SFSS-Zone": "red",
+            "Content-Type": "application/json", "Content-Length": str(len(replay)),
+        })
+        self.assertEqual(401, status)
+
+    def test_both_service_token_directions_are_issuable(self):
+        for permission in ("inbound_upload", "outbound_upload"):
+            self.assertEqual(201, self.issue_service_token(permission))
+
+
 class DeploymentModeSettingsTest(unittest.TestCase):
     def test_invalid_mode_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -251,6 +314,20 @@ class DeploymentModeSettingsTest(unittest.TestCase):
                 with self.assertRaises(ValueError) as context:
                     candidate.validate()
                 self.assertNotIn("deployment mode", str(context.exception))
+
+    def test_production_bidirectional_requires_explicit_fault_domain_acceptance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            rejected = Settings(data_dir=Path(temp), environment="production",
+                                deployment_mode="bidirectional")
+            with self.assertRaises(ValueError) as context:
+                rejected.validate()
+            self.assertIn("SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN", str(context.exception))
+            accepted = Settings(data_dir=Path(temp), environment="production",
+                                deployment_mode="bidirectional", accept_unified_fault_domain=True)
+            with self.assertRaises(ValueError) as context:
+                accepted.validate()
+            self.assertNotIn("SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN", str(context.exception))
+            self.assertNotIn("fault domain", str(context.exception))
 
 
 class DeploymentDatabaseScopeTest(unittest.TestCase):
@@ -281,6 +358,29 @@ class DeploymentDatabaseScopeTest(unittest.TestCase):
                 other = "outbound" if mode == "inbound" else "inbound"
                 self.assertTrue(service.workflow_enabled(mode))
                 self.assertFalse(service.workflow_enabled(other))
+
+    def test_bidirectional_runtime_serves_both_workflows_with_mixed_records(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = Settings(data_dir=Path(temp), deployment_mode="bidirectional")
+            store = Store(settings.data_dir / "sfss.db")
+            store.execute("INSERT INTO outbound_policy(id,enabled,approval_provider,"
+                          "updated_at,updated_by) VALUES(1,0,'local',1,'admin')")
+            store.execute("INSERT INTO users(username) VALUES('alice')")
+            store.execute("INSERT INTO objects(id,uploader,filename,size,sha256,media_type,"
+                          "type_known,type_conflict,state,storage_path,created_at,updated_at,expires_at) "
+                          "VALUES('o1','alice','x.txt',1,'h','text/plain',1,0,'expired','none',1,1,1)")
+            service = create_runtime(settings)
+            self.assertTrue(service.workflow_enabled("inbound"))
+            self.assertTrue(service.workflow_enabled("outbound"))
+
+    def test_bidirectional_socket_parent_is_the_unified_run_directory(self):
+        from sfss.server import validate_listener
+        with tempfile.TemporaryDirectory() as temp:
+            settings = Settings(data_dir=Path(temp), environment="production",
+                                deployment_mode="bidirectional")
+            validate_listener(settings, None, "/run/sfss/core.sock")
+            with self.assertRaisesRegex(ValueError, "/run/sfss"):
+                validate_listener(settings, None, "/run/sfss-outbound/core.sock")
 
 
 class DeploymentJobQueueTest(unittest.TestCase):

@@ -1,12 +1,14 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+import math
 import shutil
 import re
 import socket
 import struct
 import subprocess
 import tempfile
+import time
 from typing import List
 
 
@@ -52,23 +54,39 @@ class MockScanner(Scanner):
 class ClamAVScanner(Scanner):
     name = "clamav"
 
-    def __init__(self, host: str, port: int, timeout: float = 15.0):
+    def __init__(self, host: str, port: int, timeout: float = 15.0, scan_timeout: float = 1860.0):
+        if not math.isfinite(scan_timeout) or not 0 < scan_timeout <= 86400:
+            raise ValueError("ClamAV scan timeout must be positive and at most 86400 seconds")
         self.host, self.port, self.timeout = host, port, timeout
+        self.scan_timeout = scan_timeout
 
     def scan(self, path: Path) -> ScanResult:
+        phase, limit = "connect", self.timeout
+        deadline = time.monotonic() + self.scan_timeout
+
+        def remaining(sock):
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError
+            sock.settimeout(seconds)
         try:
             with socket.create_connection((self.host, self.port), self.timeout) as sock:
-                sock.settimeout(self.timeout)
+                phase, limit = "stream", self.scan_timeout
+                remaining(sock)
                 sock.sendall(b"zINSTREAM\0")
                 with path.open("rb") as stream:
                     while True:
                         block = stream.read(1024 * 1024)
                         if not block:
                             break
+                        remaining(sock)
                         sock.sendall(struct.pack("!I", len(block)) + block)
+                remaining(sock)
                 sock.sendall(struct.pack("!I", 0))
+                phase = "response"
                 reply = bytearray()
                 while b"\0" not in reply and len(reply) <= 64 * 1024:
+                    remaining(sock)
                     block = sock.recv(4096)
                     if not block: break
                     reply.extend(block)
@@ -83,6 +101,8 @@ class ClamAVScanner(Scanner):
             if text.startswith("stream: ") and text.endswith(" FOUND"):
                 return ScanResult(self.name, "infected", text[:500])
             return ScanResult(self.name, "error", text[:500] or "empty response")
+        except (TimeoutError, socket.timeout):
+            return ScanResult(self.name, "error", f"ClamAV {phase} timeout after {limit:g} seconds")
         except Exception as exc:
             return ScanResult(self.name, "error", f"unavailable: {type(exc).__name__}")
 
@@ -155,11 +175,11 @@ class YaraScanner(Scanner):
         return ScanResult(self.name, "clean", "yara executable and rules available")
 
 
-def build_scanners(names: str, host: str, port: int, yara_rules: str) -> List[Scanner]:
+def build_scanners(names: str, host: str, port: int, yara_rules: str, clamav_scan_timeout: float = 1860.0) -> List[Scanner]:
     scanners: List[Scanner] = []
     for name in (part.strip() for part in names.split(",")):
         if name == "mock": scanners.append(MockScanner())
-        elif name == "clamav": scanners.append(ClamAVScanner(host, port))
+        elif name == "clamav": scanners.append(ClamAVScanner(host, port, scan_timeout=clamav_scan_timeout))
         elif name == "yara": scanners.append(YaraScanner(yara_rules))
         elif name: raise ValueError(f"unknown scanner adapter: {name}")
     if not scanners:

@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from .auth import valid_username
+from .config import read_private_credential
 
 
 class LdapSyncError(Exception):
@@ -24,6 +25,35 @@ CONFIG_DEFAULTS = {
 _KEY_PREFIX = "ldap_sync_"
 _DN_PATTERN = re.compile(r"^[\x20-\x7e]{1,256}$")
 _ATTRIBUTE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_LEGACY_CREDENTIAL_MESSAGE = (
+    "检测到数据库中的旧 LDAP Bind 密码；同步已阻断。请按 docs/LDAP_SYNC_CREDENTIALS.md "
+    "离线完成凭据文件配置和审计清除后重试。")
+
+
+def legacy_ldap_secret_present(store) -> bool:
+    """Report presence only; never return or log a legacy database credential."""
+    row = store.one(
+        "SELECT CASE WHEN bind_secret!='' THEN 1 ELSE 0 END AS present "
+        "FROM ldap_sync_state WHERE id=1") or {}
+    return bool(row.get("present"))
+
+
+def _ldap_sync_password(settings) -> str:
+    path = getattr(settings, "ldap_sync_bind_password_file", "") or ""
+    if not path:
+        raise LdapSyncError("未配置 LDAP 同步 Bind 凭据文件（SFSS_LDAP_SYNC_BIND_PASSWORD_FILE）")
+    try:
+        password = read_private_credential(path, "LDAP sync bind password", data_dir=settings.data_dir)
+    except ValueError as exc:
+        raise LdapSyncError(str(exc)) from exc
+    expected_digest = getattr(settings, "ldap_sync_bind_password_sha256", "") or ""
+    if settings.environment == "production":
+        import hashlib
+        import hmac
+        actual_digest = hashlib.sha256(password.encode("utf-8")).hexdigest()
+        if not expected_digest or not hmac.compare_digest(actual_digest, expected_digest):
+            raise LdapSyncError("LDAP 同步 Bind 凭据文件自进程启动后已变化；请重启并重新生成配置指纹")
+    return password
 
 
 def _load_raw(store) -> Dict:
@@ -42,9 +72,18 @@ def _load_raw(store) -> Dict:
 def ldap_sync_document(store, settings) -> Dict:
     config = _load_raw(store)
     state = store.one(
-        "SELECT last_run_at,last_status,last_summary,bind_secret FROM ldap_sync_state WHERE id=1") or {}
+        "SELECT last_run_at,last_status,last_summary FROM ldap_sync_state WHERE id=1") or {}
     document = dict(config)
-    document["bind_password_set"] = bool(state.get("bind_secret"))
+    legacy_present = legacy_ldap_secret_present(store)
+    try:
+        _ldap_sync_password(settings)
+        credential_available = True
+    except LdapSyncError:
+        credential_available = False
+    document["bind_password_set"] = credential_available
+    document["legacy_credentials_present"] = legacy_present
+    document["credential_file_configured"] = bool(
+        getattr(settings, "ldap_sync_bind_password_file", ""))
     document["production_staged"] = settings.environment == "production"
     document["last_run"] = None
     if state.get("last_run_at"):
@@ -90,12 +129,9 @@ def save_ldap_sync_config(store, settings, data: Dict, actor: str, audit=None) -
             if not isinstance(data[name], str):
                 raise LdapSyncError(f"{name} 必须是字符串")
             doc[name] = data[name].strip()
-    password = data.get("bind_password")
-    if password is not None and not isinstance(password, str):
-        raise LdapSyncError("bind_password 必须是字符串")
-    if password: 
-        if len(password) > 256 or any(ord(ch) < 32 for ch in password):
-            raise LdapSyncError("bind_password 包含非法字符或超长")
+    if "bind_password" in data:
+        raise LdapSyncError(
+            "不接受 bind_password 写入；请通过 SFSS_LDAP_SYNC_BIND_PASSWORD_FILE 配置受控凭据文件")
     if not doc["user_filter"]: doc["user_filter"] = CONFIG_DEFAULTS["user_filter"]
     if not doc["username_attribute"]: doc["username_attribute"] = CONFIG_DEFAULTS["username_attribute"]
     if doc["enabled"]:
@@ -114,9 +150,8 @@ def save_ldap_sync_config(store, settings, data: Dict, actor: str, audit=None) -
         raise LdapSyncError("用户过滤器必须是形如 (objectClass=person) 的括号表达式")
     if not _ATTRIBUTE_PATTERN.fullmatch(doc["username_attribute"]):
         raise LdapSyncError("用户名属性只能包含字母、数字、下划线和连字符")
-    state = store.one("SELECT bind_secret FROM ldap_sync_state WHERE id=1") or {}
-    if doc["enabled"] and not (state.get("bind_secret") or password):
-        raise LdapSyncError("启用同步前必须先配置 Bind 密码")
+    if doc["enabled"]:
+        _ldap_sync_password(settings)
     now = int(time.time())
     statements = []
     for name, value in doc.items():
@@ -126,10 +161,6 @@ def save_ldap_sync_config(store, settings, data: Dict, actor: str, audit=None) -
             "INSERT INTO system_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
             (_KEY_PREFIX + name, stored, now, actor)))
-    if password:
-        statements.append((
-            "INSERT INTO ldap_sync_state(id,bind_secret) VALUES(1,?) "
-            "ON CONFLICT(id) DO UPDATE SET bind_secret=excluded.bind_secret", (password,)))
     audited = dict(audit) if audit is not None else {
         "request_id": f"ldap-sync-config-{now}", "actor": actor,
         "action": "admin.ldap_sync.config", "object_id": None, "outcome": "success",
@@ -138,7 +169,8 @@ def save_ldap_sync_config(store, settings, data: Dict, actor: str, audit=None) -
     details.update({"enabled": doc["enabled"], "uri": doc["uri"], "base_dn": doc["base_dn"],
                     "approver_group_dn": doc["approver_group_dn"],
                     "deprovision_missing": doc["deprovision_missing"],
-                    "bind_password_changed": bool(password)})
+                    "bind_password_file_configured": bool(
+                        getattr(settings, "ldap_sync_bind_password_file", ""))})
     audited["details"] = details
     store.transaction_audited(tuple(statements), audit=audited)
     return ldap_sync_document(store, settings)
@@ -222,10 +254,9 @@ def run_ldap_sync(store, settings, directory=None, actor: str = "system") -> Dic
     config = _load_raw(store)
     if not config["enabled"]:
         raise LdapSyncError("LDAP 同步未启用")
-    state = store.one("SELECT bind_secret FROM ldap_sync_state WHERE id=1") or {}
-    password = state.get("bind_secret") or ""
-    if directory is None and not password:
-        raise LdapSyncError("未配置 Bind 密码，无法连接目录")
+    if legacy_ldap_secret_present(store):
+        raise LdapSyncError(_LEGACY_CREDENTIAL_MESSAGE)
+    password = _ldap_sync_password(settings)
     started_ms = int(time.time() * 1000)
     owns_directory = directory is None
     try:

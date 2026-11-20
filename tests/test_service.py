@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from sfss.auth import LocalAuthenticator, ServiceTokens
+from sfss.approvals import relay_signature
 from sfss.config import Settings
 from sfss.db import Store
 from sfss.jobs import InlineJobQueue, JobQueue
@@ -85,6 +86,17 @@ class ServiceTest(unittest.TestCase):
         return replace(candidate, expected_config_sha256=candidate.configuration_fingerprint(
             self.store.all("SELECT key,value FROM system_config ORDER BY key")))
 
+    def test_quarantine_reason_is_persisted_audited_and_logged(self):
+        with self.assertLogs("sfss.scan", level="WARNING") as captured:
+            obj = self.upload("layout.gds", b"\x00\x01\x02\x03")
+        details = json.loads(obj["scan_detail"])
+        self.assertIn({"scanner":"type-policy", "status":"error", "detail":"unknown file content type"}, details)
+        event = self.store.one("SELECT details FROM audit_events WHERE object_id=? AND action='object.state_changed' ORDER BY id DESC LIMIT 1", (obj["id"],))
+        self.assertEqual(details, json.loads(event["details"])["scan_detail"])
+        self.assertIn(obj["id"], captured.output[-1])
+        self.assertIn("unknown file content type", captured.output[-1])
+        self.assertIn('"state": "quarantined"', captured.output[-1])
+
     def test_clean_known_content_is_released_and_hashed(self):
         obj = self.upload("notes.txt", b"hello secure shuttle\n")
         self.assertEqual("released", obj["state"])
@@ -96,6 +108,7 @@ class ServiceTest(unittest.TestCase):
     def test_content_extension_conflict_is_quarantined(self):
         obj = self.upload("deceptive.pdf", b"PK\x03\x04archive")
         self.assertEqual("quarantined", obj["state"])
+        self.assertIn("filename extension conflicts", obj["scan_detail"])
         with self.assertRaises(ServiceError):
             self.service.object_for_download(obj["id"], "reader")
 
@@ -535,13 +548,31 @@ class ServiceTest(unittest.TestCase):
         )
         service = SFSSService(configured, self.store, [MockScanner()], InlineJobQueue())
         service.set_outbound_policy(policy, "admin")
-        with patch("sfss.service.WeComApprovalProvider.create", return_value="relay-request-1"):
+        captured = {}
+        def transport(_provider, body, headers):
+            captured.update(body=body, headers=headers)
+            return b'{"approval_id":"relay-request-1"}'
+        with patch("sfss.approvals.WeComApprovalProvider._post", transport):
             transfer = service.upload_outbound("relay.txt", io.BytesIO(b"relay payload"),
                                                len(b"relay payload"), "alice")
         self.assertEqual("pending_approval", transfer["state"])
         self.assertEqual("relay-request-1", transfer["approval_id"])
+        submission = json.loads(captured["body"])
+        self.assertNotIn("project_id", submission)
+        self.assertEqual(transfer["id"], submission["transfer_id"])
+        self.assertEqual(transfer["sha256"], submission["sha256"])
+        self.assertEqual(transfer["uploader"], submission["uploader"])
+        timestamp = captured["headers"]["X-SFSS-Approval-Timestamp"]
+        nonce = captured["headers"]["X-SFSS-Approval-Nonce"]
+        self.assertEqual(relay_signature("s" * 32, timestamp, nonce, captured["body"]),
+                         captured["headers"]["X-SFSS-Approval-Signature"])
         with self.assertRaisesRegex(ServiceError, "cannot be decided locally"):
             service.decide_outbound(transfer["id"], True, "bypass", "approver")
+        with patch("sfss.approvals.WeComApprovalProvider._post",
+                   lambda _provider, _body, _headers: b'{"approval_id":"invalid id"}'):
+            failed = service.upload_outbound("relay-failed.txt", io.BytesIO(b"relay unavailable"),
+                                             len(b"relay unavailable"), "alice")
+        self.assertEqual("quarantined", failed["state"])
 
     def test_download_integrity_failure_expires_tampered_payload(self):
         obj = self.upload("notes.txt", b"original")

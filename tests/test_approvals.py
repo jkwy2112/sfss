@@ -30,7 +30,7 @@ class ApprovalRelayTest(unittest.TestCase):
         def transport(body, headers):
             captured.update(body=body, headers=headers)
             return b'{"approval_id":"wecom-approval_123"}'
-        transfer = {"id":"t1", "project_id":"p1", "uploader":"alice", "filename":"design.gds",
+        transfer = {"id":"t1", "uploader":"alice", "filename":"design.gds",
                     "size":42, "sha256":"a" * 64, "media_type":"application/octet-stream",
                     "classification":"GDS"}
         approval_id = WeComApprovalProvider(self.settings, transport).create(transfer)
@@ -40,11 +40,12 @@ class ApprovalRelayTest(unittest.TestCase):
         self.assertEqual(relay_signature("s" * 32, timestamp, nonce, captured["body"]),
                          captured["headers"]["X-SFSS-Approval-Signature"])
         self.assertEqual("t1", json.loads(captured["body"])["transfer_id"])
+        self.assertNotIn("project_id", json.loads(captured["body"]))
 
     def test_invalid_relay_response_fails_closed(self):
         with self.assertRaisesRegex(RuntimeError, "invalid approval id"):
             WeComApprovalProvider(self.settings, lambda _body, _headers: b'{"approval_id":"bad id"}').create(
-                {"id":"t1", "project_id":"p1", "uploader":"alice", "filename":"x",
+                {"id":"t1", "uploader":"alice", "filename":"x",
                  "size":1, "sha256":"a" * 64, "media_type":"text/plain", "classification":"GENERAL"})
 
     def test_relay_configuration_rejects_shared_directional_key(self):

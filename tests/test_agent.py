@@ -12,11 +12,22 @@ from unittest.mock import patch
 from urllib.request import ProxyHandler
 
 from sfss.agent import (API, AgentError, FileSliceBody, download, file_identity, hash_file_slice,
-                        load_state, read_private_agent_secret, read_token_file, save_state,
+                        get_record, load_state, read_private_agent_secret, read_token_file, save_state,
                         ssl_context, upload, validate_production_agent_args)
 
 
 class AgentTest(unittest.TestCase):
+    def test_outbound_record_lookup_uses_direct_id_endpoint(self):
+        class FakeAPI:
+            def __init__(self): self.calls = []
+            def json(self, method, path, value=None, headers=None):
+                self.calls.append((method, path))
+                return {"id":"transfer id", "state":"released_to_green"}
+        api = FakeAPI()
+        result = get_record(api, "outbound", "transfer id")
+        self.assertEqual("released_to_green", result["state"])
+        self.assertEqual([("GET", "/v1/outbound/transfer%20id")], api.calls)
+
     def test_agent_token_file_must_be_private_regular_and_not_a_link(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); token = root / "token"

@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import platform
 from pathlib import Path
@@ -15,7 +16,8 @@ from urllib.parse import urlparse
 def read_private_secret(path_value: str, label: str) -> str:
     path = Path(path_value)
     if not path.is_absolute(): raise ValueError(f"{label} secret file path must be absolute")
-    try: descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try: descriptor = os.open(str(path), flags)
     except OSError as exc: raise ValueError(f"{label} secret file is unavailable or unsafe") from exc
     try:
         metadata = os.fstat(descriptor)
@@ -31,6 +33,83 @@ def read_private_secret(path_value: str, label: str) -> str:
     if len(secret) < 32 or any(ord(character) < 33 or ord(character) > 126 for character in secret):
         raise ValueError(f"{label} secret file content is invalid")
     return secret
+
+
+def read_private_credential(path_value: str, label: str, *, data_dir: Path,
+                            max_bytes: int = 1024) -> str:
+    """Read a short password outside SFSS data via no-follow path components."""
+    path = Path(path_value)
+    if not path.is_absolute(): raise ValueError(f"{label} file path must be absolute")
+    data_lexical = Path(os.path.abspath(data_dir))
+    data_resolved = Path(data_dir).resolve(strict=False)
+    lexical_path = Path(os.path.abspath(path))
+    try: resolved_path = lexical_path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{label} file path is unavailable or unsafe") from exc
+    if any(_path_within(root, candidate)
+           for root in (data_lexical, data_resolved)
+           for candidate in (lexical_path, resolved_path)):
+        raise ValueError(f"{label} file must be outside the SFSS data directory")
+
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = -1
+    try:
+        descriptor = os.open("/", directory_flags)
+        for component in lexical_path.parts[1:-1]:
+            next_descriptor = os.open(component, directory_flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        file_descriptor = os.open(lexical_path.name, flags, dir_fd=descriptor)
+    except OSError as exc:
+        raise ValueError(f"{label} file is unavailable or unsafe") from exc
+    finally:
+        if descriptor >= 0: os.close(descriptor)
+    try:
+        metadata = os.fstat(file_descriptor)
+        mode = stat.S_IMODE(metadata.st_mode)
+        if (not stat.S_ISREG(metadata.st_mode) or mode not in {0o400, 0o600} or
+                metadata.st_uid != os.geteuid() or
+                not 1 <= metadata.st_size <= max_bytes):
+            raise ValueError(
+                f"{label} file must be owned by the service user, mode 0400 or 0600, "
+                f"and at most {max_bytes} bytes")
+        raw = os.read(file_descriptor, max_bytes + 1)
+        after = os.fstat(file_descriptor)
+        if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns,
+                metadata.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size,
+                                         after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError(f"{label} file changed while reading")
+    finally:
+        os.close(file_descriptor)
+    if len(raw) > max_bytes: raise ValueError(f"{label} file is too large")
+    try: value = raw.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError as exc: raise ValueError(f"{label} file is not UTF-8") from exc
+    if not value or len(value) > max_bytes or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{label} file content is empty or invalid")
+    return value
+
+
+def _path_within(root: Path, path: Path) -> bool:
+    try: return os.path.commonpath((str(root), str(path))) == str(root)
+    except ValueError: return False
+
+
+def validate_ldap_sync_credential_location(path_value: str, data_dir: Path) -> None:
+    """Reject lexical and resolved credential paths under the backed-up data root."""
+    if not path_value: return
+    path = Path(path_value)
+    if not path.is_absolute(): raise ValueError("LDAP sync bind password file path must be absolute")
+    data_lexical = Path(os.path.abspath(data_dir))
+    data_resolved = Path(data_dir).resolve(strict=False)
+    credential_lexical = Path(os.path.abspath(path))
+    try: credential_resolved = credential_lexical.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("LDAP sync bind password file path is unavailable or unsafe") from exc
+    if any(_path_within(root, candidate)
+           for root in (data_lexical, data_resolved)
+           for candidate in (credential_lexical, credential_resolved)):
+        raise ValueError("LDAP sync bind password file must be outside the SFSS data directory")
 
 
 def secret_from_environment(name: str, label: str):
@@ -67,10 +146,20 @@ def trusted_artifact_sha256(path_value: str, label: str) -> str:
 class Settings:
     data_dir: Path
     deployment_mode: str = "combined"
+    accept_unified_fault_domain: bool = False
+    zones_spec: str = ""
+
+    def __post_init__(self):
+        # 区域注册表是派生值（非配置字段）：不参与 dataclass asdict/配置指纹，
+        # 非法 SFSS_ZONES 在构造时即失败关闭。
+        from .zones import parse_zones
+        object.__setattr__(self, "zone_registry", parse_zones(self.zones_spec))
     auth_backend: str = "local"
     scanners: str = "mock"
     clamav_host: str = "127.0.0.1"
     clamav_port: int = 3310
+    clamav_config_file: str = ""
+    clamav_scan_timeout_seconds: float = 1860.0
     clamav_stream_max_bytes: int = 100 * 1024 * 1024
     yara_rules: str = ""
     yara_rules_sha256: str = ""
@@ -89,7 +178,7 @@ class Settings:
     request_header_timeout_seconds: int = 15
     request_io_timeout_seconds: int = 60 * 60
     max_request_workers: int = 128
-    scan_timeout_seconds: int = 30 * 60
+    scan_timeout_seconds: int = 35 * 60
     multipart_chunk_bytes: int = 32 * 1024 * 1024
     upload_session_ttl_seconds: int = 24 * 3600
     environment: str = "development"
@@ -111,6 +200,8 @@ class Settings:
     ldap_fallback_admin: str = ""
     ldap_ca_file: str = ""
     ldap_ca_sha256: str = ""
+    ldap_sync_bind_password_file: str = ""
+    ldap_sync_bind_password_sha256: str = ""
     allow_basic_auth: bool = True
     max_active_uploads_per_user: int = 4
     max_staged_bytes_per_user: int = 4 * 1024 * 1024 * 1024
@@ -133,19 +224,29 @@ class Settings:
     def from_env(cls) -> "Settings":
         auth_backend = os.getenv("SFSS_AUTH_BACKEND", "local")
         environment = os.getenv("SFSS_ENVIRONMENT", "development").lower()
+        data_dir = Path(os.getenv("SFSS_DATA_DIR", "var"))
         manifest_key, manifest_key_file = secret_from_environment(
             "SFSS_MANIFEST_HMAC_KEY", "manifest HMAC")
         relay_submit_key, relay_submit_key_file = secret_from_environment(
             "SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY", "approval relay submission HMAC")
         relay_callback_key, relay_callback_key_file = secret_from_environment(
             "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY", "approval relay callback HMAC")
+        ldap_sync_password_file = os.getenv("SFSS_LDAP_SYNC_BIND_PASSWORD_FILE", "").strip()
+        validate_ldap_sync_credential_location(ldap_sync_password_file, data_dir)
+        ldap_sync_password = (read_private_credential(ldap_sync_password_file, "LDAP sync bind password",
+                                                      data_dir=data_dir)
+                              if ldap_sync_password_file else "")
         return cls(
-            data_dir=Path(os.getenv("SFSS_DATA_DIR", "var")),
+            data_dir=data_dir,
             deployment_mode=os.getenv("SFSS_DEPLOYMENT_MODE", "combined").lower().strip(),
+            accept_unified_fault_domain=os.getenv("SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN", "false").lower() in {"1", "true", "yes"},
+            zones_spec=os.getenv("SFSS_ZONES", "").strip(),
             auth_backend=auth_backend,
             scanners=os.getenv("SFSS_SCANNERS", "mock"),
             clamav_host=os.getenv("SFSS_CLAMAV_HOST", "127.0.0.1"),
             clamav_port=int(os.getenv("SFSS_CLAMAV_PORT", "3310")),
+            clamav_config_file=os.getenv("SFSS_CLAMAV_CONFIG_FILE", ""),
+            clamav_scan_timeout_seconds=float(os.getenv("SFSS_CLAMAV_SCAN_TIMEOUT_SECONDS", "1860")),
             clamav_stream_max_bytes=int(os.getenv("SFSS_CLAMAV_STREAM_MAX_BYTES", str(100 * 1024 * 1024))),
             yara_rules=os.getenv("SFSS_YARA_RULES", ""),
             yara_rules_sha256=os.getenv("SFSS_YARA_RULES_SHA256", "").lower().strip(),
@@ -164,7 +265,7 @@ class Settings:
             request_header_timeout_seconds=int(os.getenv("SFSS_REQUEST_HEADER_TIMEOUT_SECONDS", "15")),
             request_io_timeout_seconds=int(os.getenv("SFSS_REQUEST_IO_TIMEOUT_SECONDS", str(60 * 60))),
             max_request_workers=int(os.getenv("SFSS_MAX_REQUEST_WORKERS", "128")),
-            scan_timeout_seconds=int(os.getenv("SFSS_SCAN_TIMEOUT_SECONDS", str(30 * 60))),
+            scan_timeout_seconds=int(os.getenv("SFSS_SCAN_TIMEOUT_SECONDS", str(35 * 60))),
             multipart_chunk_bytes=int(os.getenv("SFSS_MULTIPART_CHUNK_BYTES", str(32 * 1024 * 1024))),
             upload_session_ttl_seconds=int(os.getenv("SFSS_UPLOAD_SESSION_TTL_SECONDS", str(24 * 3600))),
             environment=environment,
@@ -186,6 +287,9 @@ class Settings:
             ldap_fallback_admin=os.getenv("SFSS_LDAP_FALLBACK_ADMIN", "").strip(),
             ldap_ca_file=os.getenv("SFSS_LDAP_CA_FILE", ""),
             ldap_ca_sha256=os.getenv("SFSS_LDAP_CA_SHA256", "").lower().strip(),
+            ldap_sync_bind_password_file=ldap_sync_password_file,
+            ldap_sync_bind_password_sha256=hashlib.sha256(
+                ldap_sync_password.encode("utf-8")).hexdigest() if ldap_sync_password else "",
             allow_basic_auth=os.getenv("SFSS_ALLOW_BASIC_AUTH", "true").lower() in {"1", "true", "yes"},
             max_active_uploads_per_user=int(os.getenv("SFSS_MAX_ACTIVE_UPLOADS_PER_USER", "4")),
             max_staged_bytes_per_user=int(os.getenv("SFSS_MAX_STAGED_BYTES_PER_USER", str(4 * 1024 * 1024 * 1024))),
@@ -272,6 +376,14 @@ class Settings:
                 if read_private_secret(self.manifest_hmac_key_file, "manifest HMAC") != self.manifest_hmac_key:
                     errors.append("manifest HMAC secret binding does not match")
             except ValueError as exc: errors.append(str(exc))
+        if self.ldap_sync_bind_password_file:
+            try:
+                current = read_private_credential(self.ldap_sync_bind_password_file, "LDAP sync bind password",
+                                                  data_dir=self.data_dir)
+                digest = hashlib.sha256(current.encode("utf-8")).hexdigest()
+                if not hmac.compare_digest(digest, self.ldap_sync_bind_password_sha256):
+                    errors.append("LDAP sync bind password file changed since startup")
+            except ValueError as exc: errors.append(str(exc))
         return errors
 
     def configuration_fingerprint(self, persisted=()) -> str:
@@ -286,10 +398,16 @@ class Settings:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def validate(self):
+        validate_ldap_sync_credential_location(self.ldap_sync_bind_password_file, self.data_dir)
+        if self.ldap_sync_bind_password_file:
+            read_private_credential(self.ldap_sync_bind_password_file,
+                                    "LDAP sync bind password", data_dir=self.data_dir)
         if self.environment not in {"development", "test", "production"}:
             raise ValueError("SFSS_ENVIRONMENT must be development, test, or production")
-        if self.deployment_mode not in {"inbound", "outbound", "combined"}:
-            raise ValueError("SFSS_DEPLOYMENT_MODE must be inbound, outbound, or combined")
+        if self.deployment_mode not in {"inbound", "outbound", "combined", "bidirectional"}:
+            raise ValueError("SFSS_DEPLOYMENT_MODE must be inbound, outbound, combined, or bidirectional")
+        # SFSS_ZONES 已在 __post_init__ 解析；ZoneSpecError 是 ValueError 子类，
+        # 非法清单在构造时即失败关闭。
         if self.auth_backend not in {"local", "ldap"}: raise ValueError("SFSS_AUTH_BACKEND must be local or ldap")
         if self.auth_backend == "ldap":
             try:
@@ -315,6 +433,10 @@ class Settings:
             identity_pattern = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._@+\-]{0,126}[A-Za-z0-9])?\Z")
             if any(not identity_pattern.fullmatch(value) for value in bootstrap):
                 raise ValueError("SFSS_BOOTSTRAP_ADMINS contains an invalid LDAP identity")
+        if not math.isfinite(self.clamav_scan_timeout_seconds) or not 0 < self.clamav_scan_timeout_seconds <= 86400:
+            raise ValueError("SFSS_CLAMAV_SCAN_TIMEOUT_SECONDS must be positive and at most 86400 seconds")
+        if self.clamav_config_file and not Path(self.clamav_config_file).is_absolute():
+            raise ValueError("SFSS_CLAMAV_CONFIG_FILE must be absolute")
         if not 1 <= self.clamav_port <= 65535: raise ValueError("SFSS_CLAMAV_PORT is invalid")
         if self.clamav_stream_max_bytes <= 0: raise ValueError("SFSS_CLAMAV_STREAM_MAX_BYTES must be positive")
         if self.max_upload_bytes <= 0: raise ValueError("SFSS_MAX_UPLOAD_BYTES must be positive")
@@ -353,7 +475,11 @@ class Settings:
         if self.environment != "production": return
         errors = []
         if self.deployment_mode == "combined":
-            errors.append("production requires a single-purpose inbound or outbound deployment mode")
+            errors.append("production requires a single-purpose inbound or outbound deployment mode, "
+                          "or an explicitly accepted bidirectional mode")
+        if self.deployment_mode == "bidirectional" and not self.accept_unified_fault_domain:
+            errors.append("production bidirectional mode merges both transfer directions into one fault "
+                          "domain; set SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN=1 to accept that trade-off explicitly")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,127}", self.release_id):
             errors.append("production release ID is required and must be a safe identifier")
         if not re.fullmatch(r"\d+\.\d+\.\d+", self.expected_python_version):
@@ -390,6 +516,8 @@ class Settings:
             errors.append("production concurrent human sessions per user must not exceed 3")
         if self.service_token_max_ttl_seconds > 30 * 24 * 3600:
             errors.append("production service token lifetime must not exceed 30 days")
+        if "clamav" in {name.strip() for name in self.scanners.split(",")} and self.scan_timeout_seconds < self.clamav_scan_timeout_seconds + 60:
+            errors.append("production scan task timeout must exceed ClamAV scan timeout by at least 60 seconds")
         if self.request_header_timeout_seconds > 15:
             errors.append("production request header timeout must not exceed 15 seconds")
         if self.request_io_timeout_seconds > 3600:

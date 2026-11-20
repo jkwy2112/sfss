@@ -213,7 +213,7 @@ def upload(args):
     identity = file_identity(source)
     expected_sha256 = hash_file_slice(source, 0, identity["size"], identity)
     if file_identity(source) != identity: raise AgentError("source file changed while calculating SHA-256")
-    zone = "green" if args.direction == "inbound" else "red"
+    zone = getattr(args, "zone", "") or ("green" if args.direction == "inbound" else "red")
     api = API(args.server, args.token, zone, ssl_context(args), args.allow_http, args.proxy,
               getattr(args, "timeout", 3600))
     state_path = Path(args.state_file) if args.state_file else source.with_name(source.name + ".sfss-upload.json")
@@ -273,10 +273,7 @@ def upload(args):
 def get_record(api: API, direction: str, object_id: str):
     if direction == "inbound":
         return api.json("GET", f"/v1/objects/{quote(object_id)}")
-    rows = api.json("GET", "/v1/outbound")["transfers"]
-    for row in rows:
-        if row["id"] == object_id: return row
-    raise AgentError("outbound object not found or not visible")
+    return api.json("GET", f"/v1/outbound/{quote(object_id)}")
 
 
 def verify_manifest(args, record, signature):
@@ -322,7 +319,7 @@ def open_partial_for_write(path: Path, expected_identity, append: bool):
 
 
 def download(args):
-    zone = "red" if args.direction == "inbound" else "green"
+    zone = getattr(args, "zone", "") or ("red" if args.direction == "inbound" else "green")
     api = API(args.server, args.token, zone, ssl_context(args), args.allow_http, args.proxy,
               getattr(args, "timeout", 3600))
     record = get_record(api, args.direction, args.object_id)
@@ -390,9 +387,13 @@ def parser():
     commands = root.add_subparsers(dest="command", required=True)
     up = commands.add_parser("upload")
     up.add_argument("--direction", choices=("inbound","outbound"), required=True); up.add_argument("--file", required=True)
+    up.add_argument("--zone", default=os.getenv("SFSS_AGENT_ZONE") or "",
+                    help="explicit zone identity (default: derived from direction: green/red)")
     up.add_argument("--parallel", type=int, default=4); up.add_argument("--state-file"); up.set_defaults(action=upload)
     down = commands.add_parser("download")
     down.add_argument("--direction", choices=("inbound","outbound"), required=True)
+    down.add_argument("--zone", default=os.getenv("SFSS_AGENT_ZONE") or "",
+                      help="explicit zone identity (default: derived from direction: red/green)")
     down.add_argument("--object-id", required=True); down.add_argument("--output", required=True)
     down.add_argument("--overwrite", action="store_true")
     down.add_argument("--allow-unsigned", action="store_true", help="development only"); down.set_defaults(action=download)

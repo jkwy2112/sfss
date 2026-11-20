@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from .config import Settings
 from .db import Store
 from .scanners import build_scanners
+from .ldap_sync import legacy_ldap_secret_present
 from . import __version__
 
 
@@ -416,6 +417,8 @@ def preflight(settings: Settings, require_production: bool = True):
             })
             bootstrap = {value.strip() for value in settings.bootstrap_admins.split(",") if value.strip()}
             identity_errors = []
+            if legacy_ldap_secret_present(store):
+                identity_errors.append("a legacy LDAP bind secret remains in the database; offline migration and audited clearing are required")
             if settings.environment == "production" and settings.auth_backend == "ldap":
                 if store.one("SELECT username FROM local_accounts LIMIT 1"):
                     identity_errors.append("local password records exist")
@@ -455,6 +458,7 @@ def preflight(settings: Settings, require_production: bool = True):
                 store.get_config("clamav_host", settings.clamav_host),
                 int(store.get_config("clamav_port", str(settings.clamav_port))),
                 store.get_config("yara_rules", settings.yara_rules),
+                clamav_scan_timeout=settings.clamav_scan_timeout_seconds,
             )
             scanner_results = []
             for scanner in scanners:
@@ -474,6 +478,10 @@ def preflight(settings: Settings, require_production: bool = True):
             record("scanners", {"status":"ok" if scanner_ok else "error", "adapters":scanner_results,
                                 "upload_limit_bytes":persisted_max_upload,
                                 "declared_clamav_stream_max_bytes":settings.clamav_stream_max_bytes})
+
+            from .scanner_policy import pending_policy_errors
+            policy_errors = pending_policy_errors(settings, store)
+            record("clamav_file_count_policy", {"status":"error" if policy_errors else "ok", "errors":policy_errors})
 
             usage = shutil.disk_usage(root)
             reserve = int(store.get_config("min_free_bytes", str(settings.min_free_bytes)))
@@ -500,7 +508,7 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
     if destination.exists(): raise OperationError("restore target must not already exist")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".sfss-restore-", dir=str(destination.parent)))
-    descriptor = -1
+    descriptor = -1; promoted = False; success = False
     try:
         try: descriptor = os.open(str(source), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except OSError as exc: raise OperationError("backup archive is unavailable or unsafe") from exc
@@ -519,7 +527,7 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
             members = archive.getmembers()
             if len(members) > 1_000_000:
                 raise OperationError("backup archive contains too many filesystem entries")
-            seen = set(); extracted_bytes = 0
+            seen = {}; extracted_bytes = 0
             for member in members:
                 name = PurePosixPath(member.name)
                 canonical = name.as_posix()
@@ -527,9 +535,14 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
                         ".." in name.parts or canonical != member.name.rstrip("/")):
                     raise OperationError("backup archive contains an unsafe path")
                 if canonical in seen: raise OperationError("backup archive contains a duplicate path")
-                seen.add(canonical)
                 if not (member.isdir() or member.isreg()):
                     raise OperationError("backup archive contains an unsupported filesystem entry")
+                for parent in name.parents:
+                    parent_name = parent.as_posix()
+                    if parent_name == ".": continue
+                    if parent_name in seen and not seen[parent_name]:
+                        raise OperationError("backup archive contains a file/directory path conflict")
+                seen[canonical] = member.isdir()
                 mode = member.mode & 0o7777
                 if ((member.isdir() and mode != 0o700) or
                         (member.isreg() and mode not in {0o400, 0o600})):
@@ -540,12 +553,58 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
                 member.uid = os.geteuid(); member.gid = os.getegid()
                 member.uname = ""; member.gname = ""
                 if member.isreg(): extracted_bytes += member.size
+            if seen.get("sfss-data") is not True:
+                raise OperationError("backup archive root directory is missing")
             if "sfss-data/backup-manifest.json" not in seen:
                 raise OperationError("backup manifest is missing")
+            # Check every member's ancestors after collecting the complete path
+            # map. This catches conflicts regardless of tar member order in
+            # O(total path depth), without repeatedly scanning all prior names.
+            for member in members:
+                for parent in PurePosixPath(member.name).parents:
+                    parent_name = parent.as_posix()
+                    if parent_name == ".": continue
+                    if parent_name in seen and not seen[parent_name]:
+                        raise OperationError("backup archive contains a file/directory path conflict")
             restore_reserve = 1024 * 1024 * 1024
             if extracted_bytes > max(0, shutil.disk_usage(destination.parent).free - restore_reserve):
                 raise OperationError("insufficient free space and restore safety reserve for declared backup contents")
-            archive.extractall(temporary)
+            # Extract explicitly after validation so runtime filter defaults
+            # and archive metadata cannot loosen SFSS filesystem permissions.
+            directories = {"sfss-data"}
+            for member in members:
+                name = PurePosixPath(member.name)
+                output_path = temporary.joinpath(*name.parts)
+                if member.isdir():
+                    directories.add(name.as_posix())
+                    output_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    output_path.chmod(0o700)
+                    continue
+                parent = output_path.parent
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for directory in (parent, *parent.parents):
+                    if directory == temporary.parent: break
+                    if directory == temporary: continue
+                    directory.chmod(0o700)
+                source_member = archive.extractfile(member)
+                if source_member is None:
+                    raise OperationError("backup archive regular file could not be read")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                descriptor_out = os.open(str(output_path), flags, 0o600)
+                copied = 0
+                with source_member, os.fdopen(descriptor_out, "wb") as output:
+                    while True:
+                        block = source_member.read(1024 * 1024)
+                        if not block: break
+                        copied += len(block)
+                        output.write(block)
+                    output.flush()
+                    os.fsync(output.fileno())
+                if copied != member.size:
+                    raise OperationError("backup archive file size does not match its header")
+                output_path.chmod(0o400 if member.mode & 0o7777 == 0o400 else 0o600)
+            for directory_name in sorted(directories, key=lambda value: value.count("/"), reverse=True):
+                (temporary / directory_name).chmod(0o700)
         after = os.fstat(descriptor)
         if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) !=
                 (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
@@ -583,6 +642,7 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
         if verification["audit"]["head"] != manifest.get("audit_head"):
             raise OperationError("restored audit head does not match backup manifest")
         os.replace(str(restored), str(destination))
+        promoted = True
         final_store = Store(destination / "sfss.db")
         for table in ("objects", "outbound_transfers"):
             for record in final_store.all(f"SELECT id,storage_path FROM {table} WHERE storage_path!=''"):
@@ -594,10 +654,13 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
             final_store.execute("UPDATE upload_parts SET storage_path=? WHERE upload_id=? AND part_number=?",
                                 (str(destination / current.relative_to(restored)), part["upload_id"], part["part_number"]))
         verification = verify_data(destination)
+        success = True
         return {"status":"ok", "target":str(destination), "archive_sha256":observed_sha256,
                 "verified":verification}
     finally:
         if descriptor >= 0: os.close(descriptor)
+        if promoted and not success and destination.exists():
+            shutil.rmtree(destination, ignore_errors=True)
         shutil.rmtree(temporary, ignore_errors=True)
 
 

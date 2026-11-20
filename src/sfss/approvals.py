@@ -45,7 +45,7 @@ class WeComApprovalProvider(ApprovalProvider):
         errors = self.settings.approval_relay_errors()
         if errors: raise RuntimeError("approval relay is not safely configured: " + "; ".join(errors))
         body = json.dumps({
-            "transfer_id": transfer["id"], "project_id": transfer["project_id"],
+            "transfer_id": transfer["id"],
             "uploader": transfer["uploader"], "filename": transfer["filename"],
             "size": transfer["size"], "sha256": transfer["sha256"],
             "media_type": transfer["media_type"], "classification": transfer["classification"],

@@ -8,6 +8,7 @@ import stat
 import threading
 import time
 import uuid
+import logging
 import ipaddress
 import unicodedata
 from typing import BinaryIO, Dict, Optional
@@ -75,6 +76,8 @@ class SFSSService:
                 configured["approval-relay-ca"] = settings.approval_relay_ca_file
             if settings.approval_relay_client_cert_sha256:
                 configured["approval-relay-client-cert"] = settings.approval_relay_client_cert
+            if settings.clamav_config_file:
+                configured["clamav-policy"] = settings.clamav_config_file
             for scanner in scanners:
                 if scanner.name == "yara":
                     configured[f"yara:{scanner.rules_path}"] = scanner.rules_path
@@ -82,7 +85,7 @@ class SFSSService:
                 self._accepted_security_artifacts[label] = (str(Path(path)), self._artifact_identity(path))
 
     def workflow_enabled(self, direction: str) -> bool:
-        return self.settings.deployment_mode in {"combined", direction}
+        return self.settings.deployment_mode in {"combined", "bidirectional", direction}
 
     def require_workflow(self, direction: str):
         if direction not in {"inbound", "outbound"} or not self.workflow_enabled(direction):
@@ -104,6 +107,8 @@ class SFSSService:
             current["approval-relay-ca"] = self.settings.approval_relay_ca_file
         if self.settings.approval_relay_client_cert_sha256:
             current["approval-relay-client-cert"] = self.settings.approval_relay_client_cert
+        if self.settings.clamav_config_file:
+            current["clamav-policy"] = self.settings.clamav_config_file
         for scanner in self.scanners:
             if scanner.name == "yara": current[f"yara:{scanner.rules_path}"] = scanner.rules_path
         observed = {}
@@ -131,6 +136,8 @@ class SFSSService:
         if fingerprint != self.settings.expected_config_sha256:
             errors.append("effective configuration fingerprint drifted")
         errors.extend(self.security_artifact_errors())
+        from .scanner_policy import pending_policy_errors
+        errors.extend(pending_policy_errors(self.settings, self.store))
         return errors
 
     def require_runtime_acceptance(self):
@@ -621,6 +628,7 @@ class SFSSService:
                    "action":"outbound.state_changed",
                    "object_id":transfer_id, "outcome":"success", "source_zone":"isolation",
                    "remote_addr":"local", "details":audit_details})
+        self.log_scan_disposition(transfer_id, "outbound", target, fields.get("scan_detail", current["scan_detail"]))
 
     def get_outbound(self, transfer_id: str) -> Dict:
         self.require_workflow("outbound")
@@ -656,7 +664,9 @@ class SFSSService:
             audited = (dict(audit) if audit is not None else {
                 "request_id":f"outbound-upload-{transfer_id}", "actor":actor,
                 "action":"outbound.upload", "object_id":transfer_id,
-                "outcome":"accepted", "source_zone":"red", "remote_addr":"local", "details":{}})
+                "outcome":"accepted",
+                "source_zone": sorted(self.settings.zone_registry.zones_with("outbound_upload"))[0],
+                "remote_addr":"local", "details":{}})
             audited["object_id"] = transfer_id
             details = dict(audited.get("details") or {})
             details.update({"sha256":digest.hexdigest(), "size":size, "media_type":detected.media_type})
@@ -691,6 +701,8 @@ class SFSSService:
                 self.audit_outbound_scan(transfer, "quarantined", details); return
             results = [scanner.scan(path) for scanner in self.scanners]
             details = [{"scanner": r.scanner, "status": r.status, "detail": r.detail} for r in results]
+            if transfer["type_conflict"]:
+                details.append({"scanner":"type-policy", "status":"error", "detail":"filename extension conflicts with detected content type"})
             if any(r.status != "clean" for r in results) or transfer["type_conflict"]:
                 self.outbound_transition(transfer_id, "quarantined", scan_detail=json.dumps(details, sort_keys=True))
                 self.audit_outbound_scan(transfer, "quarantined", details); return
@@ -704,6 +716,10 @@ class SFSSService:
             details.append({"scanner": self.outbound_classifier.name, "status": "clean" if classification.category else "error", "detail": classification.detail})
             policy = self.outbound_policy(); allowed = set(json.loads(policy["allowed_classifications"]))
             if not policy["enabled"] or not classification.category or classification.category not in allowed:
+                reason = ("outbound policy is disabled" if not policy["enabled"] else
+                          "content classification is unknown" if not classification.category else
+                          "content classification is not allowed by outbound policy")
+                details.append({"scanner":"classification-policy", "status":"error", "detail":reason})
                 self.outbound_transition(transfer_id, "quarantined", classification=classification.category, scan_detail=json.dumps(details, sort_keys=True))
                 self.audit_outbound_scan(transfer, "quarantined", details); return
             self.outbound_transition(transfer_id, "classified", classification=classification.category, scan_detail=json.dumps(details, sort_keys=True))
@@ -1040,7 +1056,9 @@ class SFSSService:
             audited = (dict(audit) if audit is not None else {
                 "request_id":f"object-upload-{object_id}", "actor":actor,
                 "action":"object.upload", "object_id":object_id,
-                "outcome":"accepted", "source_zone":"green", "remote_addr":"local", "details":{}})
+                "outcome":"accepted",
+                "source_zone": sorted(self.settings.zone_registry.zones_with("inbound_upload"))[0],
+                "remote_addr":"local", "details":{}})
             audited["object_id"] = object_id
             details = dict(audited.get("details") or {})
             details.update({"sha256":digest.hexdigest(), "size":written,
@@ -1053,6 +1071,19 @@ class SFSSService:
             raise
         self.queue.submit(self.scan_object, object_id)
         return self.get_object(object_id)
+
+    @staticmethod
+    def log_scan_disposition(object_id, direction, target, raw):
+        if target not in {"quarantined", "rejected"}:
+            return
+        try:
+            details = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError):
+            details = []
+        logging.getLogger("sfss.scan").warning("scan_disposition %s", json.dumps({
+            "object_id": object_id, "direction": direction, "state": target,
+            "reason": details or [{"scanner":"pipeline", "status":"error", "detail":"no scan detail recorded"}]
+        }, ensure_ascii=True, sort_keys=True))
 
     def transition(self, object_id: str, target: str, scan_detail=None):
         self.require_workflow("inbound")
@@ -1070,6 +1101,7 @@ class SFSSService:
                    "action":"object.state_changed",
                    "object_id":object_id, "outcome":"success", "source_zone":"isolation",
                    "remote_addr":"local", "details":audit_details})
+        self.log_scan_disposition(object_id, "inbound", target, detail)
 
     def scan_object(self, object_id: str):
         try:
@@ -1101,6 +1133,10 @@ class SFSSService:
                 return
             results = [scanner.scan(path) for scanner in self.scanners]
             details = [{"scanner": r.scanner, "status": r.status, "detail": r.detail} for r in results]
+            if not obj["type_known"]:
+                details.append({"scanner":"type-policy", "status":"error", "detail":"unknown file content type"})
+            if obj["type_conflict"]:
+                details.append({"scanner":"type-policy", "status":"error", "detail":"filename extension conflicts with detected content type"})
             if any(r.status == "infected" for r in results):
                 target = "rejected"
             elif any(r.status != "clean" for r in results) or not obj["type_known"] or obj["type_conflict"]:

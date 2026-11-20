@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -65,7 +65,7 @@ class Store:
                 if row and row[0] > self.SCHEMA_VERSION:
                     raise RuntimeError(
                         f"database schema version {row[0]} is newer than supported version {self.SCHEMA_VERSION}")
-                if row and row[0] < self.SCHEMA_VERSION:
+                if row and row[0] < 3:
                     raise RuntimeError(
                         f"database schema version {row[0]} predates the personal-space model; "
                         "project-scoped databases cannot be migrated automatically. Back up the "
@@ -136,7 +136,7 @@ class Store:
               token_hash TEXT PRIMARY KEY,
               username TEXT NOT NULL REFERENCES users(username),
               auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','legacy')),
-              zone TEXT NOT NULL DEFAULT 'legacy' CHECK(zone IN ('green','red','admin','development','legacy')),
+              zone TEXT NOT NULL DEFAULT 'legacy',
               created_at INTEGER NOT NULL,
               expires_at INTEGER NOT NULL,
               last_seen_at INTEGER NOT NULL,
@@ -148,7 +148,7 @@ class Store:
               token_hash TEXT NOT NULL UNIQUE,
               label TEXT NOT NULL,
               username TEXT NOT NULL REFERENCES users(username),
-              zone TEXT NOT NULL CHECK(zone IN ('green','red')),
+              zone TEXT NOT NULL,
               permissions TEXT NOT NULL,
               created_at INTEGER NOT NULL,
               expires_at INTEGER NOT NULL,
@@ -237,6 +237,14 @@ class Store:
               updated_at INTEGER NOT NULL,
               expires_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS objects_created_id_idx
+              ON objects(created_at DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS objects_uploader_created_id_idx
+              ON objects(uploader,created_at DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS outbound_created_id_idx
+              ON outbound_transfers(created_at DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS outbound_uploader_created_id_idx
+              ON outbound_transfers(uploader,created_at DESC,id DESC);
             CREATE TABLE IF NOT EXISTS upload_parts (
               upload_id TEXT NOT NULL REFERENCES upload_sessions(id) ON DELETE CASCADE,
               part_number INTEGER NOT NULL,
@@ -308,6 +316,51 @@ class Store:
                 db.execute("ALTER TABLE upload_sessions ADD COLUMN purpose TEXT NOT NULL DEFAULT ''")
             if "purpose" not in outbound_columns:
                 db.execute("ALTER TABLE outbound_transfers ADD COLUMN purpose TEXT NOT NULL DEFAULT ''")
+            # v3 -> v4：service_tokens.zone / auth_sessions.zone 的固定区域 CHECK 约束移除，
+            # 区域合法性改由应用层区域注册表（zones.py）按部署清单校验。
+            def _rebuild_without_zone_check(table: str, definition: str) -> None:
+                schema_row = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                ).fetchone()
+                if not schema_row or "CHECK(zone IN ('green','red'" not in schema_row[0]:
+                    return
+                db.execute(f"CREATE TABLE {table}_v4 ({definition})")
+                db.execute(f"INSERT INTO {table}_v4 SELECT * FROM {table}")
+                db.execute(f"DROP TABLE {table}")
+                db.execute(f"ALTER TABLE {table}_v4 RENAME TO {table}")
+
+            _rebuild_without_zone_check("auth_sessions", """
+                    token_hash TEXT PRIMARY KEY,
+                    username TEXT NOT NULL REFERENCES users(username),
+                    auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','legacy')),
+                    zone TEXT NOT NULL DEFAULT 'legacy',
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0
+            """)
+            token_schema = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='service_tokens'"
+            ).fetchone()
+            if token_schema and "CHECK(zone IN ('green','red'))" in token_schema[0]:
+                db.execute("""CREATE TABLE service_tokens_v4 (
+                    id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL,
+                    username TEXT NOT NULL REFERENCES users(username),
+                    zone TEXT NOT NULL,
+                    permissions TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    last_used_at INTEGER,
+                    created_by TEXT NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                )""")
+                db.execute("INSERT INTO service_tokens_v4 SELECT * FROM service_tokens")
+                db.execute("DROP TABLE service_tokens")
+                db.execute("ALTER TABLE service_tokens_v4 RENAME TO service_tokens")
+                db.execute("CREATE INDEX IF NOT EXISTS service_tokens_lookup_idx "
+                           "ON service_tokens(token_hash,revoked,expires_at)")
             if audit_chain_is_new:
                 previous = ""
                 for row in db.execute("SELECT * FROM audit_events ORDER BY id"):
