@@ -1,0 +1,23 @@
+limit_req_zone $binary_remote_addr zone=sfss_api_%%ZONE%%:10m rate=200r/s;
+limit_req_zone $binary_remote_addr zone=sfss_login_%%ZONE%%:10m rate=5r/m;
+limit_conn_zone $binary_remote_addr zone=sfss_client_conn_%%ZONE%%:10m;
+
+server {
+    listen %%LISTEN%% ssl http2;
+    server_name %%SERVER_NAME%%;
+    ssl_certificate /etc/sfss/tls/server.pem;
+    ssl_certificate_key /etc/sfss/tls/server-key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    server_tokens off;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    client_max_body_size %%MAX_BODY%%;
+    client_header_timeout 15s;
+    client_body_timeout 3600s;
+    limit_conn sfss_client_conn_%%ZONE%% 32;
+
+    # 网关只代理清单声明的路由（默认拒绝），具体入口由区域能力档案 routes/%%PROFILE%% 决定。
+%%ROUTES%%
+
+    location / { return 404; }
+}

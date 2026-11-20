@@ -1,0 +1,139 @@
+# 由 render.py 依据区域清单生成的 compose 骨架。
+# %%TOKEN%% 占位符会被替换；区域服务/网络从 zones.env 生成，本文件不含任何区域名。
+name: ${COMPOSE_PROJECT_NAME:-sfss-unified}
+
+x-hardened: &hardened
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 256
+  restart: unless-stopped
+  stop_grace_period: 3700s
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "5"}
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700
+x-nginx: &nginx
+  <<: *hardened
+  image: ${NGINX_IMAGE:?set NGINX_IMAGE}
+  entrypoint: [nginx]
+  command: [-g, "daemon off;"]
+  mem_limit: 256m
+  cpus: 1.0
+
+services:
+  core:
+    <<: *hardened
+    image: ${CORE_IMAGE:?set CORE_IMAGE}
+    mem_limit: 2g
+    cpus: 2.0
+    env_file: ${HOST_STATE_DIR}/config/core.env
+    volumes:
+      - type: bind
+        source: ${HOST_STATE_DIR}/data
+        target: %%CORE_DATA_DIR%%
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/socket
+        target: %%SOCKET_DIR%%
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_SECRETS_DIR}
+        target: /run/credentials/sfss
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [scanner, identity]
+    depends_on:
+      clamav: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('%%CORE_SOCKET%%'); s.close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+  # 蓝区 mTLS 入口：只经 Unix socket 连核心，逐网关独立网络接入（网关互不可达）
+  blue:
+    <<: *nginx
+    volumes:
+      - ${HOST_STATE_DIR}/config/nginx/blue.conf:/etc/nginx/nginx.conf:ro
+      - ${HOST_STATE_DIR}/tls/blue:/etc/sfss/tls:ro
+      - type: bind
+        source: ${HOST_STATE_DIR}/socket
+        target: %%SOCKET_DIR%%
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+%%BLUE_NETWORKS%%
+    depends_on:
+      core: {condition: service_healthy}
+
+%%ZONE_SERVICES%%
+
+  clamav:
+    image: ${CLAMAV_IMAGE:?set CLAMAV_IMAGE}
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 3g
+    cpus: 2.0
+    restart: unless-stopped
+    stop_grace_period: 60s
+    entrypoint: [clamd]
+    command: [--foreground=true, --config-file=/etc/clamav/clamd.conf]
+    volumes:
+      - ${HOST_STATE_DIR}/config/clamd.conf:/etc/clamav/clamd.conf:ro
+      - type: bind
+        source: ${HOST_STATE_DIR}/clamdb
+        target: /var/lib/clamav
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/scanner-tmp
+        target: /tmp
+        bind: {create_host_path: false}
+    networks:
+      scanner:
+        ipv4_address: ${CLAMAV_ADDRESS:-172.31.11.10}
+    healthcheck:
+      test: [CMD-SHELL, "printf 'nPING\\n' | nc -w 3 127.0.0.1 3310 | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+
+  updater:
+    <<: *hardened
+    image: ${UPDATER_IMAGE:?set UPDATER_IMAGE}
+    entrypoint: [python3, /opt/updater.py]
+    mem_limit: 3g
+    cpus: 1.0
+    volumes:
+      - ${HOST_STATE_DIR}/config/updater-freshclam.conf:/etc/sfss/freshclam.conf:ro
+      - type: bind
+        source: ${HOST_STATE_DIR}/clamdb
+        target: /var/lib/clamav
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/updater-socket
+        target: /run/sfss-updater
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [updates]
+    healthcheck:
+      test: [CMD, python3, -c, "import runpy; assert runpy.run_path('/opt/updater.py')['request']('status')['available']"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+networks:
+%%ZONE_NETWORKS%%
+  scanner:
+    internal: true
+    ipam:
+      config: [{subnet: "${SCANNER_SUBNET:-172.31.11.0/24}"}]
+  identity: {}
+  updates: {}
