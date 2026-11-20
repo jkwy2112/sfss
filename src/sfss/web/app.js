@@ -68,8 +68,11 @@ const PAGES = {
   "system-users":      { eyebrow:"SYSTEM",     title:"用户与服务身份",   subtitle:"本地账号、服务身份与管理角色" },
   "system-tokens":     { eyebrow:"SYSTEM",     title:"服务令牌",         subtitle:"Agent 自动化传输令牌的签发与撤销" },
   "system-ldap":       { eyebrow:"SYSTEM",     title:"目录同步",         subtitle:"从企业 LDAP/AD 同步用户目录" },
+  "zone-mgmt":         { eyebrow:"MANAGE",      title:"区域管理",         subtitle:"隔离容器与区域增删改（立即生效）" },
+  "policy-mgmt":       { eyebrow:"MANAGE",      title:"通道策略",         subtitle:"防火墙规则：源→目的、allow/deny、扫描/审批/TTL" },
+  "wecom-mgmt":        { eyebrow:"MANAGE",      title:"企微工作流",       subtitle:"企业微信审批流模板" },
 };
-const ADMIN_PAGES = new Set(["policy","monitor-objects","monitor-sessions","monitor-audit","monitor-scanners","system-config","system-users","system-tokens","system-ldap"]);
+const ADMIN_PAGES = new Set(["policy","monitor-objects","monitor-sessions","monitor-audit","monitor-scanners","system-config","system-users","system-tokens","system-ldap","zone-mgmt","policy-mgmt","wecom-mgmt"]);
 
 function toast(message){ const el=$("#toast"); el.textContent=message; el.classList.add("show"); clearTimeout(window.toastTimer); window.toastTimer=setTimeout(()=>el.classList.remove("show"),2600); }
 async function api(path, options={}){
@@ -252,6 +255,9 @@ async function loadPage(page){
     else if(page==="transfer-inbound"){ applyInboundPortalRules(); await loadObjects(); }
     else if(page==="transfer-outbound"){ applyOutboundPortalRules(); await loadOutbound(); }
     else if(page==="zones"){ renderZoneOverview("#zone-rows"); renderChannelMatrix(); }
+    else if(page==="zone-mgmt"){ await loadZoneMgmt(); }
+    else if(page==="policy-mgmt"){ await loadPolicyMgmt(); }
+    else if(page==="wecom-mgmt"){ await loadWecomMgmt(); }
     else if(ADMIN_PAGES.has(page)){ if(page==="monitor-scanners") void loadClamavDatabase(); await loadAdmin(); }
   }catch(err){ toast(err.message); }
 }
@@ -705,6 +711,85 @@ async function downloadOutbound(transfer){if(adminTransferGuard())return;try{awa
   }
   try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";applyServerZones(me.zones);showApp();await loadHealth();await renderConsole();}catch{showLogin();}
 })();
+
+// ---- F6/F7/F8：区域管理 / 通道策略 / 企微工作流 ----
+async function loadZoneMgmt(){
+  const [containers,zones]=await Promise.all([api("/v1/admin/zone-containers"),api("/v1/admin/managed-zones")]);
+  const cRows=$("#container-rows");cRows.replaceChildren();
+  (containers.containers||[]).forEach(c=>{const tr=document.createElement("tr");
+    const del=document.createElement("td");
+    del.append(actionButton("删除",async()=>{if(!confirm(`删除容器 ${c.name}？`))return;
+      try{await api(`/v1/admin/zone-containers/${c.name}`,{method:"DELETE"});toast("已删除");await loadZoneMgmt();}catch(e){toast(e.message);}},true));
+    tr.append(cell(c.name),cell(c.physical_interface),cell(c.subnet||"—"),cell(c.gateway_address||"—"),del);cRows.append(tr);});
+  const zRows=$("#zone-mgmt-rows");zRows.replaceChildren();
+  (zones.zones||[]).forEach(z=>{const tr=document.createElement("tr");const del=document.createElement("td");
+    del.append(actionButton(z.enabled?"停用":"启用",async()=>{try{
+      await api(`/v1/admin/managed-zones/${z.id}`,{method:"PUT",json:{enabled:!z.enabled}});toast("已更新");await loadZoneMgmt();}catch(e){toast(e.message);}}));
+    del.append(actionButton("删除",async()=>{if(!confirm(`删除区域 ${z.id}？`))return;
+      try{await api(`/v1/admin/managed-zones/${z.id}`,{method:"DELETE"});toast("已删除");await loadZoneMgmt();}catch(e){toast(e.message);}},true));
+    tr.append(cell(z.id),cell(z.display_name),cell(z.kind==="data"?"数据":"管理"),
+      cell((z.capabilities||[]).join(", ")||"—"),cell(z.gateway_cn),cell(z.container_name),
+      cell(z.enabled?"启用":"停用",z.enabled?"status-enabled":"status-disabled"),del);zRows.append(tr);});
+  const select=$("#zone-container");if(select){select.replaceChildren();
+    (containers.containers||[]).forEach(c=>{const o=document.createElement("option");o.value=c.name;o.textContent=c.name;select.append(o);});}
+}
+$("#container-add-btn")?.addEventListener("click",()=>{$("#container-form").hidden=!$("#container-form").hidden;});
+$("#container-cancel")?.addEventListener("click",()=>{$("#container-form").hidden=true;});
+$("#container-form")?.addEventListener("submit",async e=>{e.preventDefault();
+  try{await api("/v1/admin/zone-containers",{method:"POST",json:{name:$("#container-name").value,
+    physical_interface:$("#container-interface").value,subnet:$("#container-subnet").value,
+    gateway_address:$("#container-address").value}});
+    toast("容器已注册");$("#container-form").hidden=true;await loadZoneMgmt();}catch(e){toast(e.message);}});
+$("#zone-add-btn")?.addEventListener("click",()=>{$("#zone-form").hidden=!$("#zone-form").hidden;});
+$("#zone-cancel")?.addEventListener("click",()=>{$("#zone-form").hidden=true;});
+$("#zone-form")?.addEventListener("submit",async e=>{e.preventDefault();
+  const caps=[...document.querySelectorAll(".zone-cap:checked")].map(i=>i.value);
+  try{await api("/v1/admin/managed-zones",{method:"POST",json:{id:$("#zone-id").value,
+    display_name:$("#zone-display-name").value,kind:$("#zone-kind").value,
+    gateway_cn:$("#zone-gateway-cn").value,container_name:$("#zone-container").value,capabilities:caps}});
+    toast("区域已添加");$("#zone-form").hidden=true;await loadZoneMgmt();}catch(e){toast(e.message);}});
+
+async function loadPolicyMgmt(){
+  const data=await api("/v1/admin/channel-policies");const rows=$("#policy-mgmt-rows");rows.replaceChildren();
+  (data.policies||[]).forEach(p=>{const tr=document.createElement("tr");const del=document.createElement("td");
+    del.append(actionButton(p.enabled?"禁用":"启用",async()=>{try{
+      await api(`/v1/admin/channel-policies/${p.id}`,{method:"PUT",json:{enabled:!p.enabled}});toast("已更新");await loadPolicyMgmt();}catch(e){toast(e.message);}}));
+    del.append(actionButton("删除",async()=>{if(!confirm(`删除规则 #${p.id}？`))return;
+      try{await api(`/v1/admin/channel-policies/${p.id}`,{method:"DELETE"});toast("已删除");await loadPolicyMgmt();}catch(e){toast(e.message);}},true));
+    tr.append(cell(String(p.id)),cell(p.source_zone),cell(p.destination_zone),
+      cell(p.action,p.action==="allow"?"status-enabled":"status-disabled"),
+      cell((p.required_scanners||[]).join(",")),cell(p.approval_required?p.approval_provider:"—"),
+      cell(`${Math.floor(p.ttl_seconds/3600)}h`),cell((p.source_cidrs||[]).join(",")),
+      cell(p.enabled?"启用":"停用",p.enabled?"status-enabled":"status-disabled"),del);rows.append(tr);});
+}
+$("#policy-add-btn")?.addEventListener("click",()=>{$("#policy-form").hidden=!$("#policy-form").hidden;});
+$("#policy-cancel")?.addEventListener("click",()=>{$("#policy-form").hidden=true;});
+$("#policy-form")?.addEventListener("submit",async e=>{e.preventDefault();
+  try{await api("/v1/admin/channel-policies",{method:"POST",json:{
+    source_zone:$("#policy-source").value,destination_zone:$("#policy-destination").value,
+    action:$("#policy-action").value,required_scanners:$("#policy-scanners").value.split(",").map(s=>s.trim()),
+    approval_provider:$("#policy-provider").value,approval_required:$("#policy-approval-required").checked,
+    ttl_seconds:Number($("#policy-ttl").value),source_cidrs:$("#policy-cidrs").value.split(",").map(s=>s.trim()),
+    priority:Number($("#policy-priority").value)}});
+    toast("规则已添加");$("#policy-form").hidden=true;await loadPolicyMgmt();}catch(e){toast(e.message);}});
+
+async function loadWecomMgmt(){
+  const data=await api("/v1/admin/wecom-workflows");const rows=$("#wecom-rows");rows.replaceChildren();
+  (data.workflows||[]).forEach(w=>{const tr=document.createElement("tr");const del=document.createElement("td");
+    del.append(actionButton(w.enabled?"禁用":"启用",async()=>{try{
+      await api(`/v1/admin/wecom-workflows/${w.id}`,{method:"PUT",json:{enabled:!w.enabled}});toast("已更新");await loadWecomMgmt();}catch(e){toast(e.message);}}));
+    del.append(actionButton("删除",async()=>{if(!confirm(`删除工作流 ${w.name}？`))return;
+      try{await api(`/v1/admin/wecom-workflows/${w.id}`,{method:"DELETE"});toast("已删除");await loadWecomMgmt();}catch(e){toast(e.message);}},true));
+    tr.append(cell(w.id),cell(w.name),cell(w.template_id),cell(w.corp_id||"—"),cell(w.agent_id||"—"),
+      cell(w.enabled?"启用":"停用",w.enabled?"status-enabled":"status-disabled"),del);rows.append(tr);});
+}
+$("#wecom-add-btn")?.addEventListener("click",()=>{$("#wecom-form").hidden=!$("#wecom-form").hidden;});
+$("#wecom-cancel")?.addEventListener("click",()=>{$("#wecom-form").hidden=true;});
+$("#wecom-form")?.addEventListener("submit",async e=>{e.preventDefault();
+  try{await api("/v1/admin/wecom-workflows",{method:"POST",json:{id:$("#wecom-id").value,
+    name:$("#wecom-name").value,template_id:$("#wecom-template").value,
+    corp_id:$("#wecom-corp").value,agent_id:$("#wecom-agent").value,secret_file:$("#wecom-secret").value}});
+    toast("工作流已添加");$("#wecom-form").hidden=true;await loadWecomMgmt();}catch(e){toast(e.message);}});
 
 // Refresh the visible page while visible so asynchronous scan verdicts appear after upload.
 setInterval(()=>{
