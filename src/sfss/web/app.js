@@ -198,7 +198,7 @@ function modeText(){ return state.deploymentMode==="inbound"?"绿区上传→红
 function pageVisible(page){
   if(page==="transfer-inbound") return inboundAvailable();
   if(page==="transfer-outbound") return outboundAvailable();
-  if(page==="approvals") return outboundAvailable() && (state.approver || state.globalAdmin);
+  if(page==="approvals") return false; // 审批不在侧边栏展示；由仪表盘外发表批准/拒绝按钮直达
   if(ADMIN_PAGES.has(page)) return state.globalAdmin;
   return true;
 }
@@ -400,6 +400,9 @@ function renderPendingApprovals(list){
   const count=Array.isArray(list)?list.length:0;
   const badge=$("#pending-approvals-badge");
   if(badge){ badge.hidden=count<=0; badge.textContent=String(count); }
+  // 审批数量也写入页面标题徽标（仪表盘可见）
+  const hint=$("#dash-outbound-hint");
+  if(hint && count>0) hint.textContent=`${count} 条待审批——可在下方操作`;
 }
 
 async function loadAdmin(){
