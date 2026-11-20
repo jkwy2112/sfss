@@ -36,7 +36,6 @@ SFSS sends canonical UTF-8 JSON (`sort_keys`, compact separators):
   "classification": "GDS",
   "filename": "layout.gds",
   "media_type": "application/octet-stream",
-  "project_id": "chip-a",
   "purpose": "uploader-declared business justification, <=500 chars, may be empty",
   "sha256": "64 lowercase hexadecimal characters",
   "size": 123456,
@@ -44,6 +43,11 @@ SFSS sends canonical UTF-8 JSON (`sort_keys`, compact separators):
   "uploader": "red-user"
 }
 ```
+
+This is the personal-space schema v3 contract. A request belongs to the
+uploader and is identified by `transfer_id`; it has no project or membership
+context. Relays must adopt this contract and must not require or synthesize a
+`project_id` for compatibility with the retired project model.
 
 `purpose` carries the uploader's declared business justification for the
 transfer. The relay **must** surface it verbatim on the approval card (along
@@ -74,7 +78,7 @@ After fully validating and decrypting the official Tencent event, the relay send
 
 `status` is exactly `approved` or `rejected`. `event_id` and `approval_id` use the safe ID character set; `actor` additionally permits `@`. Intermediate, withdrawn, cancelled, unknown, partially approved, or ambiguous Tencent states must not be mapped to `approved`; either withhold a final callback or map an organization-approved terminal denial to `rejected`.
 
-SFSS binds the callback to a stored `wecom` approval ID, current project policy, classification allowlist, expiry, and payload SHA-256. It stores event ID and payload hash durably. Exact retries return `200 duplicate`; reuse of an event ID or nonce with different bytes returns `409`. A local approver cannot decide the transfer.
+SFSS binds the callback to a stored `wecom` approval ID, current global outbound policy, classification allowlist, expiry, and payload SHA-256. It stores event ID and payload hash durably. Exact retries return `200 duplicate`; reuse of an event ID or nonce with different bytes returns `409`. A local approver cannot decide the transfer.
 
 ## Failure and recovery semantics
 

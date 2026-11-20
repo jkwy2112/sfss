@@ -45,7 +45,7 @@ Production instantiates this architecture **twice** as two independent SFSS syst
 - **Inbound system** (`SFSS_DEPLOYMENT_MODE=inbound`): green upload → isolation → scanning → inbound released buffer → red read-only download. Blue host `blue-in-sfss.internal`, data `/srv/sfss-inbound`, socket `/run/sfss-inbound/sfss.sock`, gateways `green-in` / `red-in` / `admin-in`.
 - **Outbound system** (`SFSS_DEPLOYMENT_MODE=outbound`): red upload → outbound isolation → scanning → classification → approval relay → green-release buffer → green download. Blue host `blue-out-sfss.internal`, data `/srv/sfss-outbound`, socket `/run/sfss-outbound/sfss.sock`, gateways `red-out` / `green-out` / `admin-out` (the approval callback exists only here).
 
-Each system owns its database, projects, memberships, service tokens, scanner tier sizing, and audit chain. There is no shared state, shared secret file, or shared service identity between them. Each blue core enforces its single purpose in code: routes, roles, token scopes, job kinds, and network-policy directions of the other workflow return 404/400, and startup fails closed if the other workflow's records appear in the database. Compromise of one system's blue host therefore grants no access to the other direction's data or credentials—use independent gateway CAs and separate LDAP service bindings to preserve that property. A browser user who works in both directions uses the two systems' separate DNS names, so host-only session cookies never collide; each login stays bound to its own system and entrance.
+Each system owns its database, personal spaces, global policies, service tokens, scanner tier sizing, and audit chain. There is no shared state, shared secret file, or shared service identity between them. Each blue core enforces its single purpose in code: routes, roles, token scopes, job kinds, and network-policy directions of the other workflow return 404/400, and startup fails closed if the other workflow's records appear in the database. Compromise of one system's blue host therefore grants no access to the other direction's data or credentials—use independent gateway CAs and separate LDAP service bindings to preserve that property. A browser user who works in both directions uses the two systems' separate DNS names, so host-only session cookies never collide; each login stays bound to its own system and entrance.
 
 ## Minimum network policy
 
@@ -53,9 +53,9 @@ Every row is default-deny except the exact source, destination, protocol, port, 
 
 | Source | Destination | Protocol | Purpose | Required identity/control |
 |---|---|---|---|---|
-| Green clients | Green gateway | TCP/443 | upload; approved outbound download | TLS, application authentication, project/IP policy |
+| Green clients | Green gateway | TCP/443 | upload; approved outbound download | TLS, application authentication, personal ownership/global IP policy |
 | Green gateway | Blue ingress | TCP/8443 | green API proxy | gateway mTLS certificate and current CRL |
-| Red clients/agents | Red-side gateway | TCP/443 | released inbound download; outbound upload | TLS, application/service token, project/IP policy |
+| Red clients/agents | Red-side gateway | TCP/443 | released inbound download; outbound upload | TLS, application/service token, personal ownership/global IP policy |
 | Red-side gateway | Blue ingress | TCP/8443 | red API proxy | gateway mTLS certificate and current CRL |
 | Yellow administrators | Admin gateway | TCP/443 | administration/observability | management CIDR, TLS, LDAP session, MFA upstream |
 | Admin gateway | Blue ingress | TCP/8443 | admin API/callback proxy | admin mTLS certificate and current CRL |
