@@ -1,0 +1,10 @@
+# Optional isolated V2 ASGI/PostgreSQL development environment (Python 3.12).
+# Does not change the Python >=3.9 core or provide a production ingress launcher.
+fastapi==0.162.7
+starlette==1.10.0
+pydantic==2.14.3
+uvicorn==0.54.0
+psycopg[binary]==3.3.9
+httpx==0.28.1
+# Isolated PostgreSQL integration tests only; tested with Python 3.12.
+pgserver==0.1.4

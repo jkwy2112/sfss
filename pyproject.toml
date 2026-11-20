@@ -10,11 +10,16 @@ requires-python = ">=3.9"
 
 [project.optional-dependencies]
 ldap = ["ldap3==2.9.1", "pyasn1==0.6.4"]
+v2 = ["fastapi==0.162.7", "starlette==1.10.0", "pydantic==2.14.3",
+      "uvicorn==0.54.0", "psycopg[binary]==3.3.9"]
 
 [project.scripts]
 sfss = "sfss.server:main"
 sfss-agent = "sfss.agent:main"
 sfss-admin = "sfss.operations:main"
+sfss-v2-api = "sfss.v2_server:main"
+sfss-v2-scan-worker = "sfss.v2_workers:main"
+sfss-v2-release-worker = "sfss.v2_workers:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
