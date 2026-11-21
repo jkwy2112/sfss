@@ -4,20 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>SFSS 安全文件摆渡</title>
-  <script>
-    // XTUI 主题先行：在首帧渲染前设置 data-theme，避免暗色闪白。
-    // 主题持久化：显式选择存 localStorage("sfss-theme")。
-    // 默认始终浅色——不跟随系统偏好，避免刷新时意外变深色。
-    (function () {
-      try {
-        var saved = localStorage.getItem("sfss-theme");
-        document.documentElement.setAttribute("data-theme",
-          saved === "dark" ? "dark" : "light");
-      } catch (e) {
-        document.documentElement.setAttribute("data-theme", "light");
-      }
-    })();
-  </script>
+  
   <script src="/theme-init.js?v=20261121"></script>
   <link rel="stylesheet" href="/styles.css?v=20261121">
 </head>
@@ -144,7 +131,7 @@
             <div class="table-wrap"><table><thead><tr><th>名称</th><th>物理接口</th><th>网段</th><th>网关地址</th><th>操作</th></tr></thead><tbody id="container-rows"></tbody></table></div>
           </div>
 
-          <div class="card info" style="margin-top:16px"><h3>托管区域</h3><p>增删改后立即生效（重建运行时注册表）。新增区域须绑定已有容器。</p></div>
+          <div class="card info" class="section-gap"><h3>托管区域</h3><p>增删改后立即生效（重建运行时注册表）。新增区域须绑定已有容器。</p></div>
           <div class="table-card card">
             <div class="table-heading"><h3>已添加区域</h3><button class="secondary" type="button" id="zone-add-btn">添加区域</button></div>
             <div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>能力</th><th>网关 CN</th><th>容器</th><th>状态</th><th>操作</th></tr></thead><tbody id="zone-mgmt-rows"></tbody></table></div>
@@ -279,7 +266,7 @@
           <div class="card empty">
             <h2>无权访问管理员后台</h2>
             <p class="subtle" id="denied-text">该账号不是平台管理员。</p>
-            <button class="primary" type="button" onclick="location.replace('/')">返回个人空间</button>
+            <button class="primary" type="button">返回个人空间</button>
           </div>
         </section>
 
