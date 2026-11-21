@@ -4,9 +4,45 @@ SFSS is a runnable first-phase foundation for a Fabless-oriented controlled file
 
 `green upload -> isolated storage -> content detection + asynchronous scanning -> released buffer -> red read-only download`
 
-This repository is **not a production security guarantee**. The default scanner is a development mock and the standard-library HTTP server has no TLS termination. The current SQLite-backed scan queue is restart-durable for a single node, but it is not an HA broker. Deploy default mode only as a development/evaluation service until the controls in “Known limits” are addressed.
+This repository is **not a production security guarantee**. The default scanner is a development mock and the standard-library HTTP server has no TLS termination. The current SQLite-backed scan queue is restart-durable for a single node, but it is not an HA broker. Deploy default mode only as a development/evaluation service until the controls in "Known limits" are addressed.
 
 单机入站 Docker 测试请使用 [生产模式 Docker 部署包](deploy/docker-production-inbound/README.md)，包含隔离 LDAPS、真实 ClamAV/YARA 和备份恢复验收。
+
+## 快速开始（开发/演示环境）
+
+```sh
+# 启动（SQLite，本地开发）
+PYTHONPATH=src python3.14 -m sfss.server --port 8080
+
+# 首次启动后必须初始化管理员密码（否则无法登录）
+python3.14 -m sfss.operations init-admin --data-dir /tmp/opencode/sfss-demo-data
+# 或指定密码文件
+echo 'YourPassword@2026' > /tmp/admin-init.pw
+python3.14 -m sfss.operations init-admin --data-dir /tmp/opencode/sfss-demo-data --password-file /tmp/admin-init.pw
+```
+
+| 登录地址 | 账号 | 角色 |
+|---|---|---|
+| `http://127.0.0.1:8080` | 首次启动后由 `sfss-admin init-admin` 设置 | 平台管理员 |
+| `http://127.0.0.1:8080/green` | 普通用户账号（LDAP 或本地） | 绿区用户 |
+| `http://127.0.0.1:8080/red` | 普通用户账号（LDAP 或本地） | 红区用户 |
+
+**默认主题为浅色**（不跟随系统偏好）；右上角 ◐ 按钮可切换深色/浅色。
+
+**管理员不参与文件传输**：上传/下载必须使用普通个人账号。
+
+**数据库**：开发/评估环境使用 SQLite 单文件（自动创建、自动迁移 v3→v4→v5）；生产部署使用 PostgreSQL（见 V2 多区域架构）。
+
+## 功能概览
+
+| 功能组 | 说明 | 入口 |
+|---|---|---|
+| 区域管理 | 隔离容器注册 + 区域增删改（绑定物理接口，运行时注册表实时重建） | 管理 → 区域管理 |
+| 通道策略 | 防火墙规则风格：源区域→目的区域、allow/deny、扫描器、审批、TTL、CIDR | 管理 → 通道策略 |
+| 企微工作流 | 企业微信审批流模板配置（凭据只存文件路径） | 管理 → 企微工作流 |
+| 存储管理 | S3 载荷存储配置（按功能分桶，凭据只走文件） | 管理 → 存储管理 |
+| 服务令牌 | Agent 自动化传输凭证（区域绑定 + 能力范围） | 系统 → 服务令牌 |
+| 来源 IP 策略 | 按方向配置 CIDR 白名单 | 策略 → 通道与来源策略 |
 
 ## Two-system production split
 
@@ -24,6 +60,20 @@ Each system has its own data directory (`/srv/sfss-inbound`, `/srv/sfss-outbound
 ### Zone registry (`SFSS_ZONES`)
 
 Zones are data, not code. `SFSS_ZONES` declares the deployed zone set with the syntax `id:kind:capability+capability,...` (empty = the default `green`/`red`/`admin` model; kinds are `data`/`management`; capabilities are `inbound_upload`/`inbound_download`/`outbound_upload`/`outbound_download`). Gateway boundaries, portals, session/token zone binding, per-direction route checks, and the web console's zone catalog (`/v1/me` → `zones`) all derive from this registry; an invalid spec fails closed at startup. Adding a zone is a registry entry plus a gateway container — zero backend code changes. Custom session entrances require the paired `X-SFSS-Zone`/`X-SFSS-Gateway-Role` headers a trusted gateway would set. Database schema v4 drops the fixed-zone `CHECK` constraints on `auth_sessions.zone`/`service_tokens.zone`; v3 databases migrate in place on first start (zone validity now enforced by the registry at the application layer).
+
+### Admin initialization (`sfss-admin init-admin`)
+
+On first boot with a fresh database, **no admin password exists and all logins are rejected** with `"admin password has not been initialized"`. The operator must run:
+
+```sh
+sfss-admin init-admin --data-dir /srv/sfss --password-file /run/credentials/admin-init.pw
+```
+
+Or interactively: `python3.14 -m sfss.operations init-admin --data-dir /srv/sfss`. Once set, the `admin_initialized` flag is written to `system_config` and the audit trail records `admin.initialized`. The old password (if any) is immediately invalidated. Password must be ≥8 characters.
+
+### S3 payload storage (`SFSS_STORAGE_BACKEND=s3`)
+
+Payload files are stored in an S3-compatible object store, separated by function into four buckets: `{prefix}-inbound-isolation`, `{prefix}-inbound-released`, `{prefix}-outbound-isolation`, `{prefix}-outbound-released`. Credentials come exclusively from controlled secret files (`SFSS_S3_ACCESS_KEY_FILE` / `SFSS_S3_SECRET_FILE`, mode 0600) — never inline, never in API responses. Requires `pip install sfss[s3]` (boto3). Configure via admin console (管理 → 存储管理) or environment variables.
 
 Use the [production acceptance gate](docs/PRODUCTION_ACCEPTANCE.md) to distinguish a tested candidate build from an approved deployment. Missing target-environment evidence is a release blocker, not a documentation exception.
 
