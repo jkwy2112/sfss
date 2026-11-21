@@ -181,7 +181,10 @@ applyPortalLayout();
 $("#login-form")?.addEventListener("submit",async event=>{
   event.preventDefault(); const error=$("#login-error"); error.hidden=true;
   try{ const result=await api("/v1/auth/login",{method:"POST",json:{username:$("#username").value,password:$("#password").value}}); state.sessionGeneration++;clearLoginForm(); state.token=result.token||"";state.cookieSession=result.session_transport==="cookie";if(state.token)sessionStorage.setItem("sfss_token",state.token);else sessionStorage.removeItem("sfss_token"); const me=await api("/v1/me");state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
-    if(me.role_permissions){state.rolePermissions=me.role_permissions;}
+    if(me.role_permissions){var _rp=me.role_permissions;
+      state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
+        can_approve:Boolean(_rp.can_approve),
+        can_transfer:_rp.can_transfer===1||_rp.can_transfer===true};}
     state.userRole=me.role||"user";applyServerZones(me.zones);toast(`已登录:${state.user}${me.global_admin?"(平台管理员)":""}`);showApp(); await loadHealth(); await renderConsole(); }
   catch(err){ error.textContent=err.message; error.hidden=false; }
 });
@@ -202,7 +205,7 @@ function pageVisible(page){
   const adminPages=rp.admin_pages||[];
   const isAdmin=adminPages.includes("*");
   const hasPage=isAdmin||adminPages.includes(page);
-  const canTransfer=rp.can_transfer!==false;
+  const canTransfer=rp.can_transfer===1||rp.can_transfer===true;
   // 文件传输页面按传输权限+区域过滤
   if(page==="transfer-upload")   return canTransfer && (currentZone==="green"||currentZone==="development");
   if(page==="transfer-submit")   return canTransfer && (currentZone==="red"||currentZone==="development");
@@ -305,7 +308,7 @@ async function renderConsole(){
 /* 门户规则：区域决定可见操作，类似防火墙按接口裁剪规则面 */
 function applyInboundPortalRules(){
   const note=$("#inbound-portal-note");
-  if(state.rolePermissions&&state.rolePermissions.can_transfer===false){
+  if(state.rolePermissions&&!state.rolePermissions.can_transfer){
     $("#upload-form").hidden=true; note.hidden=false;
     note.textContent="平台管理员不可上传文件；文件传输请使用普通个人账号。";
     $("#object-table-title").textContent="文件对象";
@@ -323,7 +326,7 @@ function applyInboundPortalRules(){
 }
 async function applyOutboundPortalRules(){
   const note=$("#outbound-portal-note");
-  if(state.rolePermissions&&state.rolePermissions.can_transfer===false){
+  if(state.rolePermissions&&!state.rolePermissions.can_transfer){
     $("#outbound-upload-form").hidden=true; note.hidden=false;
     note.textContent="平台管理员不可提交外发；文件传输请使用普通个人账号。";
     return;
@@ -747,7 +750,7 @@ function formatSize(bytes){if(bytes<1024)return `${bytes} B`;if(bytes<1048576)re
 function cell(text,className){const td=document.createElement("td");td.textContent=text;if(className)td.className=className;return td;}
 async function loadObjects(append=false){ if(state.objectLoading){if(!append)state.objectRefreshPending=true;return;}const cursor=append?state.objectCursor:null;if(append&&!cursor)return;state.objectLoading=true;const generation=state.sessionGeneration;try{if(!append){state.objectCursor=null;state.objectCount=0;$("#object-rows").replaceChildren();}const query=new URLSearchParams({limit:"100"});if(cursor)query.set("cursor",cursor);const data=await api(`/v1/objects?${query}`);if(generation!==state.sessionGeneration)return;const visible=data.objects.filter(obj=>portal!=="red"||obj.state==="released");state.objectCount+=visible.length;$("#object-count").textContent=`${state.objectCount} 个对象`;$("#object-page-status").textContent=`已显示 ${state.objectCount} 个`;state.objectCursor=data.next_cursor||null;$("#objects-load-more").hidden=!state.objectCursor;const rows=$("#object-rows");visible.forEach(obj=>{const tr=document.createElement("tr");const fileTd=document.createElement("td");fileTd.className="file-cell";const strong=document.createElement("strong");strong.textContent=obj.filename;const small=document.createElement("small");small.textContent=new Date(obj.created_at*1000).toLocaleString();fileTd.append(strong,small);tr.append(fileTd,cell(obj.media_type),cell(obj.sha256.slice(0,12)+"…","hash"));const statusTd=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${obj.state}`;badge.textContent=statusNames[obj.state]||obj.state;statusTd.append(badge);appendScanReason(statusTd,obj);tr.append(statusTd,cell(formatSize(obj.size)));const action=document.createElement("td");if(portal!=="green"&&obj.state==="released"){const button=document.createElement("button");button.className="secondary download";button.textContent="红区下载";button.onclick=()=>downloadObject(obj);action.append(button);}else action.textContent="—";tr.append(action);rows.append(tr);});}catch(err){toast(err.message);}finally{state.objectLoading=false;if(state.objectRefreshPending){state.objectRefreshPending=false;void loadObjects();}}}
 $("#objects-load-more").onclick=()=>loadObjects(true);
-function adminTransferGuard(){ if(state.rolePermissions&&state.rolePermissions.can_transfer===false){toast("当前角色无文件传输权限");return true;} return false; }
+function adminTransferGuard(){ if(state.rolePermissions&&!state.rolePermissions.can_transfer){toast("当前角色无文件传输权限");return true;} return false; }
 async function downloadObject(obj){if(adminTransferGuard())return;try{await downloadFile(`/v1/objects/${obj.id}/download`,obj,"red");toast("红区下载完成");}catch(err){if(err.name!=="AbortError")toast(err.message);}}
 async function downloadOutbound(transfer){if(adminTransferGuard())return;try{await downloadFile(`/v1/outbound/${transfer.id}/download`,transfer,"green");toast("绿区下载完成");}catch(err){if(err.name!=="AbortError")toast(err.message);}}
 
@@ -761,7 +764,10 @@ async function downloadOutbound(transfer){if(adminTransferGuard())return;try{awa
     }
   }
   try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
-    if(me.role_permissions){state.rolePermissions=me.role_permissions;}
+    if(me.role_permissions){var _rp=me.role_permissions;
+      state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
+        can_approve:Boolean(_rp.can_approve),
+        can_transfer:_rp.can_transfer===1||_rp.can_transfer===true};}
     state.userRole=me.role||"user";applyServerZones(me.zones);showApp();await loadHealth();await renderConsole();}catch{showLogin();}
 })();
 
