@@ -67,7 +67,7 @@ const PAGES = {
   "governance-audit":   { eyebrow:"GOVERNANCE", title:"审计日志",         subtitle:"全局审计事件" },
   "governance-scanners":{ eyebrow:"GOVERNANCE", title:"扫描器",           subtitle:"ClamAV 病毒库与扫描器状态" },
   "system-config":      { eyebrow:"SYSTEM",     title:"传输配置",         subtitle:"安全、扫描与大文件传输策略" },
-  "system-users":       { eyebrow:"SYSTEM",     title:"用户与身份",       subtitle:"本地账号、服务身份与管理角色" },
+  "system-users":       { eyebrow:"SYSTEM",     title:"用户与角色",       subtitle:"统一身份管理，角色决定权限范围" },
   "system-tokens":      { eyebrow:"SYSTEM",     title:"服务令牌",         subtitle:"Agent 自动化传输令牌" },
   "system-ldap":        { eyebrow:"SYSTEM",     title:"目录同步",         subtitle:"从企业 LDAP/AD 同步" },
   "storage-mgmt":       { eyebrow:"SYSTEM",     title:"存储管理",         subtitle:"S3 载荷存储配置" },
