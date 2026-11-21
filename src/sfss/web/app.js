@@ -913,34 +913,3 @@ $("#wecom-save")?.addEventListener("click",async()=>{
     toast("工作流已添加");closeDrawer("wecom-form");await loadWecomMgmt();}catch(e){toast(e.message);}
 });
 
-// 抽屉自动测试（登录后 3 秒运行，结果输出到 Console）
-window.addEventListener("load",function(){
-  setTimeout(function(){
-    if(!document.querySelector("#app-view")||document.querySelector("#app-view").hidden)return;
-    var results=[];
-    function testDrawer(name,btnId,drawerId){
-      var btn=document.getElementById(btnId);
-      var drawer=document.getElementById(drawerId);
-      if(!btn){results.push(name+":按钮不存在 ✗");return}
-      if(!drawer){results.push(name+":抽屉不存在 ✗");return}
-      btn.click();
-      setTimeout(function(){
-        var open=drawer.classList.contains("open");
-        results.push(name+":"+(open?"✓":"✗ 未能打开"));
-        if(open){drawer.classList.remove("open");
-          var ov=document.getElementById(drawerId+"-overlay");if(ov)ov.remove();}
-        if(results.length===4){
-          console.log("=== 抽屉自动测试 ===");
-          results.forEach(function(r){console.log("  "+r)});
-          console.log("========================");}
-      },500);
-    }
-    testDrawer("容器","container-add-btn","container-form");
-    testDrawer("区域","zone-add-btn","zone-form");
-    testDrawer("策略","policy-add-btn","policy-form");
-    testDrawer("企微","wecom-add-btn","wecom-form");
-  },3000);
-});
-
-// denied-view 返回按钮（替代内联 onclick，CSP 合规）
-document.querySelector("#denied-view button")?.addEventListener("click",()=>{location.replace("/");});
