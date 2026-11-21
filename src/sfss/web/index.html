@@ -139,8 +139,8 @@
           <div class="card info"><h3>隔离容器</h3><p>先注册容器（物理接口+网段），再添加区域绑定容器。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>已注册容器</h3><button class="secondary" type="button" id="container-add-btn">注册容器</button></div>
             <div class="table-wrap"><table><thead><tr><th>名称</th><th>物理接口</th><th>网段</th><th>网关地址</th><th>操作</th></tr></thead><tbody id="container-rows"></tbody></table></div></div>
-          <form id="container-form" class="card config-form" hidden>
-            <div class="config-title"><div><h3>注册隔离容器</h3></div><div><button type="button" class="secondary" id="container-cancel">取消</button> <button type="submit" class="primary">保存</button></div></div>
+          <dialog id="container-form" class="card config-form xt-dialog">
+            <div class="config-title"><div><h3>注册隔离容器</h3></div><div><button type="button" class="secondary xt-dialog-close" id="container-cancel" data-close="container-form">取消</button> <button type="submit" class="primary">保存</button></div></div>
             <div class="config-fields">
               <label>容器名称<input id="container-name" placeholder="lab-gw" required></label>
               <label>物理接口<input id="container-interface" placeholder="eth4" required></label>
@@ -151,8 +151,8 @@
           <div class="card info" style="margin-top:16px"><h3>托管区域</h3><p>增删改后立即生效。须绑定已有容器。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>已添加区域</h3><button class="secondary" type="button" id="zone-add-btn">添加区域</button></div>
             <div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>能力</th><th>网关 CN</th><th>容器</th><th>状态</th><th>操作</th></tr></thead><tbody id="zone-mgmt-rows"></tbody></table></div></div>
-          <form id="zone-form" class="card config-form" hidden>
-            <div class="config-title"><div><h3>添加区域</h3></div><div><button type="button" class="secondary" id="zone-cancel">取消</button> <button type="submit" class="primary">保存</button></div></div>
+          <dialog id="zone-form" class="card config-form xt-dialog">
+            <div class="config-title"><div><h3>添加区域</h3></div><div><button type="button" class="secondary xt-dialog-close" id="zone-cancel" data-close="zone-form">取消</button> <button type="submit" class="primary">保存</button></div></div>
             <div class="config-fields">
               <label>区域 ID<input id="zone-id" placeholder="lab" required></label>
               <label>显示名称<input id="zone-display-name" placeholder="实验室" required></label>
@@ -172,8 +172,8 @@
           <div class="card info"><h3>防火墙规则风格</h3><p>源区域→目的区域、allow/deny、扫描器、审批、TTL、CIDR。未匹配默认拒绝。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>通道规则</h3><button class="secondary" type="button" id="policy-add-btn">添加规则</button></div>
             <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>动作</th><th>扫描器</th><th>审批</th><th>TTL</th><th>CIDR</th><th>状态</th><th>操作</th></tr></thead><tbody id="policy-mgmt-rows"></tbody></table></div></div>
-          <form id="policy-form" class="card config-form" hidden>
-            <div class="config-title"><div><h3>添加规则</h3></div><div><button type="button" class="secondary" id="policy-cancel">取消</button> <button type="submit" class="primary">保存</button></div></div>
+          <dialog id="policy-form" class="card config-form xt-dialog">
+            <div class="config-title"><div><h3>添加规则</h3></div><div><button type="button" class="secondary xt-dialog-close" id="policy-cancel" data-close="policy-form">取消</button> <button type="submit" class="primary">保存</button></div></div>
             <div class="config-fields">
               <label>源区域<input id="policy-source" placeholder="green" required></label>
               <label>目的区域<input id="policy-destination" placeholder="red" required></label>
@@ -193,8 +193,8 @@
           <div class="card info"><h3>企业微信审批工作流</h3><p>凭据只存文件路径（0600），永不存明文。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>已配置工作流</h3><button class="secondary" type="button" id="wecom-add-btn">添加工作流</button></div>
             <div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>模板 ID</th><th>Corp ID</th><th>Agent ID</th><th>状态</th><th>操作</th></tr></thead><tbody id="wecom-rows"></tbody></table></div></div>
-          <form id="wecom-form" class="card config-form" hidden>
-            <div class="config-title"><div><h3>添加工作流</h3></div><div><button type="button" class="secondary" id="wecom-cancel">取消</button> <button type="submit" class="primary">保存</button></div></div>
+          <dialog id="wecom-form" class="card config-form xt-dialog">
+            <div class="config-title"><div><h3>添加工作流</h3></div><div><button type="button" class="secondary xt-dialog-close" id="wecom-cancel" data-close="wecom-form">取消</button> <button type="submit" class="primary">保存</button></div></div>
             <div class="config-fields">
               <label>工作流 ID<input id="wecom-id" placeholder="outbound-approval" required></label>
               <label>名称<input id="wecom-name" placeholder="外发审批流" required></label>

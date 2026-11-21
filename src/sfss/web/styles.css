@@ -341,7 +341,15 @@ tbody tr:hover { background: var(--tbl-hover) }
               display: flex; justify-content: space-between; font-size: 13px; gap: 10px }
 .state-item strong { font-size: 15px }
 
-/* ---------- 对话框 ---------- */
+/* ---------- XTUI 对话框（管理页弹出表单） ---------- */
+.xt-dialog { border: 0; border-radius: var(--xt-radius-card); padding: 24px;
+             background: var(--xt-surface); color: var(--xt-text);
+             box-shadow: 0 24px 60px rgba(0,0,0,.30); width: min(560px, 92vw);
+             max-height: 85vh; overflow-y: auto }
+.xt-dialog::backdrop { background: var(--xt-backdrop) }
+.xt-dialog .config-title { margin-bottom: 16px }
+.xt-dialog .config-fields { margin-top: 14px }
+.xt-dialog .primary { min-height: 44px }
 dialog { border: 0; border-radius: var(--xt-radius-card); padding: 0;
          background: var(--xt-surface); color: var(--xt-text);
          box-shadow: 0 30px 80px rgba(0, 0, 0, .35); width: min(440px, 90vw) }
