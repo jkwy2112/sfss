@@ -1293,6 +1293,8 @@ def make_handler(service: SFSSService, authenticator):
                 if not service.store.is_global_admin(actor):
                     raise ServiceError(403, "platform administrator required")
                 data = self.read_json()
+                # 客户端常按 GET→修改→PUT 全量回显；null 值视为未提供，避免 int(None) 误伤
+                data = {k: v for k, v in data.items() if v is not None}
                 try:
                     retention_hours = int(data.get("retention_hours"))
                     max_upload_mb = int(data.get("max_upload_mb"))
