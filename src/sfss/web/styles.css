@@ -400,3 +400,48 @@ dialog::backdrop { background: var(--xt-backdrop) }
   /* 手机触控最小尺寸 */
   .secondary, .small-action, .download, .danger { min-height: var(--xt-touch) }
 }
+
+/* ---------- XTUI 抽屉面板（右侧滑入表单） ---------- */
+.xt-drawer { position: fixed; top: 0; right: -560px; width: min(560px, 94vw); height: 100vh;
+  z-index: 50; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--xt-surface); color: var(--xt-text);
+  border-left: 1px solid var(--xt-card-border);
+  box-shadow: -12px 0 40px rgba(0,0,0,.14);
+  padding: 28px 28px 40px; transition: right .28s ease; font-size: 14px }
+.xt-drawer.open { right: 0 }
+.xt-drawer .config-title { display: flex !important; flex-direction: row !important;
+  align-items: center; justify-content: space-between; margin-bottom: 20px;
+  padding-bottom: 14px; border-bottom: 1px solid var(--xt-divider) }
+.xt-drawer .config-title h3 { margin: 0; font-size: 17px; font-weight: 700 }
+.xt-drawer .config-title p { margin: 4px 0 0; font-size: 13px; color: var(--xt-text-muted) }
+.xt-drawer .config-fields, .xt-drawer .network-fields, .xt-drawer .user-fields {
+  display: flex !important; flex-direction: column !important; gap: 14px !important; margin-top: 16px }
+.xt-drawer .config-fields > label, .xt-drawer .config-fields > fieldset {
+  display: flex; flex-direction: column; gap: 6px; width: 100%;
+  font-size: 14px; font-weight: 600; color: var(--xt-text) }
+.xt-drawer .config-fields input:not([type=checkbox]),
+.xt-drawer .config-fields select, .xt-drawer .config-fields textarea {
+  width: 100%; min-height: 38px; padding: 8px 12px;
+  border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard);
+  background: var(--xt-bg); color: var(--xt-text); font-size: 14px; outline: none }
+.xt-drawer .config-fields input:focus, .xt-drawer .config-fields select:focus {
+  border-color: var(--xt-accent-strong) }
+.xt-drawer .config-fields fieldset { border: 1px solid var(--xt-divider);
+  border-radius: var(--xt-radius-standard); padding: 12px; display: flex;
+  flex-direction: column; gap: 10px; margin: 0 }
+.xt-drawer .config-fields fieldset legend { font-size: 13px; font-weight: 700;
+  color: var(--xt-text-muted); padding: 0 6px }
+.xt-drawer .check-label { display: flex !important; flex-direction: row !important;
+  align-items: center; gap: 10px; font-size: 14px; font-weight: 500;
+  min-height: 28px; width: 100%; cursor: pointer }
+.xt-drawer .check-label input[type=checkbox] { width: 18px; height: 18px;
+  min-height: unset; accent-color: var(--xt-accent-strong); flex: none }
+.xt-drawer .primary { display: block; width: 100%; min-height: 44px;
+  margin-top: 20px; font-size: 15px; font-weight: 700 }
+.xt-drawer .secondary, .xt-drawer .xt-drawer-close { min-height: 36px;
+  padding: 4px 12px; font-size: 13px }
+.xt-drawer .config-title .secondary, .xt-drawer .config-title .primary {
+  width: auto; min-height: 36px; margin-top: 0; font-size: 14px }
+.xt-drawer-overlay { position: fixed; inset: 0; z-index: 49;
+  background: var(--xt-backdrop); opacity: 0; transition: opacity .28s ease }
+@media (prefers-reduced-motion: reduce) { .xt-drawer, .xt-drawer-overlay { transition: none } }
