@@ -123,9 +123,46 @@
             <div class="table-heading"><h3>已添加区域</h3><button class="secondary" type="button" id="zone-add-btn">添加区域</button></div>
             <div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>能力</th><th>网关 CN</th><th>容器</th><th>状态</th><th>操作</th></tr></thead><tbody id="zone-mgmt-rows"></tbody></table></div>
           </div>
+        <div class="card info" style="margin-top:16px">
+            <h3>角色权限矩阵</h3>
+            <div class="table-wrap"><table>
+              <thead><tr><th>角色</th><th>传输</th><th>审批</th><th>管理页面</th><th>说明</th></tr></thead>
+              <tbody>
+                <tr><td>平台管理员</td><td>—</td><td>✓</td><td>全部</td><td>全部管理权限，不可传输文件</td></tr>
+                <tr><td>安全管理员</td><td>—</td><td>✓</td><td>区域/策略/企微/对象</td><td>策略与区域管理</td></tr>
+                <tr><td>审批员</td><td>—</td><td>✓</td><td>审计日志</td><td>审批外发文件</td></tr>
+                <tr><td>审计员</td><td>—</td><td>—</td><td>审计/扫描器</td><td>只读审计</td></tr>
+                <tr><td>绿区用户</td><td>上传+外发下载</td><td>—</td><td>—</td><td>仅绿区操作</td></tr>
+                <tr><td>红区用户</td><td>下载+外发提交</td><td>—</td><td>—</td><td>仅红区操作</td></tr>
+                <tr><td>普通用户</td><td>全部</td><td>—</td><td>—</td><td>不限区域</td></tr>
+                <tr><td>服务身份</td><td>由令牌决定</td><td>—</td><td>—</td><td>Agent 自动化</td></tr>
+              </tbody>
+            </table></div>
+          </div>
         </section>
 
-        <!-- 抽屉：注册容器 -->
+        <!-- 抽屉：编辑用户角色 -->
+        <aside id="user-edit-form" class="xt-drawer">
+          <div class="config-title"><div><h3>编辑用户角色</h3></div></div>
+          <div class="config-fields">
+            <label>用户名<span id="edit-user-name" style="font-weight:700;font-size:16px"></span></label>
+            <label>角色<select id="edit-user-role">
+              <option value="user">普通用户</option>
+              <option value="green_user">绿区用户（上传+外发下载）</option>
+              <option value="red_user">红区用户（下载+外发提交）</option>
+              <option value="approver">审批员</option>
+              <option value="auditor">审计员（只读）</option>
+              <option value="security_officer">安全管理员（策略/区域）</option>
+              <option value="admin">平台管理员（全部）</option>
+            </select></label>
+          </div>
+          <div class="drawer-actions">
+            <button type="button" class="secondary xt-drawer-close">取消</button>
+            <button type="button" id="user-edit-save" class="primary">保存</button>
+          </div>
+        </aside>
+
+<!-- 抽屉：注册容器 -->
         <aside id="container-form" class="xt-drawer">
           <div class="config-title"><div><h3>注册隔离容器</h3></div></div>
           <div class="config-fields">
@@ -334,9 +371,9 @@
 
         <!-- 用户与服务身份 -->
         <section id="page-system-users" class="page admin-page" hidden>
-          <form id="admin-user-form" class="card config-form"><div class="config-title"><div><h3>创建本地账号</h3><p>创建后可在用户表中授予平台管理员或审批员身份；密码至少 8 位。</p></div><button class="primary" type="submit">创建账号</button></div><div class="config-fields user-fields"><label>用户名<input id="admin-new-user" required></label><label>初始密码<input id="admin-new-password" type="password" minlength="8" required></label><label class="check-label"><input id="admin-new-global" type="checkbox"> 平台管理员</label></div></form>
+          <form id="admin-user-form" class="card config-form"><div class="config-title"><div><h3>创建账号</h3><p>按角色分配权限；密码至少 8 位。</p></div><button class="primary" type="submit">创建账号</button></div><div class="config-fields user-fields"><label>用户名<input id="admin-new-user" required></label><label>初始密码<input id="admin-new-password" type="password" minlength="8" required></label><label>角色<select id="admin-new-role"><option value="user">普通用户</option><option value="green_user">绿区用户（上传+外发下载）</option><option value="red_user">红区用户（下载+外发提交）</option><option value="approver">审批员</option><option value="auditor">审计员（只读）</option><option value="security_officer">安全管理员（策略/区域）</option><option value="admin">平台管理员（全部）</option></select></label></div></form>
           <form id="service-identity-form" class="card config-form admin-section"><div class="config-title"><div><h3>创建非交互服务身份</h3><p>服务身份不能使用密码或 LDAP 登录，用于 sfss-agent 自动化传输。</p></div><button class="primary" type="submit">创建服务身份</button></div><div class="config-fields user-fields"><label>服务身份用户名<input id="service-identity-user" placeholder="red-agent" required></label></div></form>
-          <div class="table-card card admin-section"><div class="table-heading"><h3>用户与服务身份</h3><span>平台管理员、审批员与机器身份分列管理</span></div><div class="table-wrap"><table><thead><tr><th>用户</th><th>类型</th><th>状态</th><th>身份</th><th>文件数</th><th>操作</th></tr></thead><tbody id="admin-user-rows"></tbody></table></div></div>
+          <div class="table-card card admin-section"><div class="table-heading"><h3>用户与服务身份</h3><span>平台管理员、审批员与机器身份分列管理</span></div><div class="table-wrap"><table><thead><tr><th>用户</th><th>角色</th><th>类型</th><th>状态</th><th>允许区域</th><th>文件数</th><th>操作</th></tr></thead><tbody id="admin-user-rows"></tbody></table></div></div>
         </section>
 
         <!-- 服务令牌 -->

@@ -435,7 +435,39 @@ async function loadAdmin(){
     renderPolicyRules(outboundPolicy,networkPolicy);
     try{const ldap=await api("/v1/admin/ldap-sync");$("#ldap-sync-enabled").checked=Boolean(ldap.enabled);$("#ldap-sync-uri").value=ldap.uri||"";$("#ldap-sync-base").value=ldap.base_dn||"";$("#ldap-sync-bind-dn").value=ldap.bind_dn||"";$("#ldap-sync-filter").value=ldap.user_filter||"";$("#ldap-sync-attr").value=ldap.username_attribute||"";$("#ldap-sync-group").value=ldap.approver_group_dn||"";$("#ldap-sync-deprovision").checked=Boolean(ldap.deprovision_missing);const credential=$("#ldap-credential-status");credential.textContent=ldap.legacy_credentials_present?"检测到数据库中仍有旧 Bind 密钥；同步会失败关闭，请按离线迁移步骤清理旧密钥。":ldap.bind_password_set?"受控凭据文件可用。":ldap.credential_file_configured?"已配置凭据文件路径，但文件不可用或权限不符合要求。":"尚未配置受控凭据文件。";renderLdapSyncStatus(ldap.last_run);}catch{}
     const summary=$("#state-summary");summary.replaceChildren();Object.entries(statusNames).forEach(([key,label])=>{const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`入站 · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});Object.entries(outboundStatusNames).forEach(([key,label])=>{const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`外发 · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
-    const users=$("#admin-user-rows");users.replaceChildren();data.users.forEach(user=>{const tr=document.createElement("tr");const actions=document.createElement("td");if(user.principal_type==="service"){actions.append(actionButton(user.enabled?"停用":"启用",()=>updateServiceIdentity(user.username,!user.enabled),user.enabled));}else{actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));if(user.username!==state.user){actions.append(actionButton(user.enabled?"停用":"启用",()=>updateUser(user.username,{enabled:!user.enabled}),user.enabled));actions.append(actionButton(user.global_admin?"取消平台管理":"设为平台管理",()=>updateUser(user.username,{global_admin:!user.global_admin})));actions.append(actionButton(user.approver?"取消审批员":"设为审批员",()=>updateApprover(user.username,!user.approver)));}}const roleCell=document.createElement("td");const badges=[];if(user.global_admin)badges.push("平台管理员");if(user.approver)badges.push("审批员");roleCell.textContent=badges.length?badges.join(" · "):"—";tr.append(cell(user.username),cell(user.principal_type==="service"?"服务身份":"人员账号"),cell(user.enabled?"启用":"停用",user.enabled?"status-enabled":"status-disabled"),roleCell,cell(String(user.object_count||0)),actions);users.append(tr);});
+    const users=$("#admin-user-rows");users.replaceChildren();const roleLabels={"admin":"平台管理员","security_officer":"安全管理员","approver":"审批员","auditor":"审计员","green_user":"绿区用户","red_user":"红区用户","user":"普通用户","service":"服务身份"};
+data.users.forEach(user=>{
+  const tr=document.createElement("tr");
+  const actions=document.createElement("td");
+  if(user.principal_type==="service"){
+    actions.append(actionButton(user.enabled?"停用":"启用",()=>updateServiceIdentity(user.username,!user.enabled),user.enabled));
+  }else{
+    actions.append(actionButton("编辑",()=>{
+      editing.user=user.username;
+      $("#edit-user-role").value=user.role||"user";
+      $("#edit-user-name").textContent=user.username;
+      openDrawer("user-edit-form");
+    }));
+    actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));
+    if(user.username!==state.user){
+      actions.append(actionButton(user.enabled?"停用":"启用",()=>updateUser(user.username,{enabled:!user.enabled}),user.enabled));
+    }
+  }
+  const roleCell=document.createElement("td");
+  const badge=document.createElement("span");
+  badge.className="badge " + (user.role==="admin"?"released":user.role==="user"?"pending_scan":"");
+  badge.textContent=roleLabels[user.role]||"普通用户";
+  roleCell.append(badge);
+  const zoneCell=document.createElement("td");
+  const role=user.role||"user";
+  const zoneMap={"green_user":"绿区","red_user":"红区","admin":"—","security_officer":"—","approver":"—","auditor":"—"};
+  zoneCell.textContent=zoneMap[role]||"不限";
+  tr.append(cell(user.username),roleCell,
+    cell(user.principal_type==="service"?"服务":"人员"),
+    cell(user.enabled?"启用":"停用",user.enabled?"status-enabled":"status-disabled"),
+    zoneCell,cell(String(user.object_count||0)),actions);
+  users.append(tr);
+});
     const tokenRows=$("#service-token-rows");tokenRows.replaceChildren();serviceTokens.tokens.forEach(token=>{const tr=document.createElement("tr");const status=token.revoked?"已撤销":token.expires_at<=Date.now()/1000?"已过期":"有效";const actions=document.createElement("td");if(!token.revoked&&token.expires_at>Date.now()/1000)actions.append(actionButton("撤销",()=>revokeServiceToken(token),true));else actions.textContent="—";tr.append(cell(token.label),cell(token.username),cell(`${token.zone} · ${token.permissions.join(", ")}`),cell(new Date(token.expires_at*1000).toLocaleString()),cell(token.last_used_at?new Date(token.last_used_at*1000).toLocaleString():"从未"),cell(status,status==="有效"?"status-enabled":"status-disabled"),actions);tokenRows.append(tr);});
     $("#session-policy-summary").textContent=`绝对 ${Math.floor(humanSessions.absolute_ttl_seconds/60)} 分钟 · 空闲 ${Math.floor(humanSessions.idle_ttl_seconds/60)} 分钟 · 每用户最多 ${humanSessions.max_per_user} 个`;
     const sessionRows=$("#admin-session-rows");sessionRows.replaceChildren();humanSessions.sessions.forEach(session=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("撤销该用户全部会话",()=>revokeUserSessions(session.username),true));tr.append(cell(session.username),cell(session.auth_backend),cell(zoneNames[session.zone]||session.zone),cell(new Date(session.created_at*1000).toLocaleString()),cell(new Date(session.last_seen_at*1000).toLocaleString()),cell(new Date(session.expires_at*1000).toLocaleString()),actions);sessionRows.append(tr);});
@@ -535,7 +567,7 @@ $("#security-config-form")?.addEventListener("submit",async event=>{event.preven
   "文件数上限已保存为待生效；需停机执行 fingerprint（应用上限）、preflight，再启动。此项需要重启 ClamAV。" :
   result.restart_required?"生产配置已暂存，数据面已关闭；需停机完成指纹、预检并启动。未修改 ClamAV 文件数上限。":"应用配置已保存并生效；ClamAV 文件数上限未变更。";
   $("#security-config-status").textContent=message;toast(message);await loadAdmin();}catch(err){toast(err.message);}});
-$("#admin-user-form")?.addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/users",{method:"POST",json:{username:$("#admin-new-user").value,password:$("#admin-new-password").value,global_admin:$("#admin-new-global").checked}});event.target.reset();toast("本地账号已创建");await loadAdmin();}catch(err){toast(err.message);}});
+$("#admin-user-form")?.addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/users",{method:"POST",json:{username:$("#admin-new-user").value,password:$("#admin-new-password").value,role:$("#admin-new-role").value||"user"}});event.target.reset();toast("账号已创建");await loadAdmin();}catch(err){toast(err.message);}});
 $("#service-identity-form")?.addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/service-identities",{method:"POST",json:{username:$("#service-identity-user").value}});event.target.reset();toast("非交互服务身份已创建");await loadAdmin();}catch(err){toast(err.message);}});
 async function updateServiceIdentity(username,enabled){try{await api(`/v1/admin/service-identities/${encodeURIComponent(username)}`,{method:"PUT",json:{enabled}});toast("服务身份状态已更新");await loadAdmin();}catch(err){toast(err.message);}}
 $("#service-token-form")?.addEventListener("submit",async event=>{event.preventDefault();const permissions=[...document.querySelectorAll(".service-token-permission:checked")].map(input=>input.value);try{const result=await api("/v1/admin/service-tokens",{method:"POST",json:{label:$("#service-token-label").value,username:$("#service-token-user").value,zone:$("#service-token-zone").value,permissions,expires_hours:Number($("#service-token-hours").value)}});window.prompt("服务令牌仅显示一次，请立即复制到目标区域的秘密管理器：",result.token);event.target.reset();$("#service-token-hours").value=$("#service-token-hours").max;toast("服务令牌已签发");await loadAdmin();}catch(err){toast(err.message);}});
@@ -1059,3 +1091,15 @@ async function loadDownloadPage(){
   }catch(err){toast(err.message)}
 }
 $("#download-refresh")?.addEventListener("click",()=>loadDownloadPage());
+
+// ---- 用户角色编辑抽屉 ----
+$("#user-edit-save")?.addEventListener("click",async()=>{
+  const role=$("#edit-user-role")?.value;
+  const username=editing.user;
+  if(!username||!role){toast("参数缺失");return}
+  try{
+    await api(`/v1/admin/users/${encodeURIComponent(username)}`,{method:"PUT",json:{role}});
+    toast(`已将 ${username} 角色设为 ${role}`);
+    editing.user=null;closeDrawer("user-edit-form");await loadAdmin();
+  }catch(e){toast(e.message)}
+});

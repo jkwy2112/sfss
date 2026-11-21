@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -412,6 +412,15 @@ class Store:
                 db.execute("ALTER TABLE service_tokens_v4 RENAME TO service_tokens")
                 db.execute("CREATE INDEX IF NOT EXISTS service_tokens_lookup_idx "
                            "ON service_tokens(token_hash,revoked,expires_at)")
+            # v5 → v6：用户角色与区域绑定（在所有表创建之后执行）
+            user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)").fetchall()}
+            if "role" not in user_columns:
+                db.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+            if "allowed_zones" not in user_columns:
+                db.execute("ALTER TABLE users ADD COLUMN allowed_zones TEXT NOT NULL DEFAULT '[]'")
+                db.execute("UPDATE users SET role='admin' WHERE global_admin=1 AND role='user'")
+                db.execute("UPDATE users SET role='approver' WHERE approver=1 AND role='user' AND global_admin=0")
+
             if audit_chain_is_new:
                 previous = ""
                 for row in db.execute("SELECT * FROM audit_events ORDER BY id"):

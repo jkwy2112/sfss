@@ -1357,7 +1357,9 @@ def make_handler(service: SFSSService, authenticator):
                             details={"username":username,
                                      "global_admin":bool(data.get("global_admin", False))}))
                 except ValueError as exc: raise ServiceError(400, str(exc)) from exc
-                return self.respond(201, {"username": username})
+                service.store.execute("UPDATE users SET role=? WHERE username=?",
+                        (str(data.get("role", "user")).strip() or "user", username))
+                return self.respond(201, {"username": username, "role": str(data.get("role", "user"))})
 
             if method == "PUT" and len(path) == 4 and path[:3] == ["v1", "admin", "users"]:
                 if not service.store.is_global_admin(actor) or not isinstance(authenticator, LocalAuthenticator):
@@ -1367,6 +1369,23 @@ def make_handler(service: SFSSService, authenticator):
                 if not account: raise ServiceError(404, "local account not found")
                 if username == actor and (data.get("enabled") is False or data.get("global_admin") is False):
                     raise ServiceError(409, "cannot disable or demote the current administrator")
+                # 角色变更：role 优先于 global_admin 布尔值
+                role = str(data.get("role", "")).strip()
+                if role:
+                    from .roles import ROLES as ROLE_DEFS
+                    if role not in ROLE_DEFS:
+                        raise ServiceError(400, f"invalid role: {role}")
+                    service.store.transaction([(
+                        "UPDATE users SET role=?, global_admin=?, approver=? WHERE username=?",
+                        (role, 1 if role=="admin" else 0,
+                         1 if role in ("admin","security_officer","approver") else 0,
+                         username))])
+                    self.audit(actor, "admin.user.role", "success", object_id=username,
+                               details={"role": role})
+                    updated = service.store.one(
+                        "SELECT username, role, global_admin, approver, enabled FROM users WHERE username=?",
+                        (username,))
+                    return self.respond(200, dict(updated))
                 allowed = {"password", "enabled", "global_admin"}
                 if not data or not set(data).issubset(allowed):
                     raise ServiceError(400, "local account update contains unsupported fields")
