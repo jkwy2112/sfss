@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 7
+    SCHEMA_VERSION = 8
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -434,6 +434,45 @@ class Store:
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )""")
+
+            # v7 → v8：统一 roles 表（全部角色入库，不再区分内置/自定义）
+            db.execute("""CREATE TABLE IF NOT EXISTS roles (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                capabilities TEXT NOT NULL DEFAULT '[]',
+                admin_pages TEXT NOT NULL DEFAULT '[]',
+                can_approve INTEGER NOT NULL DEFAULT 0,
+                can_transfer INTEGER NOT NULL DEFAULT 1,
+                is_system INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )""")
+            # 种子数据：首次创建时写入默认角色（之后可自由修改/删除，is_system=1 的不可删除）
+            if db.execute("SELECT COUNT(*) FROM roles").fetchone()[0] == 0:
+                _now = int(time.time())
+                _defaults = [
+                    ("admin","平台管理员","全部管理权限，不可上传/下载文件","[]",'["*"]',0,0,1,1,_now,_now),
+                    ("security_officer","安全管理员","管理策略/区域/通道/企微","[]",'["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects"]',1,0,0,2,_now,_now),
+                    ("approver","审批员","审批外发文件","[]",'["governance-audit"]',1,0,0,3,_now,_now),
+                    ("auditor","审计员","只读审计日志","[]",'["governance-audit","governance-scanners"]',0,0,0,4,_now,_now),
+                    ("green_user","绿区用户","上传传入+下载已审批外发",'["inbound_upload","outbound_download"]',"[]",0,1,0,5,_now,_now),
+                    ("red_user","红区用户","下载已放行传入+提交外发",'["inbound_download","outbound_upload"]',"[]",0,1,0,6,_now,_now),
+                    ("user","普通用户","不限区域，全部传输能力",'["inbound_upload","inbound_download","outbound_upload","outbound_download"]',"[]",0,1,0,7,_now,_now),
+                    ("service","服务身份","Agent 自动化，权限由令牌决定","[]","[]",0,1,0,8,_now,_now),
+                ]
+                for _r in _defaults:
+                    db.execute("INSERT INTO roles(id,label,description,capabilities,admin_pages,can_approve,can_transfer,is_system,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", _r)
+            # 迁移 custom_roles → roles
+            for _cr in db.execute("SELECT * FROM custom_roles").fetchall():
+                _cols = [d[0] for d in db.execute("SELECT * FROM roles LIMIT 0").description]
+                if _cr["id"] not in [r[0] for r in db.execute("SELECT id FROM roles").fetchall()]:
+                    db.execute("INSERT INTO roles(id,label,description,capabilities,admin_pages,can_approve,can_transfer,is_system,enabled,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,99,?,?)",
+                        (_cr["id"],_cr["label"],_cr["description"],_cr["capabilities"],_cr["admin_pages"],
+                         _cr["can_approve"],_cr["can_transfer"],_cr["enabled"],_cr["created_at"],_cr["updated_at"]))
+            db.execute("DROP TABLE IF EXISTS custom_roles")
 
             if audit_chain_is_new:
                 previous = ""

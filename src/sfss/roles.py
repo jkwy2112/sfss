@@ -1,129 +1,171 @@
-"""SFSS 角色定义与权限矩阵。
+"""SFSS 数据库驱动角色服务 — 全部角色可配置，无硬编码。
 
-角色是显式的权限集合，不是布尔标志。每个角色声明：
-- zones: 允许接入的区域（空=全部，由网关决定）
-- capabilities: 传输能力
-- admin_pages: 可访问的管理页面
-- description: 中文说明
+角色和权限都存在 roles 表中，管理员可通过 API 完整 CRUD。
+唯一保护：is_system=1 的角色不可删除（防止锁定系统）。
 
-管理员 UI 和后端路由检查都消费这份矩阵。
+权限检查入口：
+    has_page(store, user_role, page)      → 该角色能否访问某管理页面
+    can_approve(store, user_role)           → 该角色能否审批
+    can_transfer(store, user_role)          → 该角色能否上传/下载
+    is_admin(store, user_role)              → 是否有 "*" 全部管理权限
 """
+from __future__ import annotations
 
-# 角色定义（按权限从高到低）
-ROLES = {
-    "admin": {
-        "label": "平台管理员",
-        "description": "全部管理权限，不可上传/下载文件",
-        "zones": [],             # 空 = 不限（但管理员不参与传输）
-        "capabilities": [],       # 管理员无传输能力
-        "admin_pages": ["*"],     # 全部管理页面
-        "can_approve": True,
-        "can_transfer": False,
-    },
-    "security_officer": {
-        "label": "安全管理员",
-        "description": "管理策略/区域/通道，不可管理用户或系统配置",
-        "zones": [],
-        "capabilities": [],
-        "admin_pages": ["zone-mgmt", "policy-mgmt", "wecom-mgmt", "governance-objects"],
-        "can_approve": True,
-        "can_transfer": False,
-    },
-    "approver": {
-        "label": "审批员",
-        "description": "审批外发文件，可查看审计日志",
-        "zones": [],
-        "capabilities": [],
-        "admin_pages": ["governance-audit"],
-        "can_approve": True,
-        "can_transfer": False,
-    },
-    "auditor": {
-        "label": "审计员",
-        "description": "只读审计日志与扫描器状态",
-        "zones": [],
-        "capabilities": [],
-        "admin_pages": ["governance-audit", "governance-scanners"],
-        "can_approve": False,
-        "can_transfer": False,
-    },
-    "green_user": {
-        "label": "绿区用户",
-        "description": "上传传入文件，下载已审批外发文件",
-        "zones": ["green"],
-        "capabilities": ["inbound_upload", "outbound_download"],
-        "admin_pages": [],
-        "can_approve": False,
-        "can_transfer": True,
-    },
-    "red_user": {
-        "label": "红区用户",
-        "description": "下载已放行传入文件，提交外发",
-        "zones": ["red"],
-        "capabilities": ["inbound_download", "outbound_upload"],
-        "admin_pages": [],
-        "can_approve": False,
-        "can_transfer": True,
-    },
-    "user": {
-        "label": "普通用户",
-        "description": "全部区域可用（由网关决定），可上传下载",
-        "zones": [],             # 空 = 全部区域
-        "capabilities": ["inbound_upload", "inbound_download",
-                         "outbound_upload", "outbound_download"],
-        "admin_pages": [],
-        "can_approve": False,
-        "can_transfer": True,
-    },
-    "service": {
-        "label": "服务身份",
-        "description": "非交互式 Agent，区域和能力由服务令牌决定",
-        "zones": [],
-        "capabilities": [],
-        "admin_pages": [],
-        "can_approve": False,
-        "can_transfer": True,
-    },
-}
-
-# 角色下拉选项（创建/编辑表单用，按权限排序）
-ROLE_OPTIONS = [
-    ("admin", "平台管理员"),
-    ("security_officer", "安全管理员"),
-    ("approver", "审批员"),
-    ("auditor", "审计员"),
-    ("green_user", "绿区用户"),
-    ("red_user", "红区用户"),
-    ("user", "普通用户"),
-    ("service", "服务身份"),
-]
+import json
+from typing import Dict, List, Optional
 
 
-def get_role(username_role: str) -> dict:
-    """获取角色的权限定义；未知角色回落到普通用户。"""
-    return ROLES.get(username_role, ROLES["user"])
+def _parse_list(raw) -> list:
+    if isinstance(raw, list):
+        return raw
+    try:
+        return json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
 
 
-def can_access_admin_page(username_role: str, page: str) -> bool:
+def get_role(store, role_id: str) -> Optional[Dict]:
+    """从数据库获取角色定义。"""
+    row = store.one("SELECT * FROM roles WHERE id=? AND enabled=1", (role_id,))
+    if not row:
+        return None
+    role = dict(row)
+    role["capabilities"] = _parse_list(role.get("capabilities"))
+    role["admin_pages"] = _parse_list(role.get("admin_pages"))
+    return role
+
+
+def get_all_roles(store) -> List[Dict]:
+    """获取全部启用的角色，按 sort_order 排序。"""
+    roles = []
+    for row in store.all("SELECT * FROM roles WHERE enabled=1 ORDER BY sort_order, id"):
+        role = dict(row)
+        role["capabilities"] = _parse_list(role.get("capabilities"))
+        role["admin_pages"] = _parse_list(role.get("admin_pages"))
+        roles.append(role)
+    return roles
+
+
+def has_page(store, user_role: str, page: str) -> bool:
     """检查角色是否可访问指定管理页面。"""
-    role = get_role(username_role)
+    role = get_role(store, user_role)
+    if not role:
+        return False
     pages = role.get("admin_pages", [])
     return "*" in pages or page in pages
 
 
-def can_approve(username_role: str) -> bool:
-    return get_role(username_role).get("can_approve", False)
+def can_approve(store, user_role: str) -> bool:
+    role = get_role(store, user_role)
+    return bool(role and role.get("can_approve"))
 
 
-def can_transfer(username_role: str) -> bool:
-    return get_role(username_role).get("can_transfer", False)
+def can_transfer(store, user_role: str) -> bool:
+    role = get_role(store, user_role)
+    if not role:
+        return True  # 无角色定义时默认允许（兼容旧用户）
+    return bool(role.get("can_transfer", True))
 
 
-def allowed_zones(username_role: str) -> list:
-    """角色允许的区域列表；空=不限。"""
-    return get_role(username_role).get("zones", [])
+def is_admin(store, user_role: str) -> bool:
+    """是否有全部管理权限（admin_pages 含 "*"）。"""
+    role = get_role(store, user_role)
+    return bool(role and "*" in role.get("admin_pages", []))
 
 
-def is_admin(username_role: str) -> bool:
-    """是否具有完整管理权限（admin 角色独有）。"""
-    return username_role == "admin"
+def has_capability(store, user_role: str, capability: str) -> bool:
+    """检查角色是否具有某项传输能力。"""
+    role = get_role(store, user_role)
+    if not role:
+        return True  # 无角色定义时默认允许
+    caps = role.get("capabilities", [])
+    return capability in caps
+
+
+# ── CRUD ──
+
+def validate_role_id(role_id: str) -> bool:
+    import re
+    return bool(re.fullmatch(r"[a-z][a-z0-9_]{1,30}", role_id or ""))
+
+
+def create_role(store, data: dict, actor: str) -> Dict:
+    """创建角色。is_system 只能由数据库种子设置，API 不允许创建系统角色。"""
+    role_id = str(data.get("id", "")).strip()
+    label = str(data.get("label", "")).strip()
+    if not validate_role_id(role_id):
+        raise ValueError("角色 ID 须为小写字母/数字/下划线（2-31 字符）")
+    if not label or len(label) > 64:
+        raise ValueError("角色名称必填且 ≤64 字符")
+    if store.one("SELECT id FROM roles WHERE id=?", (role_id,)):
+        raise ValueError(f"角色 {role_id} 已存在")
+    import time
+    now = int(time.time())
+    store.transaction([(
+        "INSERT INTO roles(id,label,description,capabilities,admin_pages,"
+        "can_approve,can_transfer,is_system,enabled,sort_order,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,0,1,100,?,?)",
+        (role_id, label, str(data.get("description", ""))[:255],
+         json.dumps(data.get("capabilities", [])),
+         json.dumps(data.get("admin_pages", [])),
+         1 if data.get("can_approve") else 0,
+         1 if data.get("can_transfer", True) else 0,
+         now, now))])
+    role = get_role(store, role_id)
+    return role
+
+
+def update_role(store, role_id: str, data: dict, actor: str) -> Dict:
+    """更新角色。is_system=1 的角色不可移除 admin_pages 中的 "*"。"""
+    existing = store.one("SELECT * FROM roles WHERE id=?", (role_id,))
+    if not existing:
+        raise ValueError(f"角色 {role_id} 不存在")
+    fields, args = [], []
+    for key in ("label", "description"):
+        if key in data:
+            fields.append(f"{key}=?")
+            args.append(str(data[key]).strip()[:255])
+    if "capabilities" in data:
+        fields.append("capabilities=?")
+        args.append(json.dumps(data["capabilities"]))
+    if "admin_pages" in data:
+        new_pages = data["admin_pages"]
+        if existing["is_system"] and "*" not in new_pages:
+            raise ValueError("系统角色不可移除全部管理权限")
+        fields.append("admin_pages=?")
+        args.append(json.dumps(new_pages))
+    if "can_approve" in data:
+        fields.append("can_approve=?")
+        args.append(1 if data["can_approve"] else 0)
+    if "can_transfer" in data:
+        fields.append("can_transfer=?")
+        args.append(1 if data["can_transfer"] else 0)
+    if "enabled" in data:
+        if existing["is_system"] and not data["enabled"]:
+            raise ValueError("系统角色不可停用")
+        fields.append("enabled=?")
+        args.append(1 if data["enabled"] else 0)
+    if "sort_order" in data:
+        fields.append("sort_order=?")
+        args.append(int(data["sort_order"]))
+    if not fields:
+        raise ValueError("无可更新字段")
+    import time
+    fields.append("updated_at=?")
+    args.append(int(time.time()))
+    args.append(role_id)
+    store.transaction([(f"UPDATE roles SET {','.join(fields)} WHERE id=?", tuple(args))])
+    return get_role(store, role_id)
+
+
+def delete_role(store, role_id: str) -> None:
+    """删除角色。is_system=1 不可删除；被用户引用时不可删除。"""
+    existing = store.one("SELECT * FROM roles WHERE id=?", (role_id,))
+    if not existing:
+        raise ValueError(f"角色 {role_id} 不存在")
+    if existing["is_system"]:
+        raise ValueError("系统角色不可删除")
+    in_use = store.one("SELECT username FROM users WHERE role=? LIMIT 1", (role_id,))
+    if in_use:
+        raise ValueError(f"角色被用户 {in_use['username']} 使用，先变更用户角色")
+    store.transaction([("DELETE FROM roles WHERE id=?", (role_id,))])
