@@ -18,6 +18,7 @@
       }
     })();
   </script>
+  <script src="/theme-init.js?v=20261121"></script>
   <link rel="stylesheet" href="/styles.css?v=20261121">
 </head>
 <body>
@@ -407,43 +408,5 @@
     </div>
   </section>
   <script src="/app.js?v=20261121"></script>
-<script>
-// 抽屉自动测试（页面加载 3 秒后运行）
-window.addEventListener("load",function(){
-  setTimeout(function(){
-    var results=[];
-    function test(name,btnId,drawerId){
-      var btn=document.getElementById(btnId);
-      var drawer=document.getElementById(drawerId);
-      if(!btn){results.push(name+":按钮不存在 ✗");return}
-      if(!drawer){results.push(name+":抽屉不存在 ✗");return}
-      // 模拟点击
-      btn.click();
-      setTimeout(function(){
-        var open=drawer.classList.contains("open");
-        results.push(name+":"+(open?"✓":"✗ 未能打开"));
-        if(open){
-          // 关闭
-          drawer.classList.remove("open");
-          var ov=document.getElementById(drawerId+"-overlay");
-          if(ov)ov.remove();
-        }
-        if(results.length===4){
-          console.log("=== 抽屉自动测试 ===");
-          results.forEach(function(r){console.log("  "+r)});
-          console.log("========================");
-        }
-      },400);
-    }
-    // 只在管理页面可见时测试
-    if(document.querySelector("#app-view")&&!document.querySelector("#app-view").hidden){
-      test("容器","container-add-btn","container-form");
-      test("区域","zone-add-btn","zone-form");
-      test("策略","policy-add-btn","policy-form");
-      test("企微","wecom-add-btn","wecom-form");
-    }
-  },3000);
-});
-</script>
 </body>
 </html>

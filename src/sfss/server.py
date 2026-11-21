@@ -737,6 +737,8 @@ def make_handler(service: SFSSService, authenticator):
             if method == "GET" and (not path or (len(path) == 1 and
                     path[0] in service.settings.zone_registry.ids)):
                 return self.respond_file(web_dir / "index.html", "text/html; charset=utf-8")
+            if method == "GET" and path == ["theme-init.js"]:
+                return self.respond_file(web_dir / "theme-init.js", "text/javascript; charset=utf-8")
             if method == "GET" and path == ["app.js"]:
                 return self.respond_file(web_dir / "app.js", "text/javascript; charset=utf-8")
             if method == "GET" and path == ["styles.css"]:
