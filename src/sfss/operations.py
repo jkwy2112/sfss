@@ -695,6 +695,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     verify_parser = commands.add_parser("verify"); verify_parser.add_argument("--data-dir", required=True)
     init_parser = commands.add_parser("initialize"); init_parser.add_argument("--data-dir", required=True)
+    admin_init_parser = commands.add_parser("init-admin"); admin_init_parser.add_argument("--data-dir", required=True)
+    admin_init_parser.add_argument("--password-file", default="")
     fingerprint_parser = commands.add_parser("config-fingerprint"); fingerprint_parser.add_argument("--data-dir")
     backup_parser = commands.add_parser("backup"); backup_parser.add_argument("--data-dir", required=True); backup_parser.add_argument("--output", required=True)
     export_parser = commands.add_parser("export-audit"); export_parser.add_argument("--data-dir", required=True); export_parser.add_argument("--output", required=True)
@@ -715,6 +717,10 @@ def main():
             try: result = verify_data(Path(args.data_dir))
             finally: lock.close()
         elif args.command == "initialize": result = initialize_data(Path(args.data_dir))
+        elif args.command == "init-admin":
+            lock = acquire_runtime_lock(Path(args.data_dir))
+            try: result = init_admin(args.data_dir, args.password_file)
+            finally: lock.close()
         elif args.command == "config-fingerprint":
             settings = Settings.from_env()
             data_dir = Path(args.data_dir) if args.data_dir else settings.data_dir

@@ -2001,10 +2001,11 @@ def create_runtime(settings: Settings):
         for item in settings.dev_users.split(","):
             username = item.partition(":")[0].strip()
             if username:
-                store.ensure_user(username, global_admin=(username in bootstrap_admins))
+                store.ensure_user(username, global_admin=(username in bootstrap_admins),
+                                  role=("admin" if username in bootstrap_admins else None))
     else:
         for username in bootstrap_admins:
-            store.ensure_user(username, global_admin=True)
+            store.ensure_user(username, global_admin=True, role="admin")
     scanners = build_scanners(
         store.get_config("scanners", settings.scanners),
         store.get_config("clamav_host", settings.clamav_host),

@@ -454,7 +454,7 @@ class Store:
             if db.execute("SELECT COUNT(*) FROM roles").fetchone()[0] == 0:
                 _now = int(time.time())
                 _defaults = [
-                    ("admin","平台管理员","全部管理权限，不可上传/下载文件","[]",'["*"]',0,0,1,1,_now,_now),
+                    ("admin","平台管理员","全部管理权限，不可上传/下载文件","[]",'["*"]',1,0,1,1,_now,_now),
                     ("security_officer","安全管理员","管理策略/区域/通道/企微","[]",'["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects"]',1,0,0,2,_now,_now),
                     ("approver","审批员","审批外发文件","[]",'["governance-audit"]',1,0,0,3,_now,_now),
                     ("auditor","审计员","只读审计日志","[]",'["governance-audit","governance-scanners"]',0,0,0,4,_now,_now),
@@ -468,7 +468,7 @@ class Store:
             # v8 → v9：修复 v8 迁移中途被打断导致的默认角色缺失（幂等补齐）
             _now2 = int(time.time())
             _repair = [
-                ("admin","平台管理员","全部管理权限，不可上传/下载文件","[]",'["*"]',0,0,1,1),
+                ("admin","平台管理员","全部管理权限，不可上传/下载文件","[]",'["*"]',1,0,1,1),
                 ("security_officer","安全管理员","管理策略/区域/通道/企微","[]",'["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects"]',1,0,0,2),
                 ("approver","审批员","审批外发文件","[]",'["governance-audit"]',1,0,0,3),
                 ("auditor","审计员","只读审计日志","[]",'["governance-audit","governance-scanners"]',0,0,0,4),
@@ -614,11 +614,11 @@ class Store:
         with self.connect() as db:
             return [dict(row) for row in db.execute(sql, args).fetchall()]
 
-    def ensure_user(self, username: str, global_admin: bool = False):
+    def ensure_user(self, username: str, global_admin: bool = False, role: Optional[str] = None):
         self.execute(
-            "INSERT INTO users(username,global_admin,principal_type,enabled) VALUES(?,?,'human',1) "
+            "INSERT INTO users(username,global_admin,principal_type,enabled,role) VALUES(?,?,'human',1,?) "
             "ON CONFLICT(username) DO UPDATE SET global_admin=MAX(global_admin,excluded.global_admin)",
-            (username, int(global_admin)),
+            (username, int(global_admin), role or "user"),
         )
 
     def is_global_admin(self, username: str) -> bool:
