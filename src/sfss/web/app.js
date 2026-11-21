@@ -769,7 +769,14 @@ $("#zone-form")?.addEventListener("submit",async e=>{e.preventDefault();
     toast("区域已添加");closeDrawer("zone-form");await loadZoneMgmt();}catch(e){toast(e.message);}});
 
 async function loadPolicyMgmt(){
-  const data=await api("/v1/admin/channel-policies");const rows=$("#policy-mgmt-rows");rows.replaceChildren();
+  // 同时拉取区域列表填充下拉框
+  const [data,zonesData]=await Promise.all([api("/v1/admin/channel-policies"),api("/v1/admin/managed-zones")]);
+  const zoneIds=(zonesData.zones||[]).map(z=>z.id).sort();
+  for(const selectId of ["#policy-source","#policy-destination"]){
+    const sel=$(selectId); if(!sel)continue;
+    sel.replaceChildren();
+    zoneIds.forEach(zid=>{const o=document.createElement("option");o.value=zid;o.textContent=zid;sel.append(o);});
+  }const rows=$("#policy-mgmt-rows");rows.replaceChildren();
   (data.policies||[]).forEach(p=>{const tr=document.createElement("tr");const del=document.createElement("td");
     del.append(actionButton(p.enabled?"禁用":"启用",async()=>{try{
       await api(`/v1/admin/channel-policies/${p.id}`,{method:"PUT",json:{enabled:!p.enabled}});toast("已更新");await loadPolicyMgmt();}catch(e){toast(e.message);}}));
@@ -886,17 +893,20 @@ $("#zone-save")?.addEventListener("click",async()=>{
     toast("区域已添加，注册表已重建");closeDrawer("zone-form");await loadZoneMgmt();}catch(e){toast(e.message);}
 });
 $("#policy-save")?.addEventListener("click",async()=>{
-  const src=$("#policy-source")?.value?.trim();
-  const dst=$("#policy-destination")?.value?.trim();
+  const src=$("#policy-source")?.value;
+  const dst=$("#policy-destination")?.value;
   if(!src||!dst){toast("源区域和目的区域必填");return;}
   if(src===dst){toast("源区域和目的区域不能相同");return;}
+  const scanners=[...document.querySelectorAll(".policy-scanner:checked")].map(i=>i.value);
+  if(!scanners.length){toast("至少选择一个扫描器");return;}
+  const cidrs=($("#policy-cidrs")?.value||"0.0.0.0/0").split(/[\n,]/).map(s=>s.trim()).filter(Boolean);
   try{await api("/v1/admin/channel-policies",{method:"POST",json:{
     source_zone:src,destination_zone:dst,action:$("#policy-action")?.value||"allow",
-    required_scanners:($("#policy-scanners")?.value||"clamav").split(",").map(s=>s.trim()),
+    required_scanners:scanners,
     approval_provider:$("#policy-provider")?.value||"local",
     approval_required:$("#policy-approval-required")?.checked||false,
     ttl_seconds:Number($("#policy-ttl")?.value||86400),
-    source_cidrs:($("#policy-cidrs")?.value||"0.0.0.0/0").split(",").map(s=>s.trim()),
+    source_cidrs:cidrs,
     priority:Number($("#policy-priority")?.value||0)}});
     toast("规则已添加");closeDrawer("policy-form");await loadPolicyMgmt();}catch(e){toast(e.message);}
 });

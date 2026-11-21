@@ -177,13 +177,17 @@
         <aside id="policy-form" class="xt-drawer">
           <div class="config-title"><div><h3>添加通道规则</h3></div></div>
           <div class="config-fields">
-            <label>源区域<input id="policy-source" placeholder="green" required></label>
-            <label>目的区域<input id="policy-destination" placeholder="red" required></label>
+            <label>源区域<select id="policy-source" required></select></label>
+            <label>目的区域<select id="policy-destination" required></select></label>
             <label>动作<select id="policy-action"><option value="allow">allow（放行）</option><option value="deny">deny（拒绝）</option></select></label>
-            <label>必选扫描器<input id="policy-scanners" value="clamav" required></label>
+            <fieldset><legend>必选扫描器（至少选一个）</legend>
+              <label class="check-label"><input type="checkbox" class="policy-scanner" value="clamav" checked> ClamAV 病毒扫描</label>
+              <label class="check-label"><input type="checkbox" class="policy-scanner" value="yara"> YARA 规则</label>
+              <label class="check-label"><input type="checkbox" class="policy-scanner" value="mock"> Mock（开发）</label>
+            </fieldset>
             <label>审批提供者<select id="policy-provider"><option value="local">local</option><option value="wecom">wecom</option></select></label>
             <label>TTL（秒）<input id="policy-ttl" type="number" value="86400" min="60" max="31536000"></label>
-            <label>来源 CIDR<input id="policy-cidrs" value="0.0.0.0/0"></label>
+            <label>来源 CIDR（每行一个）<textarea id="policy-cidrs" rows="3" placeholder="0.0.0.0/0&#10;10.0.0.0/8"></textarea></label>
             <label>优先级<input id="policy-priority" type="number" value="0" min="0" max="9999"></label>
             <label class="check-label"><input type="checkbox" id="policy-approval-required"> 需要审批</label>
           </div>
