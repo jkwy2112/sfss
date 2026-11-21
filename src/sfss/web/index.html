@@ -6,12 +6,16 @@
   <title>SFSS 安全文件摆渡</title>
   <script>
     // XTUI 主题先行：在首帧渲染前设置 data-theme，避免暗色闪白。
-    // 手动选择存 localStorage("sfss-theme")，未设置时跟随系统偏好。
+    // 主题持久化：显式选择存 localStorage("sfss-theme")。
+    // 默认始终浅色——不跟随系统偏好，避免刷新时意外变深色。
     (function () {
       try {
         var saved = localStorage.getItem("sfss-theme");
-        if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
-      } catch (e) { /* 隐私模式下静默降级为跟随系统 */ }
+        document.documentElement.setAttribute("data-theme",
+          saved === "dark" ? "dark" : "light");
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "light");
+      }
     })();
   </script>
   <link rel="stylesheet" href="/styles.css">

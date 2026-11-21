@@ -80,35 +80,7 @@
   --shadow: 0 10px 30px rgba(0, 0, 0, .45);
 }
 
-/* ---------- XTUI 暗色主题（系统偏好回退） ---------- */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]):not([data-theme="dark"]) {
-    color-scheme: dark;
-    --xt-brand-hover: #D41414;
-    --xt-link: #FF8A8A;
-    --xt-brand-text: #FF9E9E;
-    --xt-info-text: #92BCDF;
-    --xt-success-text: #A6C998;
-    --xt-error-text: #FFA8A8;
-    --xt-brand-tint: #3A2122;
-    --xt-info-tint: #202C3A;
-    --xt-success-tint: #25301F;
-    --xt-error-tint: #3A2122;
-    --xt-accent-strong: #E02222;
-    --xt-text: #ECE8E4;
-    --xt-text-muted: #A9A198;
-    --xt-border: #766D67;
-    --xt-divider: #383230;
-    --xt-card-border: #3A3430;
-    --xt-bg: #1A1614;
-    --xt-surface: #252121;
-    --xt-backdrop: rgba(0, 0, 0, .72);
-    --tbl-hover: #2B2626;
-    --panel-nav: #16110F;
-    --hero-gradient: linear-gradient(160deg, #1A1614 0%, #252121 60%, #16110F 100%);
-    --shadow: 0 10px 30px rgba(0, 0, 0, .45);
-  }
-}
+/* 暗色主题仅由 data-theme="dark" 触发——不跟随系统偏好（防刷新闪深色） */
 
 /* ---------- 基础 ---------- */
 * { box-sizing: border-box }

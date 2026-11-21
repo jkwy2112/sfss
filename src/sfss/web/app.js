@@ -161,8 +161,7 @@ applyPortalLayout();
   if(!buttons.length) return;
   const root=document.documentElement;
   const sync=()=>{
-    const dark=root.getAttribute("data-theme")==="dark" ||
-      (root.getAttribute("data-theme")!=="light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    const dark=root.getAttribute("data-theme")==="dark";
     buttons.forEach(button=>{
       button.setAttribute("aria-pressed", String(dark));
       button.textContent = dark ? "☀" : "☾";
@@ -170,15 +169,12 @@ applyPortalLayout();
     });
   };
   const toggle=()=>{
-    const prefersDark=window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const current=root.getAttribute("data-theme") || (prefersDark ? "dark" : "light");
-    const next=current==="dark" ? "light" : "dark";
+    const next=root.getAttribute("data-theme")==="dark" ? "light" : "dark";
     root.setAttribute("data-theme", next);
     try{ localStorage.setItem("sfss-theme", next); }catch{}
     sync();
   };
   buttons.forEach(button=>{ button.onclick=toggle; });
-  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", sync);
   sync();
 })();
 
