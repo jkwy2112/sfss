@@ -1103,3 +1103,65 @@ $("#user-edit-save")?.addEventListener("click",async()=>{
     editing.user=null;closeDrawer("user-edit-form");await loadAdmin();
   }catch(e){toast(e.message)}
 });
+
+// ---- 统一用户添加/编辑抽屉 ----
+function updateRoleDescription(role){
+  var descs={
+    admin:"全部管理权限，不可上传/下载文件。",
+    security_officer:"管理策略/区域/通道/企微，可审批，不可管理用户。",
+    approver:"审批外发文件，可查看审计日志。",
+    auditor:"只读审计日志与扫描器状态。",
+    green_user:"仅绿区操作: 上传传入文件，下载已审批外发。",
+    red_user:"仅红区操作: 下载已放行传入文件，提交外发。",
+    user:"不限区域，全部传输能力。",
+    service:"非交互 Agent 身份，权限由服务令牌决定，无需密码。"
+  };
+  var el=document.getElementById("user-form-desc");
+  if(el)el.textContent=descs[role]||"";
+  var pwLabel=document.getElementById("user-form-password-label");
+  var pwInput=document.getElementById("user-form-password");
+  if(pwLabel&&pwInput){
+    if(role==="service"){pwLabel.style.display="none";pwInput.required=false;pwInput.value="";}
+    else{pwLabel.style.display="";pwInput.required=!editing.user;}
+  }
+}
+
+document.getElementById("user-form-role")?.addEventListener("change",function(){
+  updateRoleDescription(this.value||"user");
+});
+
+document.getElementById("user-add-btn")?.addEventListener("click",function(){
+  editing.user=null;
+  document.getElementById("user-form-title").textContent="添加用户";
+  var nameInput=document.getElementById("user-form-name");
+  nameInput.value="";nameInput.readOnly=false;
+  document.getElementById("user-form-role").value="user";
+  var pw=document.getElementById("user-form-password");
+  pw.value="";pw.required=true;
+  updateRoleDescription("user");
+  openDrawer("user-form");
+});
+
+document.getElementById("user-form-save")?.addEventListener("click",async function(){
+  var username=document.getElementById("user-form-name")?.value?.trim();
+  var role=document.getElementById("user-form-role")?.value;
+  var password=document.getElementById("user-form-password")?.value;
+  if(!username){toast("用户名必填");return}
+  if(!editing.user&&role!=="service"&&(!password||password.length<8)){
+    toast("人员账号密码至少8位");return;
+  }
+  try{
+    if(editing.user){
+      var body={role:role};
+      if(password&&password.length>=8)body.password=password;
+      await api("/v1/admin/users/"+encodeURIComponent(editing.user),{method:"PUT",json:body});
+      toast("已更新 "+editing.user);
+    }else{
+      var body2={username:username,role:role};
+      if(role!=="service"&&password)body2.password=password;
+      await api("/v1/admin/users",{method:"POST",json:body2});
+      toast("已创建 "+username);
+    }
+    editing.user=null;closeDrawer("user-form");await loadAdmin();
+  }catch(e){toast(e.message)}
+});
