@@ -157,10 +157,7 @@
               <label class="check-label"><input type="checkbox" class="role-cap" value="outbound_download"> 外发下载</label>
             </fieldset>
             <fieldset><legend>管理页面</legend>
-              <label class="check-label"><input type="checkbox" class="role-page" value="zone-mgmt"> 区域管理</label>
-              <label class="check-label"><input type="checkbox" class="role-page" value="policy-mgmt"> 通道策略</label>
-              <label class="check-label"><input type="checkbox" class="role-page" value="governance-objects"> 对象管控</label>
-              <label class="check-label"><input type="checkbox" class="role-page" value="governance-audit"> 审计日志</label>
+              <div id="role-page-options"></div>
             </fieldset>
             <label class="check-label"><input type="checkbox" id="role-form-approve"> 可审批外发</label>
             <label class="check-label"><input type="checkbox" id="role-form-transfer" checked> 可传输文件</label>
@@ -177,14 +174,7 @@
           <div class="config-fields">
             <label>用户名<input id="user-form-name" placeholder="zhang.wei 或 lab-agent" required></label>
             <label>角色<select id="user-form-role" required>
-              <option value="user">普通用户 — 不限区域，全部传输能力</option>
-              <option value="green_user">绿区用户 — 上传传入 + 下载已审批外发</option>
-              <option value="red_user">红区用户 — 下载已放行传入 + 提交外发</option>
-              <option value="approver">审批员 — 审批外发文件</option>
-              <option value="auditor">审计员 — 只读审计日志</option>
-              <option value="security_officer">安全管理员 — 管理策略与区域</option>
-              <option value="admin">平台管理员 — 全部管理权限</option>
-              <option value="service">服务身份 — Agent 自动化（无需密码）</option>
+              <option value="user">普通用户</option>
             </select></label>
             <label id="user-form-password-label">初始密码（≥8 位）<input id="user-form-password" type="password" minlength="8" placeholder="仅人员账号需要"></label>
             <label id="user-form-desc"></label>
@@ -425,7 +415,7 @@
         <!-- 角色管理 -->
         <section id="page-role-mgmt" class="page admin-page" hidden>
           <div class="card info"><h3>角色管理</h3>
-            <p>内置角色不可修改；自定义角色可指定传输能力、管理页面和审批权限。</p></div>
+            <p>角色权限全部存储在数据库中，可随时调整。系统角色不可删除（防止系统失去管理入口），自定义角色可自由增删改。</p></div>
           <div class="table-card card">
             <div class="table-heading">
               <h3>角色列表</h3>

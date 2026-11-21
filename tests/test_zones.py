@@ -143,7 +143,7 @@ class SchemaV4ZoneMigrationTest(unittest.TestCase):
             connection.commit(); connection.close()
 
             store = Store(path)
-            self.assertEqual(8, store.schema_version())
+            self.assertEqual(9, store.schema_version())
             session = store.one("SELECT zone FROM auth_sessions WHERE token_hash='h1'")
             self.assertEqual("green", session["zone"])
             token = store.one("SELECT zone FROM service_tokens WHERE id='t1'")

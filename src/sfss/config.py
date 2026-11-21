@@ -171,7 +171,7 @@ class Settings:
     yara_rules_sha256: str = ""
     retention_seconds: int = 7 * 24 * 3600
     max_upload_bytes: int = 100 * 1024 * 1024
-    dev_users: str = "admin:admin,alice:uploader,reader:downloader"
+    dev_users: str = "admin:admin"
     bootstrap_admins: str = "admin"
     local_credentials: str = "admin:admin123,alice:alice123,reader:reader123"
     purge_grace_seconds: int = 24 * 3600
@@ -264,7 +264,7 @@ class Settings:
             yara_rules_sha256=os.getenv("SFSS_YARA_RULES_SHA256", "").lower().strip(),
             retention_seconds=int(os.getenv("SFSS_RETENTION_SECONDS", str(7 * 24 * 3600))),
             max_upload_bytes=int(os.getenv("SFSS_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))),
-            dev_users=os.getenv("SFSS_DEV_USERS", "admin:admin,alice:uploader,reader:downloader"),
+            dev_users=os.getenv("SFSS_DEV_USERS", "admin:admin"),
             bootstrap_admins=os.getenv("SFSS_BOOTSTRAP_ADMINS", "admin" if auth_backend == "local" else ""),
             local_credentials=os.getenv("SFSS_LOCAL_CREDENTIALS", "admin:admin123,alice:alice123,reader:reader123"),
             purge_grace_seconds=int(os.getenv("SFSS_PURGE_GRACE_SECONDS", str(24 * 3600))),

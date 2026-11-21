@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 8
+    SCHEMA_VERSION = 9
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -465,6 +465,25 @@ class Store:
                 ]
                 for _r in _defaults:
                     db.execute("INSERT INTO roles(id,label,description,capabilities,admin_pages,can_approve,can_transfer,is_system,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", _r)
+            # v8 → v9：修复 v8 迁移中途被打断导致的默认角色缺失（幂等补齐）
+            _now2 = int(time.time())
+            _repair = [
+                ("admin","平台管理员","全部管理权限，不可上传/下载文件","[]",'["*"]',0,0,1,1),
+                ("security_officer","安全管理员","管理策略/区域/通道/企微","[]",'["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects"]',1,0,0,2),
+                ("approver","审批员","审批外发文件","[]",'["governance-audit"]',1,0,0,3),
+                ("auditor","审计员","只读审计日志","[]",'["governance-audit","governance-scanners"]',0,0,0,4),
+                ("green_user","绿区用户","上传传入+下载已审批外发",'["inbound_upload","outbound_download"]',"[]",0,1,0,5),
+                ("red_user","红区用户","下载已放行传入+提交外发",'["inbound_download","outbound_upload"]',"[]",0,1,0,6),
+                ("user","普通用户","不限区域，全部传输能力",'["inbound_upload","inbound_download","outbound_upload","outbound_download"]',"[]",0,1,0,7),
+                ("service","服务身份","Agent 自动化，权限由令牌决定","[]","[]",0,1,0,8),
+            ]
+            for _rid,_label,_desc,_caps,_pages,_appr,_xfer,_sys,_order in _repair:
+                db.execute(
+                    "INSERT OR IGNORE INTO roles(id,label,description,capabilities,admin_pages,"
+                    "can_approve,can_transfer,is_system,enabled,sort_order,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,1,?,?,?)",
+                    (_rid,_label,_desc,_caps,_pages,_appr,_xfer,_sys,_order,_now2,_now2))
+
             # 迁移 custom_roles → roles
             for _cr in db.execute("SELECT * FROM custom_roles").fetchall():
                 _cols = [d[0] for d in db.execute("SELECT * FROM roles LIMIT 0").description]

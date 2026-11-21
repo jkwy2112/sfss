@@ -1097,7 +1097,7 @@ def make_handler(service: SFSSService, authenticator):
                     "SELECT state,COUNT(*) AS count FROM outbound_transfers GROUP BY state"
                 )} if outbound_enabled else {}
                 users = service.store.all("""
-                    SELECT u.username,u.global_admin,u.approver,u.principal_type,
+                    SELECT u.username,u.global_admin,u.approver,u.principal_type,u.role,u.allowed_zones,
                            (u.enabled AND COALESCE(a.enabled,1)) AS enabled,
                            (SELECT COUNT(*) FROM objects o WHERE o.uploader=u.username) +
                            (SELECT COUNT(*) FROM outbound_transfers t WHERE t.uploader=u.username) AS object_count
