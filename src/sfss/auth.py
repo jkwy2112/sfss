@@ -263,6 +263,9 @@ class LocalAuthenticator(Authenticator):
         if zone not in allowed: raise AuthenticationError("invalid session entrance")
         credential_guard = None
         if self.store:
+            # F9：管理员未初始化前拒绝登录（fail-closed）
+            if not self.store.is_admin_initialized():
+                raise AuthenticationError("admin password has not been initialized; run sfss-admin init-admin first")
             account = self.store.one(
                 "SELECT a.*,u.enabled AS principal_enabled,u.principal_type FROM local_accounts a "
                 "JOIN users u ON u.username=a.username WHERE a.username=?", (username,))

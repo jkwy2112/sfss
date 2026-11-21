@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 from .config import Settings
 from .db import Store
+from .auth import LocalAuthenticator
 from .scanners import build_scanners
 from .ldap_sync import legacy_ldap_secret_present
 from . import __version__
@@ -662,6 +663,31 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
         if promoted and not success and destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
         shutil.rmtree(temporary, ignore_errors=True)
+
+
+def init_admin(data_dir: str, password_file: str = "") -> dict:
+    """F9：初始化本地管理员密码（系统创建后强制执行）。"""
+    import getpass
+    from pathlib import Path as _P
+    password = _P(password_file).read_text().strip() if password_file else getpass.getpass("管理员密码: ")
+    if len(password) < 8:
+        raise ValueError("密码至少 8 位")
+    db_path = _P(data_dir) / "sfss.db"
+    if not db_path.is_file():
+        raise ValueError(f"数据库不存在: {db_path}")
+    store = Store(db_path)
+    admin = store.one("SELECT username FROM users WHERE global_admin=1 AND enabled=1 LIMIT 1")
+    if not admin:
+        raise ValueError("数据库中没有已启用的全局管理员用户")
+    username = admin["username"]
+    auth = LocalAuthenticator({}, {username: password}, store)
+    auth.set_password(username, password)
+    store.mark_admin_initialized()
+    import time
+    store.audit(request_id=f"init-admin-{int(time.time())}", actor=username,
+                action="admin.initialized", object_id=None, outcome="success",
+                source_zone="local", remote_addr="local", details={})
+    return {"status": "initialized", "username": username, "data_dir": data_dir}
 
 
 def main():

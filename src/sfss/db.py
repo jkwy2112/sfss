@@ -425,6 +425,13 @@ class Store:
                 "ON CONFLICT(id) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at",
                 (self.SCHEMA_VERSION, int(time.time())),
             )
+            # F9：管理员初始化标记。首次启动 admin_initialized=0，必须通过 CLI 设置密码后才能登录。
+            if not self._column_exists(db, "system_config", "admin_initialized"):
+                db.execute("ALTER TABLE system_config ADD COLUMN admin_initialized INTEGER NOT NULL DEFAULT 0")
+
+    @staticmethod
+    def _column_exists(db, table: str, column: str) -> bool:
+        return column in {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
 
     @staticmethod
     def _audit_digest(event: Dict[str, Any], previous: str) -> str:
@@ -465,6 +472,21 @@ class Store:
     def schema_version(self) -> int:
         row = self.one("SELECT version FROM schema_metadata WHERE id=1")
         return int(row["version"]) if row else 0
+
+    def is_admin_initialized(self) -> bool:
+        """F9：管理员密码是否已设置。未初始化前禁止管理员登录。"""
+        return self.get_config("admin_initialized", "0") == "1"
+
+    def mark_admin_initialized(self) -> None:
+        self.set_config("admin_initialized", "1", "system")
+
+    def admin_password_set(self) -> bool:
+        """管理员在 local_accounts 中是否有密码。"""
+        with self.connect() as db:
+            row = db.execute("SELECT COUNT(*) FROM local_accounts a "
+                             "JOIN users u ON u.username=a.username "
+                             "WHERE u.global_admin=1 AND a.enabled=1").fetchone()
+            return bool(row and row[0])
 
     def execute(self, sql: str, args=()) -> int:
         with self._lock, self.connect() as db:
