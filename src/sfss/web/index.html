@@ -63,32 +63,29 @@
         <div class="nav-group" data-group="transfer">
           <button class="nav-group-toggle" type="button" aria-expanded="true">文件传输<span class="chev">▾</span></button>
           <div class="nav-group-items">
-            <button class="nav-item" data-page="transfer-inbound" type="button"><span class="nav-ico">→</span><span class="nav-label">传入 · 绿区⇒红区</span></button>
-            <button class="nav-item" data-page="transfer-outbound" type="button"><span class="nav-ico">←</span><span class="nav-label">外发 · 红区⇒绿区</span></button>
+            <button class="nav-item" data-page="transfer-upload" type="button" id="nav-upload"><span class="nav-ico">↑</span><span class="nav-label">上传文件</span></button>
+            <button class="nav-item" data-page="transfer-submit" type="button" id="nav-submit"><span class="nav-ico">→</span><span class="nav-label">提交外发</span></button>
+            <button class="nav-item" data-page="transfer-download" type="button" id="nav-download"><span class="nav-ico">↓</span><span class="nav-label">已放行文件</span></button>
           </div>
         </div>
 
-        <div class="nav-group" data-group="zones">
-          <button class="nav-group-toggle" type="button" aria-expanded="true">区域<span class="chev">▾</span></button>
+        <div class="nav-group" data-group="zone-policy">
+          <button class="nav-group-toggle" type="button" aria-expanded="true">区域与策略<span class="chev">▾</span></button>
           <div class="nav-group-items">
             <button class="nav-item" data-page="zones" type="button"><span class="nav-ico">▦</span><span class="nav-label">区域总览</span></button>
+            <button class="nav-item" data-page="zone-mgmt" type="button"><span class="nav-ico">▣</span><span class="nav-label">区域管理</span></button>
+            <button class="nav-item" data-page="policy-mgmt" type="button"><span class="nav-ico">⊡</span><span class="nav-label">通道策略</span></button>
+            <button class="nav-item" data-page="wecom-mgmt" type="button"><span class="nav-ico">✆</span><span class="nav-label">企微工作流</span></button>
           </div>
         </div>
 
         <div class="nav-group admin-only">
-          <button class="nav-group-toggle" type="button" aria-expanded="true">策略<span class="chev">▾</span></button>
+          <button class="nav-group-toggle" type="button" aria-expanded="true">文件管控<span class="chev">▾</span></button>
           <div class="nav-group-items">
-            <button class="nav-item" data-page="policy" type="button"><span class="nav-ico">⛨</span><span class="nav-label">通道与来源策略</span></button>
-          </div>
-        </div>
-
-        <div class="nav-group admin-only">
-          <button class="nav-group-toggle" type="button" aria-expanded="true">监控<span class="chev">▾</span></button>
-          <div class="nav-group-items">
-            <button class="nav-item" data-page="monitor-objects" type="button"><span class="nav-ico">◫</span><span class="nav-label">对象处置</span></button>
-            <button class="nav-item" data-page="monitor-sessions" type="button"><span class="nav-ico">๏</span><span class="nav-label">活动会话</span></button>
-            <button class="nav-item" data-page="monitor-audit" type="button"><span class="nav-ico">≡</span><span class="nav-label">审计日志</span></button>
-            <button class="nav-item" data-page="monitor-scanners" type="button"><span class="nav-ico">◈</span><span class="nav-label">扫描器与病毒库</span></button>
+            <button class="nav-item" data-page="governance-objects" type="button"><span class="nav-ico">◫</span><span class="nav-label">对象管控</span></button>
+            <button class="nav-item" data-page="governance-sessions" type="button"><span class="nav-ico">๏</span><span class="nav-label">活动会话</span></button>
+            <button class="nav-item" data-page="governance-audit" type="button"><span class="nav-ico">≡</span><span class="nav-label">审计日志</span></button>
+            <button class="nav-item" data-page="governance-scanners" type="button"><span class="nav-ico">◈</span><span class="nav-label">扫描器</span></button>
           </div>
         </div>
 
@@ -96,23 +93,13 @@
           <button class="nav-group-toggle" type="button" aria-expanded="true">系统<span class="chev">▾</span></button>
           <div class="nav-group-items">
             <button class="nav-item" data-page="system-config" type="button"><span class="nav-ico">⚙</span><span class="nav-label">传输配置</span></button>
-            <button class="nav-item" data-page="system-users" type="button"><span class="nav-ico">ϖ</span><span class="nav-label">用户与服务身份</span></button>
+            <button class="nav-item" data-page="system-users" type="button"><span class="nav-ico">ϖ</span><span class="nav-label">用户与身份</span></button>
             <button class="nav-item" data-page="system-tokens" type="button"><span class="nav-ico">⚿</span><span class="nav-label">服务令牌</span></button>
             <button class="nav-item" data-page="system-ldap" type="button"><span class="nav-ico">⇋</span><span class="nav-label">目录同步</span></button>
-          </div>
-        </div>
-
-        <div class="nav-group admin-only">
-          <button class="nav-group-toggle" type="button" aria-expanded="true">管理<span class="chev">▾</span></button>
-          <div class="nav-group-items">
-            <button class="nav-item" data-page="zone-mgmt" type="button"><span class="nav-ico">▣</span><span class="nav-label">区域管理</span></button>
-            <button class="nav-item" data-page="policy-mgmt" type="button"><span class="nav-ico">⊡</span><span class="nav-label">通道策略</span></button>
-            <button class="nav-item" data-page="wecom-mgmt" type="button"><span class="nav-ico">✆</span><span class="nav-label">企微工作流</span></button>
             <button class="nav-item" data-page="storage-mgmt" type="button"><span class="nav-ico">◫</span><span class="nav-label">存储管理</span></button>
           </div>
         </div>
 
-        <span id="pending-approvals-badge" hidden></span>
         <div class="sidenav-foot"><span class="dot"></span><span id="sidenav-mode">模式：—</span></div>
       </nav>
 
@@ -230,40 +217,7 @@
           
         </section>
 
-        <!-- 存储管理 -->
-        <section id="page-storage-mgmt" class="page admin-page" hidden>
-          <div class="card info"><h3>S3 载荷存储</h3>
-            <p>文件存放统一使用独立 S3 容器，按功能分四个桶：inbound-isolation / inbound-released / outbound-isolation / outbound-released。凭据只从受控文件读取（0600），不在本页面或任何 API 响应中回显明文。</p></div>
-          <div class="table-card card"><div class="table-heading"><h3>当前配置</h3><span id="storage-current-backend">—</span></div>
-            <div class="table-wrap"><table>
-              <thead><tr><th>配置项</th><th>当前值</th></tr></thead>
-              <tbody>
-                <tr><td>存储后端</td><td id="storage-backend-value">—</td></tr>
-                <tr><td>S3 Endpoint</td><td id="storage-endpoint-value">—</td></tr>
-                <tr><td>桶前缀</td><td id="storage-prefix-value">—</td></tr>
-                <tr><td>区域</td><td id="storage-region-value">—</td></tr>
-                <tr><td>AccessKey 文件</td><td id="storage-keyfile-value">—</td></tr>
-                <tr><td>Secret 文件</td><td id="storage-secretfile-value">—</td></tr>
-              </tbody>
-            </table></div></div>
-          <div class="table-card card"><div class="table-heading"><h3>功能桶</h3><span>按传输方向与生命周期阶段分桶</span></div>
-            <div class="table-wrap"><table>
-              <thead><tr><th>桶名</th><th>用途</th><th>状态</th></tr></thead>
-              <tbody id="storage-bucket-rows"></tbody>
-            </table></div></div>
-          <form id="storage-form" class="card config-form">
-            <div class="config-title"><div><h3>修改配置</h3><p>修改后需重启服务生效。凭据只接受文件路径。</p></div>
-              <button class="primary" type="submit">保存配置</button></div>
-            <div class="config-fields">
-              <label>存储后端<select id="storage-backend"><option value="local">local（本地文件系统）</option><option value="s3">s3（对象存储）</option></select></label>
-              <label>S3 Endpoint URL<input id="storage-endpoint" placeholder="https://minio.internal:9000"></label>
-              <label>桶前缀<input id="storage-prefix" placeholder="sfss" value="sfss"></label>
-              <label>区域<input id="storage-region" placeholder="us-east-1" value="us-east-1"></label>
-              <label>AccessKey 文件路径<input id="storage-keyfile" placeholder="/run/credentials/s3-access-key"></label>
-              <label>Secret 文件路径<input id="storage-secretfile" placeholder="/run/credentials/s3-secret"></label>
-            </div>
-          </form>
-        </section>
+        
 
         <!-- 无权访问管理员后台（保留 /admin 门户的拒绝视图） -->
         <section id="denied-view" class="page" hidden>
@@ -295,38 +249,45 @@
           </div>
         </section>
 
-        <!-- 文件传输：传入 -->
-        <section id="page-transfer-inbound" class="page" hidden>
-          <div class="flow card"><span class="zone green">绿区上传</span><i>→</i><span>隔离暂存</span><i>→</i><span>类型 + 病毒扫描</span><i>→</i><span class="zone red">红区本人下载</span></div>
-          <p id="inbound-portal-note" class="portal-note card" hidden></p>
+        <!-- 文件传输：上传（绿区用户） -->
+        <section id="page-transfer-upload" class="page" hidden>
+          <div class="flow card"><span class="zone green">选择文件</span><i>→</i><span>隔离扫描</span><i>→</i><span class="zone red">红区可下载</span></div>
           <form id="upload-form" class="upload card">
-            <div><h3>上传至隔离区</h3><p>基于文件内容识别类型；扩展名不作为信任依据。仅本人可见、本人可下载。</p></div>
+            <div><h3>上传文件</h3><p>基于文件内容识别类型；扩展名不作为信任依据。仅本人可见、本人可下载。</p></div>
             <input id="file-input" type="file" required>
             <button class="primary" type="submit">上传并扫描</button>
           </form>
           <p id="upload-result" role="status" aria-live="polite"></p>
           <div id="object-table-card" class="table-card card">
-            <div class="table-heading"><h3 id="object-table-title">我的文件对象</h3><span id="object-count"></span></div>
+            <div class="table-heading"><h3>我的上传记录</h3><span id="object-count"></span></div>
             <div class="table-wrap"><table><thead><tr><th>文件</th><th>真实类型</th><th>SHA-256</th><th>状态</th><th>大小</th><th>操作</th></tr></thead><tbody id="object-rows"></tbody></table></div>
             <div class="table-heading"><span id="object-page-status"></span><button id="objects-load-more" class="secondary" type="button" hidden>加载更多</button></div>
           </div>
         </section>
 
-        <!-- 文件传输：外发 -->
-        <section id="page-transfer-outbound" class="page" hidden>
-          <div class="flow card"><span class="zone red">红区上传</span><i>→</i><span>隔离扫描与分类</span><i>→</i><span>审批</span><i>→</i><span class="zone green">绿区本人下载</span></div>
-          <p id="outbound-portal-note" class="portal-note card" hidden></p>
+        <!-- 文件传输：提交外发（红区用户） -->
+        <section id="page-transfer-submit" class="page" hidden>
+          <div class="flow card"><span class="zone red">选择文件</span><i>→</i><span>扫描与分类</span><i>→</i><span>审批</span><i>→</i><span class="zone green">绿区可下载</span></div>
           <form id="outbound-upload-form" class="upload card">
-            <div><h3>从红区提交外发</h3><p>提交后进入审批流程；未知类型和扩展名冲突默认隔离。仅提交人和审批员可见。请填写外发用途，审批员将据此判断。</p></div>
+            <div><h3>提交外发</h3><p>提交后进入审批流程。请填写外发用途，审批员将据此判断。</p></div>
             <input id="outbound-file" type="file" required>
-            <label class="purpose-label">外发用途（必填，≤500 字）<textarea id="outbound-purpose" rows="3" maxlength="500" required placeholder="例如：交付客户 X 的 GDS 出片，对应工单 #12345"></textarea></label>
-            <button class="primary" type="submit">上传并发起审批</button>
+            <label class="purpose-label">外发用途（必填）<textarea id="outbound-purpose" rows="3" maxlength="500" required placeholder="交付客户 X 的 GDS 出片，工单 #12345"></textarea></label>
+            <button class="primary" type="submit">提交外发审批</button>
           </form>
           <p id="outbound-upload-result" role="status" aria-live="polite"></p>
           <div class="table-card card">
-            <div class="table-heading"><h3>外发申请</h3><span>仅本人提交的记录</span></div>
-            <div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>状态</th><th>申请人</th><th>审批人</th><th>有效期</th><th>操作</th></tr></thead><tbody id="outbound-rows"></tbody></table></div>
+            <div class="table-heading"><h3>我的外发记录</h3><span>状态、审批人、有效期</span></div>
+            <div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>状态</th><th>审批人</th><th>有效期</th><th>操作</th></tr></thead><tbody id="outbound-rows"></tbody></table></div>
             <div class="table-heading"><span id="outbound-page-status"></span><button id="outbound-load-more" class="secondary" type="button" hidden>加载更多</button></div>
+          </div>
+        </section>
+
+        <!-- 文件传输：已放行文件（按区域显示下载列表） -->
+        <section id="page-transfer-download" class="page" hidden>
+          <div class="card info"><h3 id="download-zone-title">已放行文件</h3><p id="download-zone-desc">按当前接入区域显示可下载的已放行文件。</p></div>
+          <div class="table-card card">
+            <div class="table-heading"><h3>可下载文件</h3><button class="secondary" type="button" id="download-refresh">刷新</button></div>
+            <div class="table-wrap"><table><thead><tr><th>文件</th><th>来源</th><th>类型</th><th>SHA-256</th><th>大小</th><th>时间</th><th>操作</th></tr></thead><tbody id="download-rows"></tbody></table></div>
           </div>
         </section>
 
@@ -337,13 +298,7 @@
           <div class="table-card card"><div class="table-heading"><h3>跨区通道矩阵</h3><span>类似防火墙策略表：默认拒绝，显式放行</span></div><div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>检查动作</th><th>审批</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="channel-rows"></tbody></table></div><p class="table-note">新增区域 = 新增一个网关容器与一条区域记录；新区域默认与所有既有区域隔离，只有在通道矩阵中显式配置放行策略后才可传输。</p></div>
         </section>
 
-        <!-- 通道与来源策略（管理员，仿防火墙规则编辑） -->
-        <section id="page-policy" class="page admin-page" hidden>
-          <div class="card info"><h3>策略原则</h3><p>通道策略与防火墙规则一样是默认拒绝的：未显式启用的方向不存在数据通路。修改即时生效于后续传输；进行中的传输会话在每一个分片与完成动作上重新校验策略。</p></div>
-          <div class="table-card card"><div class="table-heading"><h3>通道规则</h3><span>读取自当前生效策略</span></div><div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>允许分类</th><th>检查动作</th><th>审批提供者</th><th>审批超时</th><th>下载有效期</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="policy-rules-rows"></tbody></table></div></div>
-          <form id="outbound-policy-form" class="card config-form admin-section" data-outbound-only><div class="config-title"><div><h3>外发通道规则 · 红⇒绿</h3><p>对所有用户生效。企业微信接口已预留；本地测试请选择 Local。</p></div><button class="primary" type="submit">保存外发策略</button></div><div class="config-fields"><label class="check-label"><input id="outbound-enabled" type="checkbox"> 启用外发通道</label><label>审批提供者<select id="outbound-provider"><option value="local">Local 本地审批</option><option value="wecom">WeCom 企业微信</option></select></label><label>审批超时（小时）<input id="outbound-approval-hours" type="number" min="1" max="720"></label><label>绿区下载有效期（小时）<input id="outbound-download-hours" type="number" min="1" max="8760"></label><label class="check-label"><input class="outbound-class" type="checkbox" value="GDS"> GDS</label><label class="check-label"><input class="outbound-class" type="checkbox" value="FPGA_BITFILE"> FPGA Bitfile</label><label class="check-label"><input class="outbound-class" type="checkbox" value="GENERAL"> General</label></div></form>
-          <form id="network-policy-form" class="card config-form admin-section"><div class="config-title"><div><h3>来源 IP 白名单 · 按区域</h3><p>每行一个 IP 或 CIDR。生产模式校验证书绑定可信网关覆盖后的原始客户端地址，本地模式校验直连地址。</p></div><button class="primary" type="submit">保存 IP 策略</button></div><div class="network-fields"><label>绿区文件上传允许范围<textarea id="inbound-cidrs" rows="5" placeholder="10.10.0.0/16"></textarea></label><label>红区文件外发允许范围<textarea id="outbound-cidrs" rows="5" placeholder="10.20.0.0/16"></textarea></label></div></form>
-        </section>
+        
 
         <!-- 待审批外发 -->
         <section id="page-approvals" class="page admin-page" hidden>
@@ -351,23 +306,23 @@
         </section>
 
         <!-- 对象处置 -->
-        <section id="page-monitor-objects" class="page admin-page" hidden>
+        <section id="page-governance-objects" class="page admin-page" hidden>
           <div class="card info"><h3>安全处置原则</h3><p>允许重新扫描隔离对象或让对象提前过期，但不允许管理员绕过扫描直接放行。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>文件对象控制</h3><span>重扫与过期</span></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>上传人</th><th>类型</th><th>状态</th><th>大小</th><th>操作</th></tr></thead><tbody id="admin-object-rows"></tbody></table></div></div>
         </section>
 
         <!-- 活动会话 -->
-        <section id="page-monitor-sessions" class="page admin-page" hidden>
+        <section id="page-governance-sessions" class="page admin-page" hidden>
           <div class="table-card card"><div class="table-heading"><div><h3>活动人工会话</h3><span id="session-policy-summary">只显示仍在绝对与空闲有效期内的会话，不显示令牌或摘要</span></div><button id="revoke-all-sessions" class="secondary danger" type="button">紧急撤销全部人工会话</button></div><div class="table-wrap"><table><thead><tr><th>用户</th><th>认证后端</th><th>绑定区域</th><th>创建时间</th><th>最近活动</th><th>绝对到期</th><th>操作</th></tr></thead><tbody id="admin-session-rows"></tbody></table></div></div>
         </section>
 
         <!-- 审计日志 -->
-        <section id="page-monitor-audit" class="page admin-page" hidden>
+        <section id="page-governance-audit" class="page admin-page" hidden>
           <div class="table-card card"><div class="table-heading"><h3>全局审计事件</h3><span>最近 500 条</span></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>结果</th><th>区域</th><th>对象</th><th>原因 / 详情</th></tr></thead><tbody id="admin-audit-rows"></tbody></table></div></div>
         </section>
 
         <!-- 扫描器与病毒库 -->
-        <section id="page-monitor-scanners" class="page admin-page" hidden>
+        <section id="page-governance-scanners" class="page admin-page" hidden>
           <div class="card info" id="clamav-database-panel"><div class="config-title"><div><h3>ClamAV 病毒库管理</h3><p>手动检查并更新病毒库。扫描器加载的新版本会在下方显示。</p></div><div><button id="clamav-version-refresh" class="secondary" type="button">刷新版本</button><button id="clamav-database-update" class="primary" type="button" disabled>检查并更新病毒库</button></div></div><form id="clamav-database-upload-form"><label>离线病毒库文件（官方签名 CVD）<input id="clamav-database-file" type="file" accept=".cvd" required></label><label>病毒库类型<select id="clamav-database-kind"><option value="daily.cvd">daily.cvd（日更新库）</option><option value="main.cvd">main.cvd（基础库）</option><option value="bytecode.cvd">bytecode.cvd（字节码库）</option></select></label><button id="clamav-database-upload" class="secondary" type="submit" disabled>上传并验证更新</button><p>单个文件上限 512 MiB。验证官方签名、库类型和版本后才安装；上传失败保留原库。</p><p id="clamav-upload-status" role="status" aria-live="polite"></p></form><p id="clamav-database-version">正在查询版本…</p><p id="clamav-update-status" role="status" aria-live="polite"></p><details><summary>更新日志</summary><pre id="clamav-update-log" class="report-body"></pre></details></div>
         </section>
 
