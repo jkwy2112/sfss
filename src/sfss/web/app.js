@@ -710,6 +710,24 @@ async function downloadOutbound(transfer){if(adminTransferGuard())return;try{awa
   try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";applyServerZones(me.zones);showApp();await loadHealth();await renderConsole();}catch{showLogin();}
 })();
 
+// ---- 抽屉面板通用开合 ----
+function openDrawer(id){
+  const el=document.getElementById(id); if(!el) return;
+  el.classList.add("open");
+  const overlay=document.createElement("div");
+  overlay.className="xt-drawer-overlay"; overlay.id=id+"-overlay";
+  overlay.onclick=()=>closeDrawer(id);
+  document.body.append(overlay);
+  requestAnimationFrame(()=>{ overlay.style.opacity="1"; });
+}
+function closeDrawer(id){
+  const el=document.getElementById(id); if(el) el.classList.remove("open");
+  const ov=document.getElementById(id+"-overlay"); if(ov) ov.remove();
+}
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape") document.querySelectorAll(".xt-drawer.open").forEach(d=>closeDrawer(d.id));
+});
+
 // ---- F6/F7/F8：区域管理 / 通道策略 / 企微工作流 ----
 async function loadZoneMgmt(){
   const [containers,zones]=await Promise.all([api("/v1/admin/zone-containers"),api("/v1/admin/managed-zones")]);
@@ -731,22 +749,22 @@ async function loadZoneMgmt(){
   const select=$("#zone-container");if(select){select.replaceChildren();
     (containers.containers||[]).forEach(c=>{const o=document.createElement("option");o.value=c.name;o.textContent=c.name;select.append(o);});}
 }
-$("#container-add-btn")?.addEventListener("click",()=>{$("#container-form").showModal();});
+$("#container-add-btn")?.addEventListener("click",()=>{openDrawer("container-form");});
 document.querySelectorAll(".xt-dialog-close").forEach(btn=>{btn.addEventListener("click",()=>{const d=btn.closest("dialog");if(d)d.close();});});
-$("#container-cancel")?.addEventListener("click",()=>{$("#container-form").close();});
+$("#container-cancel")?.addEventListener("click",()=>{closeDrawer("container-form");});
 $("#container-form")?.addEventListener("submit",async e=>{e.preventDefault();
   try{await api("/v1/admin/zone-containers",{method:"POST",json:{name:$("#container-name").value,
     physical_interface:$("#container-interface").value,subnet:$("#container-subnet").value,
     gateway_address:$("#container-address").value}});
-    toast("容器已注册");$("#container-form").close();await loadZoneMgmt();}catch(e){toast(e.message);}});
-$("#zone-add-btn")?.addEventListener("click",()=>{$("#zone-form").showModal();});
-$("#zone-cancel")?.addEventListener("click",()=>{$("#zone-form").close();});
+    toast("容器已注册");closeDrawer("container-form");await loadZoneMgmt();}catch(e){toast(e.message);}});
+$("#zone-add-btn")?.addEventListener("click",()=>{openDrawer("zone-form");});
+$("#zone-cancel")?.addEventListener("click",()=>{closeDrawer("zone-form");});
 $("#zone-form")?.addEventListener("submit",async e=>{e.preventDefault();
   const caps=[...document.querySelectorAll(".zone-cap:checked")].map(i=>i.value);
   try{await api("/v1/admin/managed-zones",{method:"POST",json:{id:$("#zone-id").value,
     display_name:$("#zone-display-name").value,kind:$("#zone-kind").value,
     gateway_cn:$("#zone-gateway-cn").value,container_name:$("#zone-container").value,capabilities:caps}});
-    toast("区域已添加");$("#zone-form").close();await loadZoneMgmt();}catch(e){toast(e.message);}});
+    toast("区域已添加");closeDrawer("zone-form");await loadZoneMgmt();}catch(e){toast(e.message);}});
 
 async function loadPolicyMgmt(){
   const data=await api("/v1/admin/channel-policies");const rows=$("#policy-mgmt-rows");rows.replaceChildren();
@@ -761,8 +779,8 @@ async function loadPolicyMgmt(){
       cell(`${Math.floor(p.ttl_seconds/3600)}h`),cell((p.source_cidrs||[]).join(",")),
       cell(p.enabled?"启用":"停用",p.enabled?"status-enabled":"status-disabled"),del);rows.append(tr);});
 }
-$("#policy-add-btn")?.addEventListener("click",()=>{$("#policy-form").showModal();});
-$("#policy-cancel")?.addEventListener("click",()=>{$("#policy-form").close();});
+$("#policy-add-btn")?.addEventListener("click",()=>{openDrawer("policy-form");});
+$("#policy-cancel")?.addEventListener("click",()=>{closeDrawer("policy-form");});
 $("#policy-form")?.addEventListener("submit",async e=>{e.preventDefault();
   try{await api("/v1/admin/channel-policies",{method:"POST",json:{
     source_zone:$("#policy-source").value,destination_zone:$("#policy-destination").value,
@@ -770,7 +788,7 @@ $("#policy-form")?.addEventListener("submit",async e=>{e.preventDefault();
     approval_provider:$("#policy-provider").value,approval_required:$("#policy-approval-required").checked,
     ttl_seconds:Number($("#policy-ttl").value),source_cidrs:$("#policy-cidrs").value.split(",").map(s=>s.trim()),
     priority:Number($("#policy-priority").value)}});
-    toast("规则已添加");$("#policy-form").close();await loadPolicyMgmt();}catch(e){toast(e.message);}});
+    toast("规则已添加");closeDrawer("policy-form");await loadPolicyMgmt();}catch(e){toast(e.message);}});
 
 async function loadWecomMgmt(){
   const data=await api("/v1/admin/wecom-workflows");const rows=$("#wecom-rows");rows.replaceChildren();
@@ -782,13 +800,13 @@ async function loadWecomMgmt(){
     tr.append(cell(w.id),cell(w.name),cell(w.template_id),cell(w.corp_id||"—"),cell(w.agent_id||"—"),
       cell(w.enabled?"启用":"停用",w.enabled?"status-enabled":"status-disabled"),del);rows.append(tr);});
 }
-$("#wecom-add-btn")?.addEventListener("click",()=>{$("#wecom-form").showModal();});
-$("#wecom-cancel")?.addEventListener("click",()=>{$("#wecom-form").close();});
+$("#wecom-add-btn")?.addEventListener("click",()=>{openDrawer("wecom-form");});
+$("#wecom-cancel")?.addEventListener("click",()=>{closeDrawer("wecom-form");});
 $("#wecom-form")?.addEventListener("submit",async e=>{e.preventDefault();
   try{await api("/v1/admin/wecom-workflows",{method:"POST",json:{id:$("#wecom-id").value,
     name:$("#wecom-name").value,template_id:$("#wecom-template").value,
     corp_id:$("#wecom-corp").value,agent_id:$("#wecom-agent").value,secret_file:$("#wecom-secret").value}});
-    toast("工作流已添加");$("#wecom-form").close();await loadWecomMgmt();}catch(e){toast(e.message);}});
+    toast("工作流已添加");closeDrawer("wecom-form");await loadWecomMgmt();}catch(e){toast(e.message);}});
 
 // ---- 存储管理（F5 前端） ----
 async function loadStorageMgmt(){

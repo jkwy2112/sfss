@@ -341,15 +341,22 @@ tbody tr:hover { background: var(--tbl-hover) }
               display: flex; justify-content: space-between; font-size: 13px; gap: 10px }
 .state-item strong { font-size: 15px }
 
-/* ---------- XTUI 对话框（管理页弹出表单） ---------- */
-.xt-dialog { border: 0; border-radius: var(--xt-radius-card); padding: 24px;
+/* ---------- XTUI 抽屉面板（管理页新增/编辑表单） ---------- */
+.xt-drawer { position: fixed; top: 0; right: -480px; width: min(440px, 90vw);
+             height: 100vh; z-index: 50; overflow-y: auto;
              background: var(--xt-surface); color: var(--xt-text);
-             box-shadow: 0 24px 60px rgba(0,0,0,.30); width: min(560px, 92vw);
-             max-height: 85vh; overflow-y: auto }
-.xt-dialog::backdrop { background: var(--xt-backdrop) }
-.xt-dialog .config-title { margin-bottom: 16px }
-.xt-dialog .config-fields { margin-top: 14px }
-.xt-dialog .primary { min-height: 44px }
+             border-left: 1px solid var(--xt-card-border);
+             box-shadow: -12px 0 40px rgba(0,0,0,.14);
+             padding: 28px 24px; transition: right .28s ease }
+.xt-drawer.open { right: 0 }
+.xt-drawer .config-title { margin-bottom: 16px }
+.xt-drawer .config-fields { margin-top: 14px }
+.xt-drawer .primary { min-height: 44px; width: 100%; margin-top: 16px }
+.xt-drawer .xt-drawer-close { min-height: 36px; padding: 4px 12px; font-size: 13px }
+.xt-drawer-overlay { position: fixed; inset: 0; z-index: 49;
+                     background: var(--xt-backdrop);
+                     transition: opacity .28s ease }
+@media (prefers-reduced-motion: reduce) { .xt-drawer { transition: none } }
 dialog { border: 0; border-radius: var(--xt-radius-card); padding: 0;
          background: var(--xt-surface); color: var(--xt-text);
          box-shadow: 0 30px 80px rgba(0, 0, 0, .35); width: min(440px, 90vw) }
