@@ -722,6 +722,7 @@ def make_handler(service: SFSSService, authenticator):
             return rows, next_cursor
 
         def _handle_admin_roles(self, method, path):
+            import re as _re, json as _json, time as _time
             actor = self.identity()
             if not service.store.is_global_admin(actor):
                 raise ServiceError(403, "platform administrator required")
@@ -737,27 +738,29 @@ def make_handler(service: SFSSService, authenticator):
                                    "can_transfer": r["can_transfer"], "builtin": True})
                 for row in service.store.all("SELECT * FROM custom_roles ORDER BY id"):
                     cr = dict(row)
-                    cr["capabilities"] = json.loads(cr.get("capabilities") or "[]")
-                    cr["admin_pages"] = json.loads(cr.get("admin_pages") or "[]")
+                    cr["capabilities"] = _json.loads(cr.get("capabilities") or "[]")
+                    cr["admin_pages"] = _json.loads(cr.get("admin_pages") or "[]")
                     cr["builtin"] = False
                     result.append(cr)
                 return self.respond(200, {"roles": result})
             if method == "POST" and len(path) == 3:
+                import sys as _s
                 data = self.read_json()
                 rid = str(data.get("id", "")).strip()
                 rlabel = str(data.get("label", "")).strip()
-                if not re.fullmatch(r"[a-z][a-z0-9_]{1,30}", rid or ""):
+                print(f"R1: rid={rid} label={rlabel}", file=_s.stderr)
+                if not _re.fullmatch(r"[a-z][a-z0-9_]{1,30}", rid or ""):
                     raise ServiceError(400, "invalid role id")
                 if not rlabel:
                     raise ServiceError(400, "label required")
                 if service.store.one("SELECT id FROM custom_roles WHERE id=?", (rid,)):
                     raise ServiceError(409, "role already exists")
-                now = int(time.time())
+                now = int(_time.time())
                 service.store.transaction([(
                     "INSERT INTO custom_roles(id,label,description,capabilities,admin_pages,can_approve,can_transfer,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,?,?)",
                     (rid, rlabel, str(data.get("description", ""))[:255],
-                     json.dumps(data.get("capabilities", [])),
-                     json.dumps(data.get("admin_pages", [])),
+                     _json.dumps(data.get("capabilities", [])),
+                     _json.dumps(data.get("admin_pages", [])),
                      1 if data.get("can_approve") else 0,
                      1 if data.get("can_transfer", True) else 0, now, now))])
                 self.audit(actor, "admin.role.create", "success", details={"id": rid})
@@ -774,10 +777,10 @@ def make_handler(service: SFSSService, authenticator):
                         args.append(str(data[key]).strip()[:255])
                 if "capabilities" in data:
                     fields.append("capabilities=?")
-                    args.append(json.dumps(data["capabilities"]))
+                    args.append(_json.dumps(data["capabilities"]))
                 if "admin_pages" in data:
                     fields.append("admin_pages=?")
-                    args.append(json.dumps(data["admin_pages"]))
+                    args.append(_json.dumps(data["admin_pages"]))
                 if "can_approve" in data:
                     fields.append("can_approve=?")
                     args.append(1 if data["can_approve"] else 0)
@@ -790,7 +793,7 @@ def make_handler(service: SFSSService, authenticator):
                 if not fields:
                     raise ServiceError(400, "no fields to update")
                 fields.append("updated_at=?")
-                args.append(int(time.time()))
+                args.append(int(_time.time()))
                 args.append(rid)
                 service.store.transaction([(f"UPDATE custom_roles SET {(','.join(fields))} WHERE id=?", tuple(args))])
                 self.audit(actor, "admin.role.update", "success", details={"id": rid})
