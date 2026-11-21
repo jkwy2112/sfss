@@ -445,3 +445,12 @@ dialog::backdrop { background: var(--xt-backdrop) }
 .xt-drawer-overlay { position: fixed; inset: 0; z-index: 49;
   background: var(--xt-backdrop); opacity: 0; transition: opacity .28s ease }
 @media (prefers-reduced-motion: reduce) { .xt-drawer, .xt-drawer-overlay { transition: none } }
+
+/* ---- 抽屉底部操作栏（取消+保存 并行排列） ---- */
+.drawer-actions { display: flex !important; flex-direction: row !important;
+  gap: 12px; margin-top: 24px; padding-top: 16px;
+  border-top: 1px solid var(--xt-divider) }
+.drawer-actions .secondary { flex: 1; min-height: 44px; font-size: 14px;
+  display: flex; align-items: center; justify-content: center }
+.drawer-actions .primary { flex: 2; min-height: 44px; font-size: 14px;
+  margin-top: 0; display: flex; align-items: center; justify-content: center }
