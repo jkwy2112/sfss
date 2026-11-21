@@ -811,6 +811,7 @@ def make_handler(service: SFSSService, authenticator):
             raise ServiceError(404, "route not found")
 
         def _handle_user_delete(self, username):
+            import json as _json
             actor = self.identity()
             if not service.store.is_global_admin(actor):
                 raise ServiceError(403, "platform administrator required")
@@ -823,12 +824,19 @@ def make_handler(service: SFSSService, authenticator):
                 raise ServiceError(409, "cannot delete the last admin")
             if not service.store.one("SELECT username FROM users WHERE username=?", (username,)):
                 raise ServiceError(404, "user not found")
+            # FK 约束：引用必须指向合法用户，用系统占位用户承接
+            if not service.store.one("SELECT username FROM users WHERE username='system:deleted'"):
+                service.store.transaction([(
+                    "INSERT INTO users(username, principal_type, enabled, role) VALUES('system:deleted','service',0,'service')",
+                    ())])
             service.store.transaction([
                 ("DELETE FROM local_accounts WHERE username=?", (username,)),
                 ("DELETE FROM auth_sessions WHERE username=?", (username,)),
                 ("DELETE FROM service_tokens WHERE username=?", (username,)),
-                ("UPDATE objects SET uploader='deleted:'+? WHERE uploader=?", (username, username)),
-                ("UPDATE outbound_transfers SET uploader='deleted:'+? WHERE uploader=?", (username, username)),
+                ("DELETE FROM upload_parts WHERE upload_id IN (SELECT id FROM upload_sessions WHERE actor=?)", (username,)),
+                ("DELETE FROM upload_sessions WHERE actor=?", (username,)),
+                ("UPDATE objects SET uploader='system:deleted' WHERE uploader=?", (username,)),
+                ("UPDATE outbound_transfers SET uploader='system:deleted' WHERE uploader=?", (username,)),
                 ("DELETE FROM users WHERE username=?", (username,)),
             ])
             self.audit(actor, "admin.user.delete", "success", object_id=username)
