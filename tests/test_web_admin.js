@@ -8,7 +8,7 @@ elements.set('#config-scanners',selector);
 for(const id of ['#clamav-database-version','#clamav-update-status','#clamav-update-log','#clamav-database-update','#clamav-version-refresh','#clamav-database-upload','#clamav-database-file','#clamav-database-upload-form','#config-clam-max-files','#config-clam-max-files-current'])elements.set(id,{});
 const context = {$:id=>elements.get(id),Date,document:{hidden:false,addEventListener:()=>{}},state:{globalAdmin:true},setTimeout:()=>{},clearTimeout:()=>{}};
 vm.createContext(context);
-vm.runInContext(code.slice(code.indexOf('let clamavUpdateTimer='), code.indexOf('$("#security-config-form").addEventListener')), context);
+vm.runInContext(code.slice(code.indexOf('let clamavUpdateTimer='), code.indexOf('$("#security-config-form")')), context);
 context.configureScannerSelector({environment:'production',scanners:'yara,clamav'});
 assert.equal(selector.value,'clamav,yara');
 assert.deepEqual(selector.options.filter(o=>!o.disabled).map(o=>o.value),['clamav,yara','clamav']);
@@ -26,8 +26,11 @@ assert.equal(elements.get('#clamav-update-log').textContent,'<script>unsafe()</s
 context.renderClamavDatabase({version,update:{available:false,error:'updater unavailable'}});
 assert.equal(elements.get('#clamav-database-update').disabled,true);
 let interval;
-context.setInterval=(_,delay)=>{interval=delay;};
-vm.runInContext(code.slice(code.lastIndexOf('setInterval(')),context);
+// 页面可见时的自动刷新周期（异步扫描结论需要自动出现）。静态断言周期值，
+// 避免执行整段文件（历史上用 lastIndexOf('setInterval(') 切片，新增代码后会拖进大量 DOM 绑定）。
+const refresh = code.match(/setInterval\(\(\)=>\{[\s\S]*?\},(\d+)\);/);
+assert.ok(refresh, 'page auto-refresh interval must be registered');
+interval = Number(refresh[1]);
 assert.equal(interval,300000);
 console.log('Admin UI: selector policy, update status/error/log rendering and five-minute refresh OK');
 const scanContext={scannerNames:{},statusNames:{released:'已放行'},outboundStatusNames:{},document:{createElement:()=>({})},actionButton:(label,handler)=>({label,handler}),openEvidenceDialog:(title,lines)=>{scanContext.lines=lines;}};
