@@ -721,6 +721,116 @@ def make_handler(service: SFSSService, authenticator):
             next_cursor = encode_cursor(rows[-1]["created_at"], rows[-1]["id"]) if more and rows else None
             return rows, next_cursor
 
+        def _handle_admin_roles(self, method, path):
+            actor = self.identity()
+            if not service.store.is_global_admin(actor):
+                raise ServiceError(403, "platform administrator required")
+            if method == "GET" and len(path) == 3:
+                from .roles import ROLES as BUILTIN
+                result = []
+                for rid, r in BUILTIN.items():
+                    result.append({"id": rid, "label": r["label"],
+                                   "description": r["description"],
+                                   "capabilities": list(r["capabilities"]),
+                                   "admin_pages": list(r["admin_pages"]),
+                                   "can_approve": r["can_approve"],
+                                   "can_transfer": r["can_transfer"], "builtin": True})
+                for row in service.store.all("SELECT * FROM custom_roles ORDER BY id"):
+                    cr = dict(row)
+                    cr["capabilities"] = json.loads(cr.get("capabilities") or "[]")
+                    cr["admin_pages"] = json.loads(cr.get("admin_pages") or "[]")
+                    cr["builtin"] = False
+                    result.append(cr)
+                return self.respond(200, {"roles": result})
+            if method == "POST" and len(path) == 3:
+                data = self.read_json()
+                rid = str(data.get("id", "")).strip()
+                rlabel = str(data.get("label", "")).strip()
+                if not re.fullmatch(r"[a-z][a-z0-9_]{1,30}", rid or ""):
+                    raise ServiceError(400, "invalid role id")
+                if not rlabel:
+                    raise ServiceError(400, "label required")
+                if service.store.one("SELECT id FROM custom_roles WHERE id=?", (rid,)):
+                    raise ServiceError(409, "role already exists")
+                now = int(time.time())
+                service.store.transaction([(
+                    "INSERT INTO custom_roles(id,label,description,capabilities,admin_pages,can_approve,can_transfer,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,?,?)",
+                    (rid, rlabel, str(data.get("description", ""))[:255],
+                     json.dumps(data.get("capabilities", [])),
+                     json.dumps(data.get("admin_pages", [])),
+                     1 if data.get("can_approve") else 0,
+                     1 if data.get("can_transfer", True) else 0, now, now))])
+                self.audit(actor, "admin.role.create", "success", details={"id": rid})
+                return self.respond(201, {"id": rid, "label": rlabel})
+            if method == "PUT" and len(path) == 4:
+                data = self.read_json()
+                rid = path[3]
+                if not service.store.one("SELECT id FROM custom_roles WHERE id=?", (rid,)):
+                    raise ServiceError(404, "custom role not found")
+                fields, args = [], []
+                for key in ("label", "description"):
+                    if key in data:
+                        fields.append(f"{key}=?")
+                        args.append(str(data[key]).strip()[:255])
+                if "capabilities" in data:
+                    fields.append("capabilities=?")
+                    args.append(json.dumps(data["capabilities"]))
+                if "admin_pages" in data:
+                    fields.append("admin_pages=?")
+                    args.append(json.dumps(data["admin_pages"]))
+                if "can_approve" in data:
+                    fields.append("can_approve=?")
+                    args.append(1 if data["can_approve"] else 0)
+                if "can_transfer" in data:
+                    fields.append("can_transfer=?")
+                    args.append(1 if data["can_transfer"] else 0)
+                if "enabled" in data:
+                    fields.append("enabled=?")
+                    args.append(1 if data["enabled"] else 0)
+                if not fields:
+                    raise ServiceError(400, "no fields to update")
+                fields.append("updated_at=?")
+                args.append(int(time.time()))
+                args.append(rid)
+                service.store.transaction([(f"UPDATE custom_roles SET {(','.join(fields))} WHERE id=?", tuple(args))])
+                self.audit(actor, "admin.role.update", "success", details={"id": rid})
+                return self.respond(200, {"id": rid})
+            if method == "DELETE" and len(path) == 4:
+                rid = path[3]
+                in_use = service.store.one("SELECT username FROM users WHERE role=? LIMIT 1", (rid,))
+                if in_use:
+                    raise ServiceError(409, f"role used by {in_use['username']}")
+                if not service.store.one("SELECT id FROM custom_roles WHERE id=?", (rid,)):
+                    raise ServiceError(404, "custom role not found")
+                service.store.transaction([("DELETE FROM custom_roles WHERE id=?", (rid,))])
+                self.audit(actor, "admin.role.delete", "success", details={"id": rid})
+                return self.respond(204)
+            raise ServiceError(404, "route not found")
+
+        def _handle_user_delete(self, username):
+            actor = self.identity()
+            if not service.store.is_global_admin(actor):
+                raise ServiceError(403, "platform administrator required")
+            if username == actor:
+                raise ServiceError(409, "cannot delete yourself")
+            remaining = service.store.one(
+                "SELECT COUNT(*) AS n FROM users WHERE global_admin=1 AND enabled=1 AND username<>?",
+                (username,))
+            if remaining and remaining["n"] == 0 and service.store.is_global_admin(username):
+                raise ServiceError(409, "cannot delete the last admin")
+            if not service.store.one("SELECT username FROM users WHERE username=?", (username,)):
+                raise ServiceError(404, "user not found")
+            service.store.transaction([
+                ("DELETE FROM local_accounts WHERE username=?", (username,)),
+                ("DELETE FROM auth_sessions WHERE username=?", (username,)),
+                ("DELETE FROM service_tokens WHERE username=?", (username,)),
+                ("UPDATE objects SET uploader='deleted:'+? WHERE uploader=?", (username, username)),
+                ("UPDATE outbound_transfers SET uploader='deleted:'+? WHERE uploader=?", (username, username)),
+                ("DELETE FROM users WHERE username=?", (username,)),
+            ])
+            self.audit(actor, "admin.user.delete", "success", object_id=username)
+            return self.respond(204)
+
         def dispatch(self, method):
             path = [unquote(piece) for piece in urlparse(self.path).path.split("/") if piece]
             if (path == ["v1", "integrations", "wecom", "callback"] or
@@ -1403,6 +1513,10 @@ def make_handler(service: SFSSService, authenticator):
                 except ValueError as exc: raise ServiceError(400, str(exc)) from exc
                 return self.respond(200, {"status": "updated"})
 
+            if path[:3] == ["v1", "admin", "roles"]:
+                return self._handle_admin_roles(method, path)
+            if method == "DELETE" and len(path) == 4 and path[:3] == ["v1", "admin", "users"]:
+                return self._handle_user_delete(path[3])
             if method == "PUT" and len(path) == 5 and path[:3] == ["v1", "admin", "users"] and path[4] == "approver":
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 username = path[3]; data = self.read_json()

@@ -67,12 +67,13 @@ const PAGES = {
   "governance-audit":   { eyebrow:"GOVERNANCE", title:"审计日志",         subtitle:"全局审计事件" },
   "governance-scanners":{ eyebrow:"GOVERNANCE", title:"扫描器",           subtitle:"ClamAV 病毒库与扫描器状态" },
   "system-config":      { eyebrow:"SYSTEM",     title:"传输配置",         subtitle:"安全、扫描与大文件传输策略" },
-  "system-users":       { eyebrow:"SYSTEM",     title:"用户与角色",       subtitle:"统一身份管理，角色决定权限范围" },
+  "user-mgmt":          { eyebrow:"SYSTEM",     title:"用户管理",         subtitle:"用户增删改查，角色分配" },
+  "role-mgmt":          { eyebrow:"SYSTEM",     title:"角色管理",         subtitle:"内置角色 + 自定义角色增删改查" },
   "system-tokens":      { eyebrow:"SYSTEM",     title:"服务令牌",         subtitle:"Agent 自动化传输令牌" },
   "system-ldap":        { eyebrow:"SYSTEM",     title:"目录同步",         subtitle:"从企业 LDAP/AD 同步" },
   "storage-mgmt":       { eyebrow:"SYSTEM",     title:"存储管理",         subtitle:"S3 载荷存储配置" },
 };
-const ADMIN_PAGES = new Set(["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects","governance-sessions","governance-audit","governance-scanners","system-config","system-users","system-tokens","system-ldap","storage-mgmt"]);
+const ADMIN_PAGES = new Set(["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects","governance-sessions","governance-audit","governance-scanners","system-config","user-mgmt","role-mgmt","system-tokens","system-ldap","storage-mgmt"]);
 
 function toast(message){ const el=$("#toast"); el.textContent=message; el.classList.add("show"); clearTimeout(window.toastTimer); window.toastTimer=setTimeout(()=>el.classList.remove("show"),2600); }
 async function api(path, options={}){
@@ -266,6 +267,7 @@ async function loadPage(page){
     else if(page==="wecom-mgmt"){ await loadWecomMgmt(); }
     else if(page==="governance-scanners"){ void loadClamavDatabase(); await loadAdmin(); }
     else if(page==="storage-mgmt"){ await loadStorageMgmt(); }
+    else if(page==="user-mgmt","role-mgmt"){ await loadAdmin(); void loadRoles(); }
     else if(ADMIN_PAGES.has(page)){ await loadAdmin(); }
   }catch(err){ toast(err.message); }
 }
@@ -451,6 +453,7 @@ data.users.forEach(user=>{
     actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));
     if(user.username!==state.user){
       actions.append(actionButton(user.enabled?"停用":"启用",()=>updateUser(user.username,{enabled:!user.enabled}),user.enabled));
+          actions.append(actionButton("删除",()=>deleteUser(user.username),true));
     }
   }
   const roleCell=document.createElement("td");
@@ -472,6 +475,7 @@ data.users.forEach(user=>{
     $("#session-policy-summary").textContent=`绝对 ${Math.floor(humanSessions.absolute_ttl_seconds/60)} 分钟 · 空闲 ${Math.floor(humanSessions.idle_ttl_seconds/60)} 分钟 · 每用户最多 ${humanSessions.max_per_user} 个`;
     const sessionRows=$("#admin-session-rows");sessionRows.replaceChildren();humanSessions.sessions.forEach(session=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("撤销该用户全部会话",()=>revokeUserSessions(session.username),true));tr.append(cell(session.username),cell(session.auth_backend),cell(zoneNames[session.zone]||session.zone),cell(new Date(session.created_at*1000).toLocaleString()),cell(new Date(session.last_seen_at*1000).toLocaleString()),cell(new Date(session.expires_at*1000).toLocaleString()),actions);sessionRows.append(tr);});
     const objects=$("#admin-object-rows");objects.replaceChildren();const managedObjects=[...data.objects.map(item=>({...item,direction:"objects"})),...(data.outbound_objects||[]).map(item=>({...item,direction:"outbound"}))];managedObjects.forEach(object=>{const tr=document.createElement("tr");const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${object.state}`;badge.textContent=(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state;status.append(badge);appendScanReason(status,object);const actions=document.createElement("td");if(object.state==="quarantined")actions.append(actionButton("重新扫描",()=>objectAction(object,"rescan")));if(object.direction==="outbound"&&object.state==="quarantined")actions.append(actionButton("预览",()=>showOutboundPreview(object)));const expirable=object.direction==="outbound"?["pending_scan","quarantined","pending_approval","approval_rejected","released_to_green"]:["released","quarantined","rejected"];if(expirable.includes(object.state))actions.append(actionButton("立即过期",()=>objectAction(object,"expire"),true));if(!actions.childNodes.length)actions.textContent="—";tr.append(cell(object.filename),cell(object.uploader),cell(`${object.direction==="outbound"?"外发":"入站"} · ${object.media_type}`),status,cell(formatSize(object.size)),actions);objects.append(tr);});
+    if(state.page==="user-mgmt","role-mgmt") void loadRoles();
     renderPendingApprovals(data.pending_approvals||[]);
     const approvals=$("#admin-approval-rows");approvals.replaceChildren();(data.pending_approvals||[]).forEach(transfer=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("证据",()=>showApprovalEvidence(transfer)));actions.append(actionButton("预览",()=>showOutboundPreview(transfer)));actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));tr.append(cell(transfer.filename),cell(transfer.classification||"—"),cell(transfer.uploader),cell(transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"),actions);approvals.append(tr);});
     const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(event.outcome),cell(zoneNames[event.source_zone]||event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));const detail=cell("");detail.append(actionButton("查看原因 / 详情",()=>showAuditDetail(event)));tr.append(detail);rows.append(tr);});};
@@ -1163,5 +1167,89 @@ document.getElementById("user-form-save")?.addEventListener("click",async functi
       toast("已创建 "+username);
     }
     editing.user=null;closeDrawer("user-form");await loadAdmin();
+  }catch(e){toast(e.message)}
+});
+
+// ---- 用户删除 ----
+async function deleteUser(username){
+  if(!confirm(`确定删除用户 ${username}？\n其文件记录将保留（上传人标记为 deleted），会话和令牌将被清除。`))return;
+  try{
+    await api(`/v1/admin/users/${encodeURIComponent(username)}`,{method:"DELETE"});
+    toast(`已删除 ${username}`);await loadAdmin();
+  }catch(e){toast(e.message)}
+}
+
+// ---- 角色管理 ----
+async function loadRoles(){
+  try{
+    const data=await api("/v1/admin/roles");
+    const rows=$("#role-rows");if(!rows)return;
+    rows.replaceChildren();
+    (data.roles||[]).forEach(role=>{
+      const tr=document.createElement("tr");
+      const actions=document.createElement("td");
+      if(!role.builtin){
+        actions.append(actionButton("编辑",()=>{
+          editing.role=role.id;
+          $("#role-form-title").textContent="编辑角色 — "+(role.label||role.id);
+          $("#role-form-id").value=role.id;$("#role-form-id").readOnly=true;
+          $("#role-form-label").value=role.label||"";
+          $("#role-form-desc").value=role.description||"";
+          document.querySelectorAll(".role-cap").forEach(cb=>{cb.checked=(role.capabilities||[]).includes(cb.value)});
+          document.querySelectorAll(".role-page").forEach(cb=>{cb.checked=(role.admin_pages||[]).includes(cb.value)});
+          $("#role-form-approve").checked=Boolean(role.can_approve);
+          $("#role-form-transfer").checked=Boolean(role.can_transfer);
+          openDrawer("role-form");
+        }));
+        actions.append(actionButton("删除",async()=>{
+          if(!confirm(`删除角色 ${role.label||role.id}？`))return;
+          try{await api(`/v1/admin/roles/${role.id}`,{method:"DELETE"});toast("已删除");await loadRoles();}
+          catch(e){toast(e.message)}
+        },true));
+      }else{actions.textContent="内置";}
+      tr.append(
+        cell(role.id),
+        cell(role.label||"—"),
+        cell((role.capabilities||[]).join("、")||"—"),
+        cell(role.can_approve?"✓":"—"),
+        cell((role.admin_pages||[]).join("、")||"—"),
+        cell(role.builtin?"内置":"自定义",role.builtin?"":"status-enabled"),
+        actions);
+      rows.append(tr);
+    });
+  }catch(err){toast(err.message)}
+}
+
+$("#role-add-btn")?.addEventListener("click",()=>{
+  editing.role=null;
+  $("#role-form-title").textContent="创建角色";
+  $("#role-form-id").value="";$("#role-form-id").readOnly=false;
+  $("#role-form-label").value="";
+  $("#role-form-desc").value="";
+  document.querySelectorAll(".role-cap,.role-page").forEach(cb=>{cb.checked=false});
+  $("#role-form-approve").checked=false;
+  $("#role-form-transfer").checked=true;
+  openDrawer("role-form");
+});
+
+$("#role-form-save")?.addEventListener("click",async()=>{
+  const rid=$("#role-form-id")?.value?.trim();
+  const label=$("#role-form-label")?.value?.trim();
+  if(!rid||!label){toast("角色 ID 和名称必填");return}
+  const caps=[...document.querySelectorAll(".role-cap:checked")].map(i=>i.value);
+  const pages=[...document.querySelectorAll(".role-page:checked")].map(i=>i.value);
+  const body={label:label,description:$("#role-form-desc")?.value||"",
+    capabilities:caps,admin_pages:pages,
+    can_approve:$("#role-form-approve")?.checked||false,
+    can_transfer:$("#role-form-transfer")?.checked||false};
+  try{
+    if(editing.role){
+      await api(`/v1/admin/roles/${editing.role}`,{method:"PUT",json:body});
+      toast("角色已更新");
+    }else{
+      await api("/v1/admin/roles",{method:"POST",json:{id:rid,...body}});
+      toast("角色已创建");
+    }
+    editing.role=null;closeDrawer("role-form");await loadRoles();
   }catch(e){toast(e.message)}
 });

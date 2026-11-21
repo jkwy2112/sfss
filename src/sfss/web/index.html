@@ -93,7 +93,8 @@
           <button class="nav-group-toggle" type="button" aria-expanded="true">系统<span class="chev">▾</span></button>
           <div class="nav-group-items">
             <button class="nav-item" data-page="system-config" type="button"><span class="nav-ico">⚙</span><span class="nav-label">传输配置</span></button>
-            <button class="nav-item" data-page="system-users" type="button"><span class="nav-ico">ϖ</span><span class="nav-label">用户与角色</span></button>
+            <button class="nav-item" data-page="user-mgmt" type="button"><span class="nav-ico">ϖ</span><span class="nav-label">用户管理</span></button>
+            <button class="nav-item" data-page="role-mgmt" type="button"><span class="nav-ico">⚿</span><span class="nav-label">角色管理</span></button>
             <button class="nav-item" data-page="system-tokens" type="button"><span class="nav-ico">⚿</span><span class="nav-label">服务令牌</span></button>
             <button class="nav-item" data-page="system-ldap" type="button"><span class="nav-ico">⇋</span><span class="nav-label">目录同步</span></button>
             <button class="nav-item" data-page="storage-mgmt" type="button"><span class="nav-ico">◫</span><span class="nav-label">存储管理</span></button>
@@ -142,6 +143,34 @@
         </section>
 
         
+<!-- 抽屉：创建/编辑角色 -->
+        <aside id="role-form" class="xt-drawer">
+          <div class="config-title"><div><h3 id="role-form-title">创建角色</h3></div></div>
+          <div class="config-fields">
+            <label>角色 ID（英文）<input id="role-form-id" placeholder="lab_reviewer" required></label>
+            <label>角色名称<input id="role-form-label" placeholder="实验室审核员" required></label>
+            <label>说明<input id="role-form-desc" placeholder="描述该角色的用途"></label>
+            <fieldset><legend>传输能力</legend>
+              <label class="check-label"><input type="checkbox" class="role-cap" value="inbound_upload"> 传入上传</label>
+              <label class="check-label"><input type="checkbox" class="role-cap" value="inbound_download"> 传入下载</label>
+              <label class="check-label"><input type="checkbox" class="role-cap" value="outbound_upload"> 外发提交</label>
+              <label class="check-label"><input type="checkbox" class="role-cap" value="outbound_download"> 外发下载</label>
+            </fieldset>
+            <fieldset><legend>管理页面</legend>
+              <label class="check-label"><input type="checkbox" class="role-page" value="zone-mgmt"> 区域管理</label>
+              <label class="check-label"><input type="checkbox" class="role-page" value="policy-mgmt"> 通道策略</label>
+              <label class="check-label"><input type="checkbox" class="role-page" value="governance-objects"> 对象管控</label>
+              <label class="check-label"><input type="checkbox" class="role-page" value="governance-audit"> 审计日志</label>
+            </fieldset>
+            <label class="check-label"><input type="checkbox" id="role-form-approve"> 可审批外发</label>
+            <label class="check-label"><input type="checkbox" id="role-form-transfer" checked> 可传输文件</label>
+          </div>
+          <div class="drawer-actions">
+            <button type="button" class="secondary xt-drawer-close">取消</button>
+            <button type="button" id="role-form-save" class="primary">保存</button>
+          </div>
+        </aside>
+
 <!-- 抽屉：添加/编辑用户 -->
         <aside id="user-form" class="xt-drawer">
           <div class="config-title"><div><h3 id="user-form-title">添加用户</h3></div></div>
@@ -373,11 +402,10 @@
           <p id="security-config-status" role="status" aria-live="polite"></p>
         </section>
 
-        <!-- 用户与角色 -->
-        <section id="page-system-users" class="page admin-page" hidden>
-          <div class="card info"><h3>用户与角色</h3>
-            <p>每个用户一个身份，可跨全部区域使用。角色决定权限范围（传输能力/审批/管理页面）；实际接入区域由网关 mTLS 证书确定。</p></div>
-
+        <!-- 用户管理 -->
+        <section id="page-user-mgmt" class="page admin-page" hidden>
+          <div class="card info"><h3>用户管理</h3>
+            <p>每个用户一个身份，可跨全部区域使用。角色决定权限范围；实际接入区域由网关 mTLS 证书确定。</p></div>
           <div class="table-card card">
             <div class="table-heading">
               <h3>用户列表</h3>
@@ -386,27 +414,43 @@
             <div class="table-wrap">
               <table>
                 <thead><tr>
-                  <th>用户名</th><th>角色</th><th>类型</th><th>状态</th><th>传输能力</th><th>审批</th><th>管理页面</th><th>文件</th><th>操作</th>
+                  <th>用户名</th><th>角色</th><th>类型</th><th>状态</th><th>文件</th><th>操作</th>
                 </tr></thead>
                 <tbody id="admin-user-rows"></tbody>
               </table>
             </div>
           </div>
+        </section>
 
-          <!-- 角色权限说明 -->
+        <!-- 角色管理 -->
+        <section id="page-role-mgmt" class="page admin-page" hidden>
+          <div class="card info"><h3>角色管理</h3>
+            <p>内置角色不可修改；自定义角色可指定传输能力、管理页面和审批权限。</p></div>
+          <div class="table-card card">
+            <div class="table-heading">
+              <h3>角色列表</h3>
+              <button class="secondary" type="button" id="role-add-btn">创建角色</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>角色 ID</th><th>名称</th><th>传输能力</th><th>审批</th><th>管理页面</th><th>来源</th><th>操作</th></tr></thead>
+                <tbody id="role-rows"></tbody>
+              </table>
+            </div>
+          </div>
           <div class="card info" style="margin-top:16px">
-            <h3>角色权限说明</h3>
+            <h3>内置角色说明</h3>
             <div class="table-wrap"><table>
-              <thead><tr><th>角色</th><th>传输能力</th><th>审批</th><th>管理</th><th>说明</th></tr></thead>
+              <thead><tr><th>角色</th><th>传输</th><th>审批</th><th>管理</th><th>说明</th></tr></thead>
               <tbody>
-                <tr><td><strong>平台管理员</strong></td><td>—</td><td>✓</td><td>全部</td><td>全部管理权限，不可上传/下载文件</td></tr>
-                <tr><td><strong>安全管理员</strong></td><td>—</td><td>✓</td><td>区域/策略/对象</td><td>策略与区域管理，不可管理用户</td></tr>
-                <tr><td><strong>审批员</strong></td><td>—</td><td>✓</td><td>审计日志</td><td>审批外发文件</td></tr>
-                <tr><td><strong>审计员</strong></td><td>—</td><td>—</td><td>审计/扫描器（只读）</td><td>只读审计</td></tr>
-                <tr><td><strong>绿区用户</strong></td><td>传入上传、外发下载</td><td>—</td><td>—</td><td>仅绿区网关接入</td></tr>
-                <tr><td><strong>红区用户</strong></td><td>传入下载、外发提交</td><td>—</td><td>—</td><td>仅红区网关接入</td></tr>
-                <tr><td><strong>普通用户</strong></td><td>全部</td><td>—</td><td>—</td><td>不限区域</td></tr>
-                <tr><td><strong>服务身份</strong></td><td>由令牌决定</td><td>—</td><td>—</td><td>非交互 Agent 自动化</td></tr>
+                <tr><td>平台管理员</td><td>—</td><td>✓</td><td>全部</td><td>全部管理，不可传输</td></tr>
+                <tr><td>安全管理员</td><td>—</td><td>✓</td><td>区域/策略</td><td>策略管理</td></tr>
+                <tr><td>审批员</td><td>—</td><td>✓</td><td>审计</td><td>审批外发</td></tr>
+                <tr><td>审计员</td><td>—</td><td>—</td><td>审计(只读)</td><td>只读</td></tr>
+                <tr><td>绿区用户</td><td>上传+外发下载</td><td>—</td><td>—</td><td>仅绿区</td></tr>
+                <tr><td>红区用户</td><td>下载+外发提交</td><td>—</td><td>—</td><td>仅红区</td></tr>
+                <tr><td>普通用户</td><td>全部</td><td>—</td><td>—</td><td>不限区域</td></tr>
+                <tr><td>服务身份</td><td>由令牌决定</td><td>—</td><td>—</td><td>Agent</td></tr>
               </tbody>
             </table></div>
           </div>
