@@ -44,7 +44,7 @@
       <h2 id="portal-login-title">登录控制台</h2>
       <label>用户名<input id="username" name="login-user" autocomplete="off" placeholder="请输入账号" required></label>
       <label>密码<input id="password" name="login-pass" type="password" autocomplete="new-password" placeholder="请输入密码" required></label>
-      <button type="button" id="container-save" class="primary">登录</button>
+      <button type="submit" class="primary">登录</button>
       <p class="hint">开发测试账号：<code>admin / 123456</code>（本地兜底管理员）</p>
       <p id="login-error" class="error" hidden></p>
     </form>
@@ -124,6 +124,7 @@
           </div>
         </div>
 
+        <span id="pending-approvals-badge" hidden></span>
         <div class="sidenav-foot"><span class="dot"></span><span id="sidenav-mode">模式：—</span></div>
       </nav>
 
@@ -226,21 +227,7 @@
           <div class="card info"><h3>防火墙规则风格</h3><p>源区域→目的区域、allow/deny、扫描器、审批、TTL、CIDR。未匹配默认拒绝。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>通道规则</h3><button class="secondary" type="button" id="policy-add-btn">添加规则</button></div>
             <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>动作</th><th>扫描器</th><th>审批</th><th>TTL</th><th>CIDR</th><th>状态</th><th>操作</th></tr></thead><tbody id="policy-mgmt-rows"></tbody></table></div></div>
-          <aside id="policy-form" class="xt-drawer">
-            <div class="config-title"><div><h3>添加规则</h3></div></div>
-            <div class="config-fields">
-              <label>源区域<input id="policy-source" placeholder="green" required></label>
-              <label>目的区域<input id="policy-destination" placeholder="red" required></label>
-              <label>动作<select id="policy-action"><option value="allow">allow</option><option value="deny">deny</option></select></label>
-              <label>必选扫描器<input id="policy-scanners" value="clamav" required></label>
-              <label>审批提供者<select id="policy-provider"><option value="local">local</option><option value="wecom">wecom</option></select></label>
-              <label>TTL（秒）<input id="policy-ttl" type="number" value="86400" min="60" max="31536000"></label>
-              <label>来源 CIDR<input id="policy-cidrs" value="0.0.0.0/0"></label>
-              <label>优先级<input id="policy-priority" type="number" value="0" min="0" max="9999"></label>
-              <label class="check-label"><input type="checkbox" id="policy-approval-required"> 需要审批</label>
-            </div>
-            <div class="drawer-actions"><button type="button" class="secondary xt-drawer-close" data-close="policy-form">取消</button><button type="button" id="wecom-save" class="primary">保存</button></div>
-  </aside>
+          
         </section>
 
         <!-- 企微工作流 -->
@@ -248,18 +235,7 @@
           <div class="card info"><h3>企业微信审批工作流</h3><p>凭据只存文件路径（0600），永不存明文。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>已配置工作流</h3><button class="secondary" type="button" id="wecom-add-btn">添加工作流</button></div>
             <div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>模板 ID</th><th>Corp ID</th><th>Agent ID</th><th>状态</th><th>操作</th></tr></thead><tbody id="wecom-rows"></tbody></table></div></div>
-          <aside id="wecom-form" class="xt-drawer">
-            <div class="config-title"><div><h3>添加工作流</h3></div></div>
-            <div class="config-fields">
-              <label>工作流 ID<input id="wecom-id" placeholder="outbound-approval" required></label>
-              <label>名称<input id="wecom-name" placeholder="外发审批流" required></label>
-              <label>模板 ID<input id="wecom-template" placeholder="Cgxxxxxx" required></label>
-              <label>Corp ID<input id="wecom-corp" placeholder="ww1234"></label>
-              <label>Agent ID<input id="wecom-agent" placeholder="1000002"></label>
-              <label>凭据文件路径<input id="wecom-secret" placeholder="/run/credentials/wecom.secret"></label>
-            </div>
-            <div class="drawer-actions"><button type="button" class="secondary xt-drawer-close" data-close="wecom-form">取消</button><button type="submit" class="primary">保存</button></div>
-  </aside>
+          
         </section>
 
         <!-- 存储管理 -->

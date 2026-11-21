@@ -753,14 +753,14 @@ $("#container-add-btn")?.addEventListener("click",()=>{openDrawer("container-for
 document.querySelectorAll(".xt-drawer-close").forEach(btn=>{
   btn.addEventListener("click",()=>{const d=btn.closest(".xt-drawer");if(d)closeDrawer(d.id);});
 });
-$("#container-cancel")?.addEventListener("click",()=>{closeDrawer("container-form");});
+
 ("#container-form")?.addEventListener("submit",async e=>{e.preventDefault();
   try{await api("/v1/admin/zone-containers",{method:"POST",json:{name:$("#container-name").value,
     physical_interface:$("#container-interface").value,subnet:$("#container-subnet").value,
     gateway_address:$("#container-address").value}});
     toast("容器已注册");closeDrawer("container-form");await loadZoneMgmt();}catch(e){toast(e.message);}});
 $("#zone-add-btn")?.addEventListener("click",()=>{openDrawer("zone-form");});
-$("#zone-cancel")?.addEventListener("click",()=>{closeDrawer("zone-form");});
+
 ("#zone-form")?.addEventListener("submit",async e=>{e.preventDefault();
   const caps=[...document.querySelectorAll(".zone-cap:checked")].map(i=>i.value);
   try{await api("/v1/admin/managed-zones",{method:"POST",json:{id:$("#zone-id").value,
@@ -782,7 +782,7 @@ async function loadPolicyMgmt(){
       cell(p.enabled?"启用":"停用",p.enabled?"status-enabled":"status-disabled"),del);rows.append(tr);});
 }
 $("#policy-add-btn")?.addEventListener("click",()=>{openDrawer("policy-form");});
-$("#policy-cancel")?.addEventListener("click",()=>{closeDrawer("policy-form");});
+
 ("#policy-form")?.addEventListener("submit",async e=>{e.preventDefault();
   try{await api("/v1/admin/channel-policies",{method:"POST",json:{
     source_zone:$("#policy-source").value,destination_zone:$("#policy-destination").value,
@@ -803,7 +803,7 @@ async function loadWecomMgmt(){
       cell(w.enabled?"启用":"停用",w.enabled?"status-enabled":"status-disabled"),del);rows.append(tr);});
 }
 $("#wecom-add-btn")?.addEventListener("click",()=>{openDrawer("wecom-form");});
-$("#wecom-cancel")?.addEventListener("click",()=>{closeDrawer("wecom-form");});
+
 ("#wecom-form")?.addEventListener("submit",async e=>{e.preventDefault();
   try{await api("/v1/admin/wecom-workflows",{method:"POST",json:{id:$("#wecom-id").value,
     name:$("#wecom-name").value,template_id:$("#wecom-template").value,
