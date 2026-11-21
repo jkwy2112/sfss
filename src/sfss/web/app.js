@@ -71,8 +71,9 @@ const PAGES = {
   "zone-mgmt":         { eyebrow:"MANAGE",      title:"区域管理",         subtitle:"隔离容器与区域增删改（立即生效）" },
   "policy-mgmt":       { eyebrow:"MANAGE",      title:"通道策略",         subtitle:"防火墙规则：源→目的、allow/deny、扫描/审批/TTL" },
   "wecom-mgmt":        { eyebrow:"MANAGE",      title:"企微工作流",       subtitle:"企业微信审批流模板" },
+  "storage-mgmt":      { eyebrow:"MANAGE",      title:"存储管理",         subtitle:"S3 载荷存储配置（按功能分桶，凭据只走文件）" },
 };
-const ADMIN_PAGES = new Set(["policy","monitor-objects","monitor-sessions","monitor-audit","monitor-scanners","system-config","system-users","system-tokens","system-ldap","zone-mgmt","policy-mgmt","wecom-mgmt"]);
+const ADMIN_PAGES = new Set(["policy","monitor-objects","monitor-sessions","monitor-audit","monitor-scanners","system-config","system-users","system-tokens","system-ldap","zone-mgmt","policy-mgmt","wecom-mgmt","storage-mgmt"]);
 
 function toast(message){ const el=$("#toast"); el.textContent=message; el.classList.add("show"); clearTimeout(window.toastTimer); window.toastTimer=setTimeout(()=>el.classList.remove("show"),2600); }
 async function api(path, options={}){
@@ -258,6 +259,7 @@ async function loadPage(page){
     else if(page==="zone-mgmt"){ await loadZoneMgmt(); }
     else if(page==="policy-mgmt"){ await loadPolicyMgmt(); }
     else if(page==="wecom-mgmt"){ await loadWecomMgmt(); }
+    else if(page==="storage-mgmt"){ await loadStorageMgmt(); }
     else if(ADMIN_PAGES.has(page)){ if(page==="monitor-scanners") void loadClamavDatabase(); await loadAdmin(); }
   }catch(err){ toast(err.message); }
 }
@@ -790,6 +792,48 @@ $("#wecom-form")?.addEventListener("submit",async e=>{e.preventDefault();
     name:$("#wecom-name").value,template_id:$("#wecom-template").value,
     corp_id:$("#wecom-corp").value,agent_id:$("#wecom-agent").value,secret_file:$("#wecom-secret").value}});
     toast("工作流已添加");$("#wecom-form").hidden=true;await loadWecomMgmt();}catch(e){toast(e.message);}});
+
+// ---- 存储管理（F5 前端） ----
+async function loadStorageMgmt(){
+  try{
+    const data=await api("/v1/admin/storage-config");
+    $("#storage-backend-value").textContent=data.backend||"local";
+    $("#storage-endpoint-value").textContent=data.s3_endpoint_url||"—";
+    $("#storage-prefix-value").textContent=data.s3_bucket_prefix||"sfss";
+    $("#storage-region-value").textContent=data.s3_region||"us-east-1";
+    $("#storage-keyfile-value").textContent=data.s3_access_key_file||"—";
+    $("#storage-secretfile-value").textContent=data.s3_secret_file||"—";
+    $("#storage-current-backend").textContent=data.backend==="s3"?"S3 对象存储":"本地文件系统";
+    const rows=$("#storage-bucket-rows");rows.replaceChildren();
+    const prefix=data.s3_bucket_prefix||"sfss";
+    const buckets=[
+      {name:`${prefix}-inbound-isolation`,use:"传入文件隔离扫描"},
+      {name:`${prefix}-inbound-released`,use:"传入文件已放行"},
+      {name:`${prefix}-outbound-isolation`,use:"外发文件隔离扫描"},
+      {name:`${prefix}-outbound-released`,use:"外发文件已放行至绿区"}];
+    buckets.forEach(b=>{const tr=document.createElement("tr");
+      tr.append(cell(b.name),cell(b.use),cell(data.backend==="s3"?"启用":"未启用",
+        data.backend==="s3"?"status-enabled":""));rows.append(tr);});
+    $("#storage-backend").value=data.backend||"local";
+    $("#storage-endpoint").value=data.s3_endpoint_url||"";
+    $("#storage-prefix").value=data.s3_bucket_prefix||"sfss";
+    $("#storage-region").value=data.s3_region||"us-east-1";
+    $("#storage-keyfile").value=data.s3_access_key_file||"";
+    $("#storage-secretfile").value=data.s3_secret_file||"";
+  }catch(err){ toast(err.message); }
+}
+$("#storage-form")?.addEventListener("submit",async e=>{e.preventDefault();
+  try{
+    const result=await api("/v1/admin/storage-config",{method:"PUT",json:{
+      storage_backend:$("#storage-backend").value,
+      s3_endpoint_url:$("#storage-endpoint").value,
+      s3_bucket_prefix:$("#storage-prefix").value,
+      s3_region:$("#storage-region").value,
+      s3_access_key_file:$("#storage-keyfile").value,
+      s3_secret_file:$("#storage-secretfile").value}});
+    toast(result.restart_required?"配置已暂存，需重启生效":"配置已保存");
+    await loadStorageMgmt();
+  }catch(err){ toast(err.message); }});
 
 // Refresh the visible page while visible so asynchronous scan verdicts appear after upload.
 setInterval(()=>{

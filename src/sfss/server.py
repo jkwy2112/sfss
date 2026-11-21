@@ -947,6 +947,46 @@ def make_handler(service: SFSSService, authenticator):
                     self.audit(actor, "admin.wecom_workflow.delete", "success", details={"id": path[2]})
                     return self.respond(204)
 
+            if path[:3] == ["v1", "admin", "storage-config"]:
+                if not service.store.is_global_admin(actor):
+                    raise ServiceError(403, "platform administrator required")
+                if method == "GET" and len(path) == 3:
+                    settings = service.settings
+                    return self.respond(200, {
+                        "backend": settings.storage_backend,
+                        "s3_endpoint_url": settings.s3_endpoint_url,
+                        "s3_bucket_prefix": settings.s3_bucket_prefix,
+                        "s3_region": settings.s3_region,
+                        "s3_access_key_file": settings.s3_access_key_file or "",
+                        "s3_secret_file": settings.s3_secret_file or "",
+                    })
+                if method == "PUT" and len(path) == 3:
+                    data = self.read_json()
+                    backend = str(data.get("storage_backend", "local")).strip().lower()
+                    if backend not in ("local", "s3"):
+                        raise ServiceError(400, "storage_backend must be local or s3")
+                    endpoint = str(data.get("s3_endpoint_url", "")).strip()
+                    prefix = str(data.get("s3_bucket_prefix", "sfss")).strip() or "sfss"
+                    region = str(data.get("s3_region", "us-east-1")).strip() or "us-east-1"
+                    key_file = str(data.get("s3_access_key_file", "")).strip()
+                    secret_file = str(data.get("s3_secret_file", "")).strip()
+                    if backend == "s3":
+                        if not endpoint.startswith(("http://", "https://")):
+                            raise ServiceError(400, "S3 endpoint must be http(s)://")
+                        if not key_file or not secret_file:
+                            raise ServiceError(400, "S3 backend requires access key and secret file paths")
+                    restart_required = service.settings.environment == "production"
+                    service.store.set_config("storage_backend", backend, actor)
+                    service.store.set_config("s3_endpoint_url", endpoint, actor)
+                    service.store.set_config("s3_bucket_prefix", prefix, actor)
+                    service.store.set_config("s3_region", region, actor)
+                    service.store.set_config("s3_access_key_file", key_file, actor)
+                    service.store.set_config("s3_secret_file", secret_file, actor)
+                    self.audit(actor, "admin.storage_config.update", "success",
+                               details={"backend": backend, "prefix": prefix})
+                    return self.respond(200, {"restart_required": restart_required,
+                                              "backend": backend, "prefix": prefix})
+
             if method == "GET" and path == ["v1", "admin", "overview"]:
                 if not service.store.is_global_admin(actor):
                     raise ServiceError(403, "platform administrator required")

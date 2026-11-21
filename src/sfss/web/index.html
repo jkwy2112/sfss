@@ -116,6 +116,7 @@
             <button class="nav-item" data-page="zone-mgmt" type="button"><span class="nav-ico">▣</span><span class="nav-label">区域管理</span></button>
             <button class="nav-item" data-page="policy-mgmt" type="button"><span class="nav-ico">⊡</span><span class="nav-label">通道策略</span></button>
             <button class="nav-item" data-page="wecom-mgmt" type="button"><span class="nav-ico">✆</span><span class="nav-label">企微工作流</span></button>
+            <button class="nav-item" data-page="storage-mgmt" type="button"><span class="nav-ico">◫</span><span class="nav-label">存储管理</span></button>
           </div>
         </div>
 
@@ -197,6 +198,41 @@
               <label>Corp ID<input id="wecom-corp" placeholder="ww1234"></label>
               <label>Agent ID<input id="wecom-agent" placeholder="1000002"></label>
               <label>凭据文件路径<input id="wecom-secret" placeholder="/run/credentials/wecom.secret"></label>
+            </div>
+          </form>
+        </section>
+
+        <!-- 存储管理 -->
+        <section id="page-storage-mgmt" class="page admin-page" hidden>
+          <div class="card info"><h3>S3 载荷存储</h3>
+            <p>文件存放统一使用独立 S3 容器，按功能分四个桶：inbound-isolation / inbound-released / outbound-isolation / outbound-released。凭据只从受控文件读取（0600），不在本页面或任何 API 响应中回显明文。</p></div>
+          <div class="table-card card"><div class="table-heading"><h3>当前配置</h3><span id="storage-current-backend">—</span></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>配置项</th><th>当前值</th></tr></thead>
+              <tbody>
+                <tr><td>存储后端</td><td id="storage-backend-value">—</td></tr>
+                <tr><td>S3 Endpoint</td><td id="storage-endpoint-value">—</td></tr>
+                <tr><td>桶前缀</td><td id="storage-prefix-value">—</td></tr>
+                <tr><td>区域</td><td id="storage-region-value">—</td></tr>
+                <tr><td>AccessKey 文件</td><td id="storage-keyfile-value">—</td></tr>
+                <tr><td>Secret 文件</td><td id="storage-secretfile-value">—</td></tr>
+              </tbody>
+            </table></div></div>
+          <div class="table-card card"><div class="table-heading"><h3>功能桶</h3><span>按传输方向与生命周期阶段分桶</span></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>桶名</th><th>用途</th><th>状态</th></tr></thead>
+              <tbody id="storage-bucket-rows"></tbody>
+            </table></div></div>
+          <form id="storage-form" class="card config-form">
+            <div class="config-title"><div><h3>修改配置</h3><p>修改后需重启服务生效。凭据只接受文件路径。</p></div>
+              <button class="primary" type="submit">保存配置</button></div>
+            <div class="config-fields">
+              <label>存储后端<select id="storage-backend"><option value="local">local（本地文件系统）</option><option value="s3">s3（对象存储）</option></select></label>
+              <label>S3 Endpoint URL<input id="storage-endpoint" placeholder="https://minio.internal:9000"></label>
+              <label>桶前缀<input id="storage-prefix" placeholder="sfss" value="sfss"></label>
+              <label>区域<input id="storage-region" placeholder="us-east-1" value="us-east-1"></label>
+              <label>AccessKey 文件路径<input id="storage-keyfile" placeholder="/run/credentials/s3-access-key"></label>
+              <label>Secret 文件路径<input id="storage-secretfile" placeholder="/run/credentials/s3-secret"></label>
             </div>
           </form>
         </section>
