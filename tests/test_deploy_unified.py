@@ -238,6 +238,8 @@ class RenderingTests(unittest.TestCase):
         self.assertIn("/download$", red)             # 接收方：传入下载
         self.assertIn("^/v1/admin/", admin)          # 管理面
         self.assertIn("wecom/callback", admin)
+        # 各区域门户都要 /v1/me 渲染当前用户；管理面此前漏了这两条导致控制台 404
+        self.assertIn(r"^/v1/(me|objects)$", admin)
         self.assertNotIn("^/v1/admin/", green)
         self.assertNotIn("^/v1/admin/", red)
 
