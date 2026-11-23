@@ -1,8 +1,11 @@
 """区域注册表（zones.py）与区域派生逻辑测试。"""
+import sqlite3
 import unittest
+from pathlib import Path
 
 from sfss.auth import human_session_zone
 from sfss.config import Settings
+from sfss.db import Store
 from sfss.zones import (CAPABILITIES, DEFAULT_SPEC, ZoneRegistry, ZoneSpecError, parse_zones)
 
 from email.message import Message
@@ -42,6 +45,43 @@ class ZoneRegistryTest(unittest.TestCase):
                          sorted(registry.capabilities_of("office")))
         public = registry.as_public_list()
         self.assertEqual({"id", "kind", "capabilities"}, set(public[0]))
+
+    def test_v9_scan_jobs_check_rebuild_accepts_cancelled(self):
+        import tempfile
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "legacy.db"
+        connection = sqlite3.connect(path)
+        connection.executescript("""
+            CREATE TABLE schema_metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+            INSERT INTO schema_metadata VALUES(1, 9, 0);
+            CREATE TABLE scan_jobs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              kind TEXT NOT NULL CHECK(kind IN ('scan_object','scan_outbound')),
+              object_id TEXT NOT NULL,
+              state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed')),
+              attempts INTEGER NOT NULL DEFAULT 0,
+              available_at INTEGER NOT NULL,
+              lease_until INTEGER,
+              lease_owner TEXT,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              last_error TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO scan_jobs(kind,object_id,state,attempts,available_at,created_at,updated_at)
+              VALUES('scan_object','legacy-1','running',1,0,0,0);
+        """)
+        connection.commit(); connection.close()
+
+        store = Store(path)
+        self.assertEqual(10, store.schema_version())
+        store.execute("UPDATE scan_jobs SET state='cancelled' WHERE object_id='legacy-1'")
+        self.assertEqual("cancelled", store.one(
+            "SELECT state FROM scan_jobs WHERE object_id='legacy-1'")["state"])
+        # 旧行保留、索引仍在：重复对象+kind 的活跃唯一约束继续生效
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.execute("INSERT INTO scan_jobs(kind,object_id,state,attempts,available_at,created_at,updated_at)"
+                          " VALUES('scan_object','legacy-1','queued',0,0,0,0)")
 
     def test_invalid_specs_fail_closed(self):
         for spec in ("green:data",                                  # 数据区无能力

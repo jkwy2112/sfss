@@ -370,6 +370,32 @@ class Store:
             scan_job_columns = {row[1] for row in db.execute("PRAGMA table_info(scan_jobs)")}
             if "lease_owner" not in scan_job_columns:
                 db.execute("ALTER TABLE scan_jobs ADD COLUMN lease_owner TEXT")
+            # v9 → v10：scan_jobs 的 state CHECK 加入 cancelled。SQLite 无法修改
+            # CHECK 约束，对旧表整体重建（列结构在 lease_owner 迁移后一致，幂等：
+            # 已含 cancelled 的新表跳过）。索引随 DROP 一并消失，随后重建。
+            scan_job_sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='scan_jobs'").fetchone()
+            if scan_job_sql and "cancelled" not in scan_job_sql[0]:
+                db.execute("ALTER TABLE scan_jobs RENAME TO scan_jobs_v9")
+                db.execute("""CREATE TABLE scan_jobs (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  kind TEXT NOT NULL CHECK(kind IN ('scan_object','scan_outbound')),
+                  object_id TEXT NOT NULL,
+                  state TEXT NOT NULL CHECK(state IN ('queued','running','cancelled','completed','failed')),
+                  attempts INTEGER NOT NULL DEFAULT 0,
+                  available_at INTEGER NOT NULL,
+                  lease_until INTEGER,
+                  lease_owner TEXT,
+                  created_at INTEGER NOT NULL,
+                  updated_at INTEGER NOT NULL,
+                  last_error TEXT NOT NULL DEFAULT ''
+                )""")
+                db.execute("INSERT INTO scan_jobs SELECT * FROM scan_jobs_v9")
+                db.execute("DROP TABLE scan_jobs_v9")
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS scan_jobs_active_idx"
+                           " ON scan_jobs(kind,object_id) WHERE state IN ('queued','running','cancelled')")
+                db.execute("CREATE INDEX IF NOT EXISTS scan_jobs_claim_idx"
+                           " ON scan_jobs(state,available_at,lease_until,id)")
             # v9 → v10：scan_jobs 新增 cancelled 状态；重建活跃唯一索引覆盖 cancelled，
             # 使已取消的扫描任务不可被重复提交或认领（幂等：索引名不变）。
             db.execute("DROP INDEX IF EXISTS scan_jobs_active_idx")
