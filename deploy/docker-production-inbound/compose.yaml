@@ -60,7 +60,7 @@ services:
         target: /run/sfss-updater
         read_only: true
         bind: {create_host_path: false}
-    networks: [scanner, identity]
+    networks: [scanner, identity, s3]
     extra_hosts: ["${LDAP_HOSTNAME:-unused.invalid}=${LDAP_ADDRESS:-127.0.0.1}"]
     depends_on:
       clamav: {condition: service_healthy}
@@ -168,6 +168,48 @@ services:
       timeout: 5s
       retries: 20
       start_period: 120s
+  # S3 兼容对象存储（可选）：profiles=["s3"] 门控，仅在镜像锁定（lock-s3）且
+  # COMPOSE_PROFILES=s3 后启动。四功能桶由 `enable-s3` 幂等创建；凭据只读挂载；
+  # 数据落在受审路径 ${HOST_STATE_DIR}/s3-data；无宿主端口。
+  minio:
+    image: ${S3_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}
+    profiles: ["s3"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    restart: unless-stopped
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m,mode=0700
+    entrypoint: ["/usr/bin/minio"]
+    command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER_FILE: /run/credentials/sfss-inbound/s3-access-key
+      MINIO_ROOT_PASSWORD_FILE: /run/credentials/sfss-inbound/s3-secret
+    volumes:
+      - type: bind
+        source: ${HOST_STATE_DIR}/s3-data
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_SECRETS_DIR}
+        target: /run/credentials/sfss-inbound
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [s3]
+    mem_limit: 1g
+    cpus: 1.0
+    healthcheck:
+      test: [CMD-SHELL, "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
 networks:
   gateway:
     ipam:
@@ -180,3 +222,5 @@ networks:
     ipam:
       config: [{subnet: "${IDENTITY_SUBNET:-172.29.12.0/24}"}]
   updates: {}
+  s3:
+    internal: true

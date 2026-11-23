@@ -35,13 +35,19 @@ class DeploymentTemplateTest(unittest.TestCase):
         self.assertIn("SFSS_REQUEST_IO_TIMEOUT_SECONDS=3600", env)
         self.assertIn("SFSS_MAX_REQUEST_WORKERS=128", env)
 
-    def test_production_ldap_dependencies_are_exact_and_hash_locked(self):
+    def test_production_dependencies_are_exact_and_hash_locked(self):
         requirements = (ROOT / "requirements-production.txt").read_text(encoding="utf-8")
         self.assertIn("--only-binary=:all:", requirements)
         self.assertIn("--require-hashes", requirements)
         self.assertIn("ldap3==2.9.1", requirements)
         self.assertIn("pyasn1==0.6.4", requirements)
-        self.assertEqual(2, requirements.count("--hash=sha256:"))
+        # S3 后端（sfss[s3]）评审后的闭包：boto3 + botocore/s3transfer/jmespath/
+        # python-dateutil/six/urllib3。新增依赖必须走依赖评审并整闭包哈希锁定。
+        for pin in ("boto3==1.35.90", "botocore==1.35.99", "s3transfer==0.10.4",
+                    "jmespath==1.1.0", "python-dateutil==2.9.0.post0",
+                    "six==1.17.0", "urllib3==2.8.0"):
+            self.assertIn(pin, requirements)
+        self.assertEqual(9, requirements.count("--hash=sha256:"))
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('ldap3==2.9.1', project)
         self.assertIn('pyasn1==0.6.4', project)

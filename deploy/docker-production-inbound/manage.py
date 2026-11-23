@@ -152,7 +152,10 @@ class Deployment:
     def lock(self, core=False):
         regular(self.lock_path)
         lock = json.loads(self.lock_path.read_text())
-        for name in ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE") + (("CORE_IMAGE", "UPDATER_IMAGE") if core else ()):
+        names = ["PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE"]
+        if core: names += ["CORE_IMAGE", "UPDATER_IMAGE"]
+        if "S3_IMAGE" in lock: names += ["S3_IMAGE"]
+        for name in tuple(names):
             if not PIN.fullmatch(lock.get(name, "")):
                 raise ValueError(f"unlocked image: {name}; run lock-images/build explicitly")
             observed = run(["docker", "image", "inspect", lock[name], "--format", "{{.Id}}"], capture=True)
@@ -160,12 +163,15 @@ class Deployment:
                 raise ValueError(f"local image identity changed: {name}")
         expected = {**self.values, **{key:value for key,value in lock.items() if key.endswith("_IMAGE")}}
         expected = {key:value for key,value in expected.items() if not key.startswith("SFSS_")}
+        if "S3_IMAGE" in lock: expected["COMPOSE_PROFILES"] = "s3"
         if parse_env(self.compose_env) != expected:
             raise ValueError("compose.env differs from the reviewed answers and immutable image lock")
         if core:
             effective = json.loads(self.compose("config", "--format", "json", capture=True))
             for name, service in effective["services"].items():
-                expected_image = lock["UPDATER_IMAGE"] if name == "updater" else lock["CORE_IMAGE"] if name == "core" else lock["CLAMAV_IMAGE"] if name == "clamav" else lock["NGINX_IMAGE"]
+                expected_image = (lock["UPDATER_IMAGE"] if name == "updater" else lock["CORE_IMAGE"] if name == "core"
+                                  else lock["CLAMAV_IMAGE"] if name == "clamav" else lock["S3_IMAGE"] if name == "minio"
+                                  else lock["NGINX_IMAGE"])
                 if service.get("image") != expected_image:
                     raise ValueError(f"effective service image differs from image lock: {name}")
                 if service.get("privileged") or service.get("cap_add") or service.get("devices") or service.get("pid") == "host" or service.get("ipc") == "host":
@@ -195,6 +201,8 @@ class Deployment:
                 "clamav": {(str(self.config / "clamd.conf"), "/etc/clamav/clamd.conf", True),
                            (str(self.state / "clamdb"), "/var/lib/clamav", True),
                            (str(self.state / "scanner-tmp"), "/tmp", False)},
+                "minio": {(str(self.state / "s3-data"), "/data", False),
+                          (str(self.secrets), "/run/credentials/sfss-inbound", True)},
                 **{role: {(str(self.config / f"{role}.conf"), "/etc/nginx/nginx.conf", True),
                           (str(self.config / f"sfss-in-{role}-proxy.inc"), f"/etc/nginx/sfss-in-{role}-proxy.inc", True),
                           (str(self.state / "tls" / role), "/etc/sfss/tls", True)} for role in ("green", "red", "admin")},
@@ -228,6 +236,8 @@ class Deployment:
                     raise ValueError(f"effective service lacks reviewed resource limits: {name}")
             if not effective["networks"]["scanner"].get("internal"):
                 raise ValueError("scanner network must be private and internal")
+            if "minio" in effective["services"] and not effective["networks"]["s3"].get("internal"):
+                raise ValueError("s3 network must be private and internal")
             for name in ("core", "blue", "clamav", "updater"):
                 if effective["services"][name].get("ports"):
                     raise ValueError("core, blue ingress and scanner must have no host published ports")
@@ -240,6 +250,7 @@ class Deployment:
 
     def write_compose_env(self, lock):
         items = {**self.values, **{key:value for key,value in lock.items() if key.endswith("_IMAGE")}}
+        if "S3_IMAGE" in lock: items["COMPOSE_PROFILES"] = "s3"
         # Compose reads this literal file; input parser rejects interpolation metacharacters.
         self.compose_env.write_text("".join(f"{key}={value}\n" for key,value in sorted(items.items())
                                            if not key.startswith("SFSS_")))
@@ -435,10 +446,49 @@ for name in ('server.pem','server-key.pem'):
             lock[name] = selected
             lock[name + "_ID"] = document["Id"]
             lock[name + "_SOURCE"] = source
+        s3_source = self.values.get("S3_IMAGE_SOURCE", "").strip()
+        if s3_source:
+            self._lock_s3_image(lock, s3_source, offline)
         lock["python"] = run(["docker", "run", "--rm", "--network", "none", "--read-only", lock["PYTHON_IMAGE"],
                               "python", "-c", "import platform; print(platform.python_version())"], capture=True)
         self.save_lock(lock)
         return {"status":"ok", "lock":str(self.lock_path), "images":lock}
+
+    def _lock_s3_image(self, lock, source, offline):
+        """Pin the S3-compatible server image; optional, gated by profiles=["s3"]."""
+        if "CHANGE-ME" in source or source.endswith(":latest") or (":" not in source and "@" not in source):
+            raise ValueError("image sources require an explicit version or digest")
+        if not offline:
+            run(["docker", "pull", source])
+        document = json.loads(run(["docker", "image", "inspect", source], capture=True))[0]
+        candidates = document.get("RepoDigests", [])
+        repository = source.split("@", 1)[0].rsplit(":", 1)[0]
+        selected = next((digest for digest in candidates if digest.split("@", 1)[0] == repository), None)
+        if not selected and len(candidates) == 1:
+            selected = candidates[0]
+        if not selected:
+            # Offline import via docker load carries no registry digest; the
+            # immutable local image ID is the strongest available pin.
+            selected = document["Id"]
+        if not PIN.fullmatch(selected):
+            raise ValueError(f"registry digest unavailable for {source}")
+        lock["S3_IMAGE"] = selected
+        lock["S3_IMAGE_ID"] = document["Id"]
+        lock["S3_IMAGE_SOURCE"] = source
+
+    def lock_s3(self, offline=False):
+        """Pin the S3 image on an existing deployment without touching the rest of the lock."""
+        source = self.values.get("S3_IMAGE_SOURCE", "").strip()
+        if not source:
+            raise ValueError("S3_IMAGE_SOURCE must be set in the reviewed answers before locking the S3 image")
+        regular(self.lock_path)
+        lock = json.loads(self.lock_path.read_text())
+        for name in ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE"):
+            if name not in lock:
+                raise ValueError(f"base images must be locked first: {name}")
+        self._lock_s3_image(lock, source, offline)
+        self.save_lock(lock)
+        return {"status":"ok", "operation":"lock-s3", "image":lock["S3_IMAGE"]}
 
     def render(self, lock):
         required = ("SFSS_RELEASE_ID", "SFSS_LDAP_URI", "SFSS_LDAP_BASE_DN", "SFSS_BOOTSTRAP_ADMINS",
@@ -470,6 +520,10 @@ for name in ('server.pem','server-key.pem'):
                 raise ValueError(f"deployment invariant cannot be overridden: {key}")
         source.update({key:value for key,value in self.values.items() if key.startswith("SFSS_")})
         source.update(fixed)
+        if source.get("SFSS_STORAGE_BACKEND") == "s3":
+            for key in ("SFSS_S3_ENDPOINT_URL", "SFSS_S3_ACCESS_KEY_FILE", "SFSS_S3_SECRET_FILE"):
+                if not source.get(key):
+                    raise ValueError(f"S3 storage backend requires {key}")
         ca = regular(self.values["SFSS_LDAP_CA_FILE"])
         yara = regular(self.values["SFSS_YARA_RULES"])
         shutil.copyfile(ca, self.config / "ldap-ca.pem")
@@ -549,10 +603,11 @@ http {
             for name in names:
                 shutil.copyfile(regular(tls / role / name), destination / name)
         secrets_existed = self.secrets.exists()
+        s3_script_marker = True
         self.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
         script = '''import os,secrets,stat
 from pathlib import Path
-for name,mode in (("data",0o700),("socket",0o750),("clamdb",0o700),("scanner-tmp",0o700),("updater-socket",0o700)):
+for name,mode in (("data",0o700),("socket",0o750),("clamdb",0o700),("scanner-tmp",0o700),("updater-socket",0o700),("s3-data",0o700)):
  p=Path("/state")/name; p.mkdir(mode=mode); os.chown(p,10001,10001)
 for p in Path("/state/tls").rglob("*"):
  if p.is_file(): os.chown(p,10001,10001); p.chmod(0o400 if "key" in p.name else 0o444)
@@ -567,6 +622,11 @@ try: fd=os.open(f,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
 except FileExistsError: pass
 else:
  os.write(fd,secrets.token_hex(64).encode()+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
+for name in ("s3-access-key","s3-secret"):
+ f=p/name
+ try: fd=os.open(f,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
+ except FileExistsError: continue
+ os.write(fd,secrets.token_hex(32).encode()+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
 if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
 '''
         script = script.replace("SECRETS_EXISTED", repr(secrets_existed))
@@ -635,6 +695,76 @@ if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
             self.compose("stop", "clamav")
             # Rewrite the existing bind-mounted inode, with all scanners offline.
             path.write_text(replacement)
+
+    def enable_s3(self, compose_override=None):
+        """Switch payload storage to the S3 backend with the full production gate.
+
+        Prerequisites (reviewed answers): S3_IMAGE_SOURCE locked via lock-s3,
+        SFSS_STORAGE_BACKEND=s3, SFSS_S3_ENDPOINT_URL, and credential file
+        answers pointing inside the deployment secrets directory. Creates the
+        four functional buckets, reseals the fingerprint, preflights, then
+        recreates core. Existing local payloads are NOT migrated.
+        """
+        if not self.values.get("S3_IMAGE_SOURCE", "").strip():
+            raise ValueError("set S3_IMAGE_SOURCE in the answers and run lock-s3 before enabling S3 storage")
+        if self.values.get("SFSS_STORAGE_BACKEND") != "s3":
+            raise ValueError("set SFSS_STORAGE_BACKEND=s3 in the answers before enabling")
+        endpoint = self.values.get("SFSS_S3_ENDPOINT_URL", "").strip()
+        if not endpoint.startswith(("http://", "https://")):
+            raise ValueError("SFSS_S3_ENDPOINT_URL must be http(s)://")
+        key_file = Path(self.values.get("SFSS_S3_ACCESS_KEY_FILE", ""))
+        secret_file = Path(self.values.get("SFSS_S3_SECRET_FILE", ""))
+        for path in (key_file, secret_file):
+            if path.parent != self.secrets or not regular(path).is_file():
+                raise ValueError(f"S3 credential file must exist inside the deployment secrets directory: {path}")
+        lock = self.lock(core=True)
+        if "S3_IMAGE" not in lock:
+            raise ValueError("run lock-s3 first so the S3 server image is pinned")
+        prefix = self.change_compose_prefix(compose_override)
+        snapshot = self.state / "changes" / ("s3-" + uuid.uuid4().hex)
+        snapshot.mkdir(parents=True, mode=0o700)
+        shutil.copytree(self.config, snapshot / "config")
+        script_buckets = (
+            "import os,boto3\\n"
+            "s3=boto3.client('s3',endpoint_url=os.environ['SFSS_S3_ENDPOINT_URL'],"
+            "region_name=os.environ.get('SFSS_S3_REGION','us-east-1'),"
+            "aws_access_key_id=open(os.environ['SFSS_S3_ACCESS_KEY_FILE']).read().strip(),"
+            "aws_secret_access_key=open(os.environ['SFSS_S3_SECRET_FILE']).read().strip())\\n"
+            "prefix=os.environ.get('SFSS_S3_BUCKET_PREFIX','sfss')\\n"
+            "for c in ('inbound-isolation','inbound-released','outbound-isolation','outbound-released'):\\n"
+            "    try: s3.create_bucket(Bucket=prefix+'-'+c)\\n"
+            "    except s3.exceptions.BucketAlreadyOwnedByYou: pass\\n"
+            "print('functional buckets ready')\\n")
+        try:
+            run([*prefix, "stop", "core"])
+            run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+                 "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
+                 "--security-opt", "no-new-privileges:true",
+                 "--mount", f"type=bind,src={self.state / 's3-data'},dst=/data",
+                 lock["PYTHON_IMAGE"], "sh", "-c",
+                 "chown 10001:10001 /data && chmod 0700 /data"])
+            fingerprint = self.fingerprint()
+            preflight = self.preflight()
+            if preflight.get("status") != "ok" or not preflight.get("production_candidate"):
+                raise ValueError("production preflight did not approve this configuration")
+            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360", "minio"])
+            self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script_buckets)
+            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--no-deps", "--force-recreate",
+                 "--wait", "--wait-timeout", "360", "core"])
+            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360",
+                 "blue", "green", "red", "admin"])
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            try:
+                run([*prefix, "stop", "core"])
+            except (OSError, subprocess.CalledProcessError) as stop_error:
+                raise ValueError(f"S3 enablement failed; core stop also failed: {stop_error}; "
+                                 f"check service state manually; configuration snapshot: {snapshot}; cause: {exc}") from exc
+            raise ValueError(f"S3 enablement failed; core remains stopped; configuration snapshot: {snapshot}; "
+                             f"cause: {exc}") from exc
+        return {"status":"ok", "operation":"enable-s3", "endpoint":endpoint,
+                "fingerprint":fingerprint, "preflight":preflight,
+                "configuration_snapshot":str(snapshot),
+                "persistent_data_preserved":True, "existing_local_payloads_not_migrated":True}
 
     def fingerprint(self):
         self.lock(core=True)
@@ -818,10 +948,12 @@ print(json.dumps(result,sort_keys=True))
                 "source_data_preserved":True, "source_archive_sha256":sha(source)}
 
     def operate(self, command, output=None, offline_images=False, compose_override=None):
-        if compose_override and command != "apply-clamav":
+        if compose_override and command not in ("apply-clamav", "enable-s3"):
             raise ValueError("--compose-override is available only with apply-clamav or update-domain")
         if command == "apply-clamav": return self.apply_clamav(compose_override)
+        if command == "enable-s3": return self.enable_s3(compose_override)
         if command == "lock-images": return self.lock_images(offline=offline_images)
+        if command == "lock-s3": return self.lock_s3(offline=offline_images)
         if command == "prepare": return self.prepare()
         if command == "build": return self.build()
         self.lock(core=True)
@@ -856,7 +988,7 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "update-domain"))
+    parser.add_argument("command", choices=("lock-images", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
