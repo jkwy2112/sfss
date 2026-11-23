@@ -172,10 +172,10 @@ services:
   # COMPOSE_PROFILES=s3 后启动。四功能桶由 `enable-s3` 幂等创建；凭据只读挂载；
   # 数据落在受审路径 ${HOST_STATE_DIR}/s3-data；无宿主端口。
   minio:
+    <<: *hardened
     image: ${S3_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}
     profiles: ["s3"]
-    read_only: true
-    cap_drop: [ALL]
+    entrypoint: ["/usr/bin/minio"]
     security_opt: [no-new-privileges:true]
     pids_limit: 256
     restart: unless-stopped
@@ -183,9 +183,6 @@ services:
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "5"}
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=128m,mode=0700
-    entrypoint: ["/usr/bin/minio"]
     command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER_FILE: /run/credentials/sfss-inbound/s3-access-key
@@ -204,7 +201,8 @@ services:
     mem_limit: 1g
     cpus: 1.0
     healthcheck:
-      test: [CMD-SHELL, "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
+      # 镜像基于 slim 基座（无 curl），用 python 探活
+      test: [CMD, "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/minio/health/live', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 20

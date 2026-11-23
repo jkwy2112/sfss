@@ -1662,7 +1662,7 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(403, "downloads are served only to a zone with inbound_download capability")
                 self.reject_admin_transfer(actor)
                 obj = service.object_for_download(path[2], actor)
-                source = Path(obj["storage_path"])
+                source = service.payload_file(obj["storage_path"])
                 if not self.respond_download(obj, source, method): return
                 self.audit(actor, "object.download", "success", path[2],
                            {"sha256": obj["sha256"], "size": obj["size"], "range": self.headers.get("Range")})
@@ -1748,7 +1748,8 @@ def make_handler(service: SFSSService, authenticator):
                 if not self.zone_has("outbound_download"):
                     raise ServiceError(403, "outbound downloads are served only to a zone with outbound_download capability")
                 self.reject_admin_transfer(actor)
-                transfer = service.outbound_for_download(path[2], actor); source = Path(transfer["storage_path"])
+                transfer = service.outbound_for_download(path[2], actor)
+                source = service.payload_file(transfer["storage_path"])
                 if not self.respond_download(transfer, source, method): return
                 self.audit(actor, "outbound.download", "success", path[2],
                            {"sha256":transfer["sha256"],"size":transfer["size"],"range":self.headers.get("Range")})

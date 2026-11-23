@@ -481,8 +481,14 @@ class SFSSService:
         if not object_id: raise RuntimeError("upload session has no planned object identity")
         now = int(time.time())
         if session["direction"] == "inbound":
-            target_dir = self.isolation / object_id; target_dir.mkdir(mode=0o700); target = target_dir / "payload"
-            os.replace(str(assembled), str(target))
+            if self._s3:
+                with assembled.open("rb") as payload_stream:
+                    target = self.payload_store.put(payload_stream, session["total_size"],
+                                                    "inbound-isolation", self._payload_key(object_id))
+                assembled.unlink(missing_ok=True)
+            else:
+                target_dir = self.isolation / object_id; target_dir.mkdir(mode=0o700); target = target_dir / "payload"
+                os.replace(str(assembled), str(target))
             try:
                 self.store.transaction_audited(((
                     "INSERT INTO objects(id,uploader,filename,size,sha256,media_type,type_known,type_conflict,state,storage_path,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -500,8 +506,14 @@ class SFSSService:
             return self.get_object(object_id)
         policy = self.outbound_policy()
         if not policy["enabled"]: raise ServiceError(403, "outbound transfer is disabled by platform policy")
-        target_dir = self.outbound_isolation / object_id; target_dir.mkdir(mode=0o700); target = target_dir / "payload"
-        os.replace(str(assembled), str(target))
+        if self._s3:
+            with assembled.open("rb") as payload_stream:
+                target = self.payload_store.put(payload_stream, session["total_size"],
+                                                "outbound-isolation", self._payload_key(object_id))
+            assembled.unlink(missing_ok=True)
+        else:
+            target_dir = self.outbound_isolation / object_id; target_dir.mkdir(mode=0o700); target = target_dir / "payload"
+            os.replace(str(assembled), str(target))
         retention = now + int(self.store.get_config("retention_seconds", str(self.settings.retention_seconds)))
         try:
             self.store.transaction_audited(((
@@ -653,15 +665,24 @@ class SFSSService:
         maximum = int(self.store.get_config("max_upload_bytes", str(self.settings.max_upload_bytes)))
         if size <= 0 or size > maximum: raise ServiceError(413, "invalid or excessive content length")
         self.require_storage_capacity(size)
-        transfer_id = str(uuid.uuid4()); target_dir = self.outbound_isolation / transfer_id; target_dir.mkdir(mode=0o700); target = target_dir / "payload"
+        transfer_id = str(uuid.uuid4()); target_dir = self.outbound_isolation / transfer_id
+        if not self._s3: target_dir.mkdir(mode=0o700)
+        target = target_dir / "payload"
+        temporary = self.upload_staging / f"tmp-{transfer_id}"
         digest = hashlib.sha256(); prefix = b""; written = 0
         try:
-            with target.open("xb") as output:
+            temp_file = temporary if self._s3 else target
+            with temp_file.open("xb") as output:
                 while written < size:
                     block = stream.read(min(1024 * 1024, size - written))
                     if not block: break
                     written += len(block); digest.update(block); prefix += block[:max(0, 8192-len(prefix))]; output.write(block)
-            target.chmod(0o600)
+            if self._s3:
+                with temporary.open("rb") as payload_stream:
+                    target = self.payload_store.put(payload_stream, written,
+                                                    "outbound-isolation", self._payload_key(transfer_id))
+                temporary.unlink(missing_ok=True)
+            if not self._s3: target.chmod(0o600)
             if written != size: raise ServiceError(400, "request body shorter than Content-Length")
             detected = detect_content(prefix); conflict = extension_conflicts(filename, detected); now = int(time.time())
             retention_expires = now + int(self.store.get_config("retention_seconds", str(self.settings.retention_seconds)))
@@ -684,6 +705,31 @@ class SFSSService:
             raise
         self.queue.submit(self.scan_outbound, transfer_id)
         return self.get_outbound(transfer_id)
+
+    @property
+    def _s3(self) -> bool:
+        return self.settings.storage_backend == "s3"
+
+    @staticmethod
+    def _payload_key(object_id: str) -> str:
+        return f"{object_id}/payload"
+
+    def payload_file(self, storage_path: str) -> Path:
+        """本地存储直接返回路径；S3 载荷按需落盘到受控临时目录（扫描器/下载需要真实文件）。"""
+        if not storage_path.startswith("s3://"):
+            return Path(storage_path)
+        spool = self.upload_staging / "s3-spool" / hashlib.sha256(storage_path.encode()).hexdigest()
+        spool.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not spool.exists():
+            with self.payload_store.open_read(storage_path) as src:
+                descriptor = os.open(spool, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        return spool
+
+    def _discard_spool(self, path, storage_path: str):
+        if storage_path.startswith("s3://") and path:
+            Path(path).unlink(missing_ok=True)
 
     def _run_scanners(self, path, record_id, *, outbound=False):
         table = "outbound_transfers" if outbound else "objects"
@@ -776,8 +822,11 @@ class SFSSService:
               object_id=transfer_id, outcome="ignored", source_zone="isolation",
               remote_addr="local", details={"state": transfer["state"]})
             return
+        path = None; storage = ""
         try:
-            transfer = self.get_outbound(transfer_id); path = Path(transfer["storage_path"])
+            transfer = self.get_outbound(transfer_id)
+            storage = transfer["storage_path"]
+            path = self.payload_file(storage)
             runtime_errors = self.runtime_acceptance_errors()
             if runtime_errors:
                 details = [{"scanner":"runtime-policy", "status":"error",
@@ -839,6 +888,9 @@ class SFSSService:
                 current = self.get_outbound(transfer_id)
                 self.store.audit(request_id=f"outbound-scan-{transfer_id}", actor="system", action="outbound.scan.error",
                   object_id=transfer_id, outcome=current["state"], source_zone="isolation", remote_addr="local", details={"error":type(exc).__name__})
+        finally:
+            if storage.startswith("s3://"):
+                self._discard_spool(path, storage)
 
     def audit_outbound_scan(self, transfer: Dict, outcome: str, details):
         self.store.audit(request_id=f"outbound-scan-{transfer['id']}", actor="system", action="outbound.scan.complete",
@@ -937,24 +989,36 @@ class SFSSService:
                 transfer["classification"] not in set(json.loads(policy["allowed_classifications"]))):
             self.outbound_transition(transfer_id, "expired")
             raise ServiceError(409, "current outbound policy no longer permits this transfer")
-        target_dir = self.outbound_released / transfer_id; target_dir.mkdir(mode=0o700, exist_ok=True)
-        target = target_dir / "payload"; source = Path(transfer["storage_path"])
-        try:
+        if self._s3:
+            storage = transfer["storage_path"]
+            if storage.startswith("s3://sfss-outbound-released/"):
+                target = storage  # 恢复场景：晋升已完成
+            else:
+                target = self.payload_store.copy(storage, "outbound-released", self._payload_key(transfer_id))
+                self.payload_store.delete(storage)
+                self.store.execute(
+                    "UPDATE outbound_transfers SET storage_path=?,updated_at=? WHERE id=? AND state='approved'",
+                    (target, int(time.time()), transfer_id))
+            self._seal_payload(target, "outbound_transfers", transfer_id, storage_path=target)
+        else:
+            target_dir = self.outbound_released / transfer_id; target_dir.mkdir(mode=0o700, exist_ok=True)
+            target = target_dir / "payload"; source = Path(transfer["storage_path"])
+            try:
+                if source.resolve() != target.resolve():
+                    if target.exists():
+                        if source.exists() or not self._full_integrity(transfer, target):
+                            raise ServiceError(409, "ambiguous or invalid approved payload recovery state")
+                    else:
+                        os.replace(str(source), str(target))
+            except Exception as exc:
+                if not target.exists(): shutil.rmtree(target_dir, ignore_errors=True)
+                if isinstance(exc, ServiceError): raise
+                raise ServiceError(503, "could not move approved payload to green release buffer") from exc
             if source.resolve() != target.resolve():
-                if target.exists():
-                    if source.exists() or not self._full_integrity(transfer, target):
-                        raise ServiceError(409, "ambiguous or invalid approved payload recovery state")
-                else:
-                    os.replace(str(source), str(target))
-        except Exception as exc:
-            if not target.exists(): shutil.rmtree(target_dir, ignore_errors=True)
-            if isinstance(exc, ServiceError): raise
-            raise ServiceError(503, "could not move approved payload to green release buffer") from exc
-        if source.resolve() != target.resolve():
-            self.store.execute("UPDATE outbound_transfers SET storage_path=?,updated_at=? WHERE id=? AND state='approved'",
-                               (str(target), int(time.time()), transfer_id))
-            shutil.rmtree(source.parent, ignore_errors=True)
-        self._seal_payload(target, "outbound_transfers", transfer_id)
+                self.store.execute("UPDATE outbound_transfers SET storage_path=?,updated_at=? WHERE id=? AND state='approved'",
+                                   (str(target), int(time.time()), transfer_id))
+                shutil.rmtree(source.parent, ignore_errors=True)
+            self._seal_payload(target, "outbound_transfers", transfer_id)
         self.outbound_transition(transfer_id, "released_to_green", download_expires_at=int(time.time()) + int(policy["download_ttl_hours"]) * 3600)
         return self.get_outbound(transfer_id)
 
@@ -1018,7 +1082,8 @@ class SFSSService:
                                 else "not_declared" if not expected else "mismatch"),
         }
         try:
-            descriptor = os.open(transfer["storage_path"], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            descriptor = os.open(str(self.payload_file(transfer["storage_path"])),
+                                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except OSError as exc:
             raise ServiceError(409, "preview payload is unavailable") from exc
         try:
@@ -1126,13 +1191,14 @@ class SFSSService:
         self.require_storage_capacity(size)
         object_id = str(uuid.uuid4())
         target_dir = self.isolation / object_id
-        target_dir.mkdir(mode=0o700)
+        if not self._s3: target_dir.mkdir(mode=0o700)
         target = target_dir / "payload"
         digest = hashlib.sha256()
         prefix = b""
         written = 0
+        temporary = self.upload_staging / f"tmp-{object_id}"
         try:
-            with target.open("xb") as output:
+            with (temporary if self._s3 else target).open("xb") as output:
                 while written < size:
                     block = stream.read(min(1024 * 1024, size - written))
                     if not block:
@@ -1142,7 +1208,12 @@ class SFSSService:
                     if len(prefix) < 8192:
                         prefix += block[:8192 - len(prefix)]
                     output.write(block)
-            target.chmod(0o600)
+            if self._s3:
+                with temporary.open("rb") as payload_stream:
+                    target = self.payload_store.put(payload_stream, written,
+                                                    "inbound-isolation", self._payload_key(object_id))
+                temporary.unlink(missing_ok=True)
+            if not self._s3: target.chmod(0o600)
             if written != size:
                 raise ServiceError(400, "request body shorter than Content-Length")
             detected = detect_content(prefix)
@@ -1213,9 +1284,11 @@ class SFSSService:
                              object_id=object_id, outcome="ignored",
                              source_zone="isolation", remote_addr="local", details={"state": obj["state"]})
             return
+        path = None; storage = ""
         try:
             obj = self.get_object(object_id)
-            path = Path(obj["storage_path"])
+            storage = obj["storage_path"]
+            path = self.payload_file(storage)
             runtime_errors = self.runtime_acceptance_errors()
             if runtime_errors:
                 details = [{"scanner":"runtime-policy", "status":"error",
@@ -1247,13 +1320,21 @@ class SFSSService:
                                 "detail":"payload changed while scanners were running"})
                 target = "quarantined"
             else:
-                released_dir = self.released / object_id
-                released_dir.mkdir(mode=0o700)
-                released_path = released_dir / "payload"
-                os.replace(str(path), str(released_path))
-                shutil.rmtree(path.parent, ignore_errors=True)
-                self.store.execute("UPDATE objects SET storage_path=? WHERE id=?", (str(released_path), object_id))
-                self._seal_payload(released_path, "objects", object_id)
+                if self._s3:
+                    released_path = self.payload_store.copy(obj["storage_path"], "inbound-released",
+                                                            self._payload_key(object_id))
+                    self.payload_store.delete(obj["storage_path"])
+                    self.store.execute("UPDATE objects SET storage_path=? WHERE id=?",
+                                       (released_path, object_id))
+                    self._seal_payload(released_path, "objects", object_id, storage_path=released_path)
+                else:
+                    released_dir = self.released / object_id
+                    released_dir.mkdir(mode=0o700)
+                    released_path = released_dir / "payload"
+                    os.replace(str(path), str(released_path))
+                    shutil.rmtree(path.parent, ignore_errors=True)
+                    self.store.execute("UPDATE objects SET storage_path=? WHERE id=?", (str(released_path), object_id))
+                    self._seal_payload(released_path, "objects", object_id)
                 target = "released"
             self.transition(object_id, target, details)
             self.store.audit(request_id=f"scan-{object_id}", actor="system", action="scan.complete",
@@ -1282,6 +1363,9 @@ class SFSSService:
                 self.store.audit(request_id=f"scan-{object_id}", actor="system", action="scan.error",
                                  object_id=object_id, outcome=obj["state"],
                                  source_zone="isolation", remote_addr="local", details={"error": type(exc).__name__})
+        finally:
+            if storage.startswith("s3://"):
+                self._discard_spool(path, storage)
 
     def get_object(self, object_id: str) -> Dict:
         self.require_workflow("inbound")
@@ -1308,6 +1392,22 @@ class SFSSService:
     def _payload_integrity(self, record: Dict) -> bool:
         storage_path = record.get("storage_path", "")
         if not storage_path: return False
+        if storage_path.startswith("s3://"):
+            try:
+                stat = self.payload_store.stat(storage_path)
+            except StorageError:
+                return False
+            if stat["size"] != record["size"]: return False
+            if (record.get("integrity_mtime_ns") == stat["mtime_ns"] and
+                    record.get("integrity_ctime_ns") == stat["ctime_ns"]):
+                return True
+            try:
+                self.payload_store.verify_hash(storage_path, record["sha256"])
+            except (StorageError, StorageIntegrityError):
+                return False
+            table = "outbound_transfers" if "classification" in record else "objects"
+            self._seal_payload(None, table, record["id"], storage_path=storage_path)
+            return True
         root = self.settings.data_dir.resolve(); path = Path(storage_path).resolve()
         try: inside = os.path.commonpath((str(root), str(path))) == str(root)
         except ValueError: inside = False
@@ -1324,7 +1424,12 @@ class SFSSService:
         return valid
 
     @staticmethod
-    def _full_integrity(record: Dict, path: Path) -> bool:
+    def _full_integrity(record: Dict, path) -> bool:
+        if str(path).startswith("s3://"):
+            try:
+                from .payload_store import build_payload_store as _bps  # pragma: no cover
+            except Exception:
+                return False
         digest = hashlib.sha256(); size = 0
         try: descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except OSError: return False
@@ -1354,6 +1459,12 @@ class SFSSService:
                   (["outbound_transfers"] if self.workflow_enabled("outbound") else []))
         for table in tables:
             for record in self.store.all(f"SELECT * FROM {table} WHERE storage_path!=''"):
+                if record["storage_path"].startswith("s3://"):
+                    try:
+                        self.payload_store.verify_hash(record["storage_path"], record["sha256"])
+                    except (StorageError, StorageIntegrityError):
+                        stats["invalid"] += 1
+                    continue
                 path = Path(record["storage_path"]).resolve()
                 try: inside = os.path.commonpath((str(data_root), str(path))) == str(data_root)
                 except ValueError: inside = False
@@ -1377,6 +1488,12 @@ class SFSSService:
                     self._seal_payload(path, table, record["id"]); stats["sealed"] += 1
                 else:
                     path.chmod(0o600); stats["isolated"] += 1
+        spool_root = self.upload_staging / "s3-spool"
+        if spool_root.exists():
+            stale = int(time.time()) - 6 * 3600
+            for spooled in spool_root.rglob("*"):
+                if spooled.is_file() and spooled.stat().st_mtime < stale:
+                    spooled.unlink(missing_ok=True)
         stats["stale_parts_removed"] = self.store.execute(
             "DELETE FROM upload_parts WHERE upload_id IN "
             "(SELECT id FROM upload_sessions WHERE state IN ('completed','cancelled','expired'))"
@@ -1395,12 +1512,18 @@ class SFSSService:
             path.chmod(0o600); stats["isolated"] += 1
         return stats
 
-    def _seal_payload(self, path: Path, table: str, object_id: str):
+    def _seal_payload(self, path, table: str, object_id: str, storage_path=None):
         if table not in {"objects", "outbound_transfers"}: raise ValueError("invalid payload table")
-        path.chmod(0o400)
-        stat = path.stat()
+        storage = storage_path or str(path)
+        if storage.startswith("s3://"):
+            stat = self.payload_store.stat(storage)
+            mtime, ctime = stat["mtime_ns"], stat["ctime_ns"]
+        else:
+            Path(path).chmod(0o400)
+            stat = Path(path).stat()
+            mtime, ctime = stat.st_mtime_ns, stat.st_ctime_ns
         self.store.execute(f"UPDATE {table} SET integrity_mtime_ns=?,integrity_ctime_ns=? WHERE id=?",
-                           (stat.st_mtime_ns, stat.st_ctime_ns, object_id))
+                           (mtime, ctime, object_id))
 
     def expire_due(self) -> int:
         if not self.workflow_enabled("inbound"): return 0
@@ -1579,6 +1702,8 @@ class SFSSService:
 
     def _purge_payload(self, storage_path: str):
         if not storage_path: return
+        if storage_path.startswith("s3://"):
+            self.payload_store.delete(storage_path); return
         root = self.settings.data_dir.resolve(); path = Path(storage_path).resolve()
         try: inside = os.path.commonpath((str(root), str(path))) == str(root)
         except ValueError: inside = False

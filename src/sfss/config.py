@@ -213,6 +213,9 @@ class Settings:
     max_staged_bytes_per_user: int = 4 * 1024 * 1024 * 1024
     min_free_bytes: int = 1024 * 1024 * 1024
     allow_local_approval: bool = True
+    # 生产上 S3 端点必须 HTTPS；仅在端点位于部署内网（如捆绑 MinIO 的 s3 网络）
+    # 且运维显式豁免时允许 http。该字段进入配置指纹，豁免即审计。
+    s3_allow_insecure_endpoint: bool = False
     approval_relay_url: str = ""
     approval_relay_ca_file: str = ""
     approval_relay_client_cert: str = ""
@@ -308,6 +311,9 @@ class Settings:
             min_free_bytes=int(os.getenv("SFSS_MIN_FREE_BYTES", str(1024 * 1024 * 1024))),
             allow_local_approval=os.getenv(
                 "SFSS_ALLOW_LOCAL_APPROVAL", "false" if environment == "production" else "true"
+            ).lower() in {"1", "true", "yes"},
+            s3_allow_insecure_endpoint=os.getenv(
+                "SFSS_S3_ALLOW_INSECURE_ENDPOINT", "false"
             ).lower() in {"1", "true", "yes"},
             approval_relay_url=os.getenv("SFSS_APPROVAL_RELAY_URL", ""),
             approval_relay_ca_file=os.getenv("SFSS_APPROVAL_RELAY_CA_FILE", ""),
@@ -427,8 +433,10 @@ class Settings:
                 raise ValueError("S3 storage requires SFSS_S3_ACCESS_KEY_FILE and SFSS_S3_SECRET_FILE")
             if not self.s3_bucket_prefix or not 3 <= len(self.s3_bucket_prefix) <= 40:
                 raise ValueError("SFSS_S3_BUCKET_PREFIX must be 3-40 characters")
-            if self.environment == "production" and not self.s3_endpoint_url.startswith("https://"):
-                raise ValueError("production S3 endpoint must use HTTPS")
+            if self.environment == "production" and not self.s3_endpoint_url.startswith("https://") \
+                    and not self.s3_allow_insecure_endpoint:
+                raise ValueError("production S3 endpoint must use HTTPS, or set "
+                                 "SFSS_S3_ALLOW_INSECURE_ENDPOINT=true for an isolated internal endpoint")
         # SFSS_ZONES 已在 __post_init__ 解析；ZoneSpecError 是 ValueError 子类，
         # 非法清单在构造时即失败关闭。
         if self.auth_backend not in {"local", "ldap"}: raise ValueError("SFSS_AUTH_BACKEND must be local or ldap")

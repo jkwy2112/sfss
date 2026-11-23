@@ -699,6 +699,28 @@ if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
             # Rewrite the existing bind-mounted inode, with all scanners offline.
             path.write_text(replacement)
 
+    def _wait_clamav_responsive(self, prefix, lock):
+        """Wait until clamd answers fast PINGs: compose --wait only proves the
+        healthcheck, but the daemon keeps loading its database afterwards and a
+        production core must not start against a half-warm scanner."""
+        script = ("import os,socket\n"
+                  "s=socket.create_connection((os.environ['SFSS_CLAMAV_HOST'],"
+                  "int(os.environ.get('SFSS_CLAMAV_PORT','3310'))),10)\n"
+                  "s.sendall(b'zPING'+bytes([0]))\n"
+                  "print(s.recv(64))\n")
+        deadline = time.monotonic() + 300
+        consecutive = 0
+        while consecutive < 3:
+            if time.monotonic() > deadline:
+                raise ValueError("ClamAV did not answer fast PINGs within 300s; start core later")
+            try:
+                self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script)
+                consecutive += 1
+            except subprocess.CalledProcessError:
+                consecutive = 0
+            if consecutive < 3:
+                time.sleep(5)
+
     def enable_s3(self, compose_override=None):
         """Switch payload storage to the S3 backend with the full production gate.
 
@@ -715,11 +737,33 @@ if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
         endpoint = self.values.get("SFSS_S3_ENDPOINT_URL", "").strip()
         if not endpoint.startswith(("http://", "https://")):
             raise ValueError("SFSS_S3_ENDPOINT_URL must be http(s)://")
-        key_file = Path(self.values.get("SFSS_S3_ACCESS_KEY_FILE", ""))
-        secret_file = Path(self.values.get("SFSS_S3_SECRET_FILE", ""))
-        for path in (key_file, secret_file):
-            if path.parent != self.secrets or not regular(path).is_file():
-                raise ValueError(f"S3 credential file must exist inside the deployment secrets directory: {path}")
+        if endpoint.startswith("http://") and self.values.get(
+                "SFSS_S3_ALLOW_INSECURE_ENDPOINT", "").lower() not in {"1", "true", "yes"}:
+            raise ValueError("plaintext http:// S3 endpoint requires SFSS_S3_ALLOW_INSECURE_ENDPOINT=true "
+                             "(isolated internal endpoint only; the flag enters the configuration fingerprint)")
+        # answers 采用容器内路径约定（与 manifest-hmac 一致）。secrets 目录按治理规则
+        # 属主 10001 且 0700，宿主侧不可读，因此存在性/模式校验必须在容器内完成。
+        for answer in ("SFSS_S3_ACCESS_KEY_FILE", "SFSS_S3_SECRET_FILE"):
+            name = Path(self.values.get(answer, "")).name
+            if not name:
+                raise ValueError(f"S3 credential file answer is required: {answer}")
+        pinned = json.loads(regular(self.lock_path).read_text())
+        python_image = pinned.get("PYTHON_IMAGE")
+        if not python_image:
+            raise ValueError("base images must be locked first (lock-images/build)")
+        script_s3_creds = (
+            "import os,stat\n"
+            "p='/run/credentials/sfss-inbound'\n"
+            "for name in ('s3-access-key','s3-secret'):\n"
+            "    info=os.lstat(os.path.join(p,name))\n"
+            "    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode)!=0o400:\n"
+            "        raise SystemExit(f'{name} must be a 0400 regular file owned by UID10001')\n"
+            "print('s3 credentials verified')\n")
+        run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
+             "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE",
+             "--security-opt", "no-new-privileges:true",
+             "--mount", f"type=bind,src={self.secrets},dst=/run/credentials/sfss-inbound,ro",
+             python_image, "python", "-c", script_s3_creds])
         lock = self.lock(core=True)
         if "S3_IMAGE" not in lock:
             raise ValueError("run lock-s3 first so the S3 server image is pinned")
@@ -728,16 +772,16 @@ if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
         snapshot.mkdir(parents=True, mode=0o700)
         shutil.copytree(self.config, snapshot / "config")
         script_buckets = (
-            "import os,boto3\\n"
+            "import os,boto3\n"
             "s3=boto3.client('s3',endpoint_url=os.environ['SFSS_S3_ENDPOINT_URL'],"
             "region_name=os.environ.get('SFSS_S3_REGION','us-east-1'),"
             "aws_access_key_id=open(os.environ['SFSS_S3_ACCESS_KEY_FILE']).read().strip(),"
-            "aws_secret_access_key=open(os.environ['SFSS_S3_SECRET_FILE']).read().strip())\\n"
-            "prefix=os.environ.get('SFSS_S3_BUCKET_PREFIX','sfss')\\n"
-            "for c in ('inbound-isolation','inbound-released','outbound-isolation','outbound-released'):\\n"
-            "    try: s3.create_bucket(Bucket=prefix+'-'+c)\\n"
-            "    except s3.exceptions.BucketAlreadyOwnedByYou: pass\\n"
-            "print('functional buckets ready')\\n")
+            "aws_secret_access_key=open(os.environ['SFSS_S3_SECRET_FILE']).read().strip())\n"
+            "prefix=os.environ.get('SFSS_S3_BUCKET_PREFIX','sfss')\n"
+            "for c in ('inbound-isolation','inbound-released','outbound-isolation','outbound-released'):\n"
+            "    try: s3.create_bucket(Bucket=prefix+'-'+c)\n"
+            "    except s3.exceptions.BucketAlreadyOwnedByYou: pass\n"
+            "print('functional buckets ready')\n")
         try:
             run([*prefix, "stop", "core"])
             run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
@@ -746,11 +790,16 @@ if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
                  "--mount", f"type=bind,src={self.state / 's3-data'},dst=/data",
                  lock["PYTHON_IMAGE"], "sh", "-c",
                  "chown 10001:10001 /data && chmod 0700 /data"])
+            # 把 answers 中新增的 SFSS_S3_* 重新渲染进 core.env（fingerprint 只重封既有值）
+            self.render(lock)
             fingerprint = self.fingerprint()
             preflight = self.preflight()
             if preflight.get("status") != "ok" or not preflight.get("production_candidate"):
                 raise ValueError("production preflight did not approve this configuration")
-            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360", "minio"])
+            # preflight 的 finally 会 stop clamav；启用流程显式拉起扫描栈后再预热
+            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360",
+                 "clamav", "updater", "minio"])
+            self._wait_clamav_responsive(prefix, lock)
             self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script_buckets)
             run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--no-deps", "--force-recreate",
                  "--wait", "--wait-timeout", "360", "core"])
@@ -991,7 +1040,7 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
+    parser.add_argument("command", choices=("lock-images", "lock-s3", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
@@ -1003,10 +1052,10 @@ def main():
     parser.add_argument("--offline-images", action="store_true", help="lock existing reviewed registry-digest images without pulling (lock-images only)")
     args = parser.parse_args()
     try:
-        if args.offline_images and args.command != "lock-images":
-            raise ValueError("--offline-images is available only with lock-images")
-        if args.compose_override and args.command not in ("apply-clamav", "update-domain"):
-            raise ValueError("--compose-override is available only with apply-clamav or update-domain")
+        if args.offline_images and args.command not in ("lock-images", "lock-s3"):
+            raise ValueError("--offline-images is available only with lock-images and lock-s3")
+        if args.compose_override and args.command not in ("apply-clamav", "enable-s3", "update-domain"):
+            raise ValueError("--compose-override is available only with apply-clamav, enable-s3 or update-domain")
         if args.command != "update-domain" and any((args.zone, args.domain, args.certificate, args.private_key)):
             raise ValueError("domain options are available only with update-domain")
         deployment = Deployment(args.env)

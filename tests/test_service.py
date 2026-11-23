@@ -180,6 +180,50 @@ class ServiceTest(unittest.TestCase):
             service.cancel_scan(obj["id"], "reader")  # not owner, not admin
         self.assertEqual(404, ctx.exception.status)
 
+    def test_s3_backend_roundtrip_uses_functional_buckets(self):
+        """S3 后端全链路：上传落隔离桶→扫描→放行复制到 released 桶→完整性/下载。"""
+        import io as _io
+        from sfss.payload_store import S3PayloadStore
+
+        class FakeS3:
+            """方法签名与 boto3 S3 client 的 kwargs 调用一致。"""
+            def __init__(self): self.objects = {}
+            def upload_fileobj(self, stream, bucket, key):
+                self.objects[(bucket, key)] = stream.read()
+            def get_object(self, Bucket, Key):
+                return {"Body": _io.BytesIO(self.objects[(Bucket, Key)])}
+            def copy_object(self, Bucket, Key, CopySource):
+                self.objects[(Bucket, Key)] = self.objects[(CopySource["Bucket"], CopySource["Key"])]
+            def delete_object(self, Bucket, Key): self.objects.pop((Bucket, Key), None)
+            def head_object(self, Bucket, Key):
+                data = self.objects[(Bucket, Key)]
+                return {"ContentLength": len(data), "ETag": '"s3-fake-stable-etag"'}
+
+        fake = FakeS3()
+        object.__setattr__(self.settings, "storage_backend", "s3")
+        self.service.payload_store = S3PayloadStore(endpoint_url="http://s3.test",
+                                                    access_key_file="", secret_file="",
+                                                    bucket_prefix="sfss", client=fake)
+        obj = self.upload("s3-roundtrip.txt", b"s3 payload body\n")
+        # InlineJobQueue 同步扫描：upload 返回时对象已完成"隔离桶→放行桶"复制
+        self.assertTrue(obj["storage_path"].startswith("s3://sfss-inbound-released/"),
+                        obj["storage_path"])
+        final = self.service.get_object(obj["id"])
+        self.assertEqual("released", final["state"])
+        self.assertNotIn(("sfss-inbound-isolation", obj["id"] + "/payload"), fake.objects)
+        self.assertIn(("sfss-inbound-released", obj["id"] + "/payload"), fake.objects)
+        self.assertTrue(self.service._payload_integrity(final))
+        spooled = self.service.payload_file(final["storage_path"])
+        self.assertEqual(b"s3 payload body\n", spooled.read_bytes())
+        record = self.service.object_for_download(obj["id"], "alice")
+        self.assertEqual(final["storage_path"], record["storage_path"])
+        # 完整性（ETag 封存一致 → True），下载读取（spool）内容一致
+        self.assertTrue(self.service._payload_integrity(final))
+        spooled = self.service.payload_file(final["storage_path"])
+        self.assertEqual(b"s3 payload body\n", spooled.read_bytes())
+        record = self.service.object_for_download(obj["id"], "alice")
+        self.assertEqual(final["storage_path"], record["storage_path"])
+
     def test_scan_progress_visible_during_scan_is_replaced_by_final_verdicts(self):
         seen = []
         store = self.store
