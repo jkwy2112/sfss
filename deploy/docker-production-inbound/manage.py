@@ -208,6 +208,8 @@ class Deployment:
                           (str(self.state / "tls" / role), "/etc/sfss/tls", True)} for role in ("green", "red", "admin")},
             }
             for name, expected in expected_mounts.items():
+                if name not in effective["services"]:
+                    continue  # profiles 门控的服务（如 minio）未启用时不参与比对
                 actual = {(volume["source"], volume["target"], volume.get("read_only", False))
                           for volume in effective["services"][name].get("volumes", [])}
                 if actual != expected:
@@ -222,8 +224,9 @@ class Deployment:
                 raise ValueError("ClamAV must run clamd directly as UID10001")
             if effective["services"]["updater"].get("entrypoint") != ["python3", "/opt/updater.py"] or effective["services"]["updater"].get("command"):
                 raise ValueError("updater must use the fixed signature updater entrypoint")
-            expected_networks = {"updater":{"updates"}, "core":{"scanner","identity"}, "clamav":{"scanner"}, "blue":{"gateway"},
+            expected_networks = {"updater":{"updates"}, "core":{"scanner","identity","s3"}, "clamav":{"scanner"}, "blue":{"gateway"},
                                  "green":{"gateway"}, "red":{"gateway"}, "admin":{"gateway"}}
+            if "minio" in effective["services"]: expected_networks["minio"] = {"s3"}
             if set(effective["services"]) != set(expected_networks):
                 raise ValueError("effective service inventory differs from reviewed deployment")
             for name, expected_connections in expected_networks.items():
