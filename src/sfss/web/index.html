@@ -371,6 +371,29 @@
           <div class="table-card card"><div class="table-heading"><h3>文件对象控制</h3><span>重扫与过期</span></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>上传人</th><th>类型</th><th>状态</th><th>详情</th><th>大小</th><th>操作</th></tr></thead><tbody id="admin-object-rows"></tbody></table></div></div>
         </section>
 
+        <!-- 存储管理（F5）：后端只读展示 + S3 切换表单；切换需重启生效 -->
+        <section id="page-storage-mgmt" class="page admin-page" hidden>
+          <div class="card info"><h3>当前生效后端</h3><p><strong id="storage-current-backend">本地文件系统</strong></p>
+            <p>本地模式：隔离/放行桶对应数据目录 objects/isolation、objects/released、outbound/isolation、outbound/released-green。S3 模式按功能分桶（见下表），凭据只从受控文件读取，不在任何界面回显密钥。</p></div>
+          <div class="table-card card"><div class="table-heading"><h3>隔离区功能桶</h3><span id="storage-backend-value">—</span></div>
+            <div class="table-wrap"><table><thead><tr><th>桶</th><th>用途</th><th>状态</th></tr></thead><tbody id="storage-bucket-rows"></tbody></table></div>
+            <div class="table-heading"><span>端点：<span id="storage-endpoint-value">—</span> · 桶前缀：<span id="storage-prefix-value">sfss</span> · 区域：<span id="storage-region-value">us-east-1</span></span></div>
+            <div class="table-heading"><span>AK 文件：<span id="storage-keyfile-value">—</span> · Secret 文件：<span id="storage-secretfile-value">—</span></span></div>
+          </div>
+          <form id="storage-form" class="card config-form">
+            <div class="config-title"><div><h3>切换存储后端</h3><p>生产环境保存后需按指纹/预检/重启流程生效；切换不会迁移既有本地文件，切换前请确认已放行数据的处置策略。</p></div>
+              <button class="primary" type="submit">保存存储配置</button></div>
+            <div class="config-fields">
+              <label>后端<select id="storage-backend" required><option value="local">本地文件系统</option><option value="s3">S3 对象存储</option></select></label>
+              <label>S3 端点 URL<input id="storage-endpoint" placeholder="https://s3.internal:9000"></label>
+              <label>桶前缀<input id="storage-prefix" placeholder="sfss"></label>
+              <label>区域<input id="storage-region" placeholder="us-east-1"></label>
+              <label>Access Key 文件路径<input id="storage-keyfile" placeholder="/run/credentials/sfss/s3-access-key"></label>
+              <label>Secret 文件路径<input id="storage-secretfile" placeholder="/run/credentials/sfss/s3-secret"></label>
+            </div>
+          </form>
+        </section>
+
         <!-- 活动会话 -->
         <section id="page-governance-sessions" class="page admin-page" hidden>
           <div class="table-card card"><div class="table-heading"><div><h3>活动人工会话</h3><span id="session-policy-summary">只显示仍在绝对与空闲有效期内的会话，不显示令牌或摘要</span></div><button id="revoke-all-sessions" class="secondary danger" type="button">紧急撤销全部人工会话</button></div><div class="table-wrap"><table><thead><tr><th>用户</th><th>认证后端</th><th>绑定区域</th><th>创建时间</th><th>最近活动</th><th>绝对到期</th><th>操作</th></tr></thead><tbody id="admin-session-rows"></tbody></table></div></div>
