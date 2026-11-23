@@ -12,10 +12,12 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import threading
 import time
+from contextlib import closing
 from typing import Dict, List
 
-from .zones import CAPABILITIES, KINDS, ZONE_ID_PATTERN, ZoneRegistry, parse_zones
+from .zones import CAPABILITIES, KINDS, ZONE_ID_PATTERN, ZoneRegistry, ZoneSpecError, parse_zones
 
 CN_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
@@ -96,36 +98,48 @@ def delete_container(store, name: str) -> None:
 # 托管区域
 # ---------------------------------------------------------------------------
 
-def rebuild_registry(store, settings) -> ZoneRegistry:
-    """从 managed_zones 重建注册表；管理区保留 SFSS_ZONES 定义。
-
-    无托管数据区时，从 SFSS_ZONES 重新解析（而非返回当前 registry——
-    当前值可能已被上一轮 CRUD 污染）。
-    """
-    rows = store.all("SELECT * FROM managed_zones WHERE enabled=1 ORDER BY id")
-    data_zones = [r for r in rows if r["kind"] == "data"]
-    # 无托管数据区：始终从 SFSS_ZONES 原始清单重建
+def _effective_registry(db, settings) -> ZoneRegistry:
     original = parse_zones(settings.zones_spec)
+    rows = db.execute("SELECT * FROM managed_zones ORDER BY id").fetchall()
+    data_zones = [r for r in rows if r["kind"] == "data"]
+    for row in rows:
+        if row["kind"] == "management" and (
+                row["id"] not in original.management_ids or not row["enabled"]):
+            raise ZoneSpecError("管理入口由部署清单定义，不能新增或停用")
     if not data_zones:
-        object.__setattr__(settings, "zone_registry", original)
         return original
     parts = []
     for r in data_zones:
-        caps = json.loads(r["capabilities"]) if r["capabilities"] else []
-        parts.append(f"{r['id']}:data:{'+'.join(caps)}" if caps else f"{r['id']}:data:inbound_upload")
+        if r["enabled"]:
+            parts.append(f"{r['id']}:data:{'+'.join(json.loads(r['capabilities']))}")
+    if not parts:
+        raise ZoneSpecError("至少保留一个启用的托管数据区；删除全部托管数据区后才恢复部署清单")
     for zone in original.zones:
         if zone.kind == "management":
             parts.append(f"{zone.id}:management")
-    if not any(":management" in p for p in parts):
-        object.__setattr__(settings, "zone_registry", original)
-        return original
-    try:
-        registry = parse_zones(",".join(parts))
-    except Exception:
-        object.__setattr__(settings, "zone_registry", original)
-        return original
+    return parse_zones(",".join(parts))
+
+
+def rebuild_registry(store, settings) -> ZoneRegistry:
+    with closing(store.connect()) as db:
+        registry = _effective_registry(db, settings)
     object.__setattr__(settings, "zone_registry", registry)
     return registry
+
+
+_registry_write_lock = threading.Lock()
+
+
+def _change_zone(store, settings, sql, args):
+    # Serialize commit + publication so a slower writer cannot publish an older snapshot.
+    with _registry_write_lock:
+        with closing(store.connect()) as db, db:
+            db.execute(sql, args)
+            try:
+                registry = _effective_registry(db, settings)
+            except ZoneSpecError as exc:
+                raise ManagerError(400, str(exc)) from exc
+        object.__setattr__(settings, "zone_registry", registry)
 
 
 def list_zones(store) -> List[Dict]:
@@ -138,6 +152,12 @@ def list_zones(store) -> List[Dict]:
         zone["capabilities"] = json.loads(zone.get("capabilities") or "[]")
         result.append(zone)
     return result
+
+
+def zone_inventory(store, settings):
+    with _registry_write_lock:
+        return {"zones": list_zones(store),
+                "effective_zones": settings.zone_registry.as_public_list()}
 
 
 def create_zone(store, settings, data: Dict, actor: str) -> Dict:
@@ -173,9 +193,8 @@ def create_zone(store, settings, data: Dict, actor: str) -> Dict:
     if store.one("SELECT id FROM managed_zones WHERE id=?", (zone_id,)):
         raise ManagerError(409, f"区域 {zone_id} 已存在")
     now = _now()
-    store.transaction([("INSERT INTO managed_zones(id,display_name,kind,capabilities,gateway_cn,container_name,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)",
-                        (zone_id, display_name, kind, json.dumps(caps), gateway_cn, container_name, now, now))])
-    rebuild_registry(store, settings)
+    _change_zone(store, settings, "INSERT INTO managed_zones(id,display_name,kind,capabilities,gateway_cn,container_name,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)",
+                 (zone_id, display_name, kind, json.dumps(caps), gateway_cn, container_name, now, now))
     return next(z for z in list_zones(store) if z["id"] == zone_id)
 
 
@@ -215,8 +234,7 @@ def update_zone(store, settings, zone_id: str, data: Dict, actor: str) -> Dict:
     fields.append("updated_at=?")
     args.append(_now())
     args.append(zone_id)
-    store.transaction([(f"UPDATE managed_zones SET {','.join(fields)} WHERE id=?", tuple(args))])
-    rebuild_registry(store, settings)
+    _change_zone(store, settings, f"UPDATE managed_zones SET {','.join(fields)} WHERE id=?", tuple(args))
     return next(z for z in list_zones(store) if z["id"] == zone_id)
 
 
@@ -227,8 +245,7 @@ def delete_zone(store, settings, zone_id: str) -> None:
                        (zone_id, zone_id))
     if policy:
         raise ManagerError(409, f"区域 {zone_id} 被策略 #{policy['id']} 引用，先禁用或删除相关策略")
-    store.transaction([("DELETE FROM managed_zones WHERE id=?", (zone_id,))])
-    rebuild_registry(store, settings)
+    _change_zone(store, settings, "DELETE FROM managed_zones WHERE id=?", (zone_id,))
 
 
 # ---------------------------------------------------------------------------

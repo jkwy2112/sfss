@@ -14,7 +14,7 @@ from sfss.auth import LocalAuthenticator, ServiceTokens
 from sfss.approvals import relay_signature
 from sfss.config import Settings
 from sfss.db import Store
-from sfss.jobs import InlineJobQueue, JobQueue
+from sfss.jobs import InlineJobQueue, JobQueue, ThreadJobQueue
 from sfss.scanners import MockScanner, ScanResult, Scanner, YaraScanner
 from sfss.server import create_runtime, validate_bind_host, validate_listener
 from sfss.service import SFSSService, ServiceError
@@ -128,6 +128,72 @@ class ServiceTest(unittest.TestCase):
     def test_malware_is_rejected(self):
         obj = self.upload("eicar.txt", b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE")
         self.assertEqual("rejected", obj["state"])
+
+    def test_user_can_cancel_running_scan_and_rescan_revives_job(self):
+        release = threading.Event()
+        started = threading.Event()
+        store = self.store
+
+        class BlockingScanner(Scanner):
+            name = "blocking"
+            def scan(self, path):
+                started.set()
+                release.wait(10)
+                return ScanResult(self.name, "clean", "slow scanner finished")
+
+        service = SFSSService(self.settings, store, [BlockingScanner()], ThreadJobQueue(workers=1))
+        obj = service.upload("cancel-me.txt", io.BytesIO(b"cancel flow\n"), len(b"cancel flow\n"), "alice")
+        self.assertTrue(started.wait(5))
+        self.assertEqual("scanning", service.get_object(obj["id"])["state"])
+        service.cancel_scan(obj["id"], "alice")
+        # ThreadJobQueue 持久行不存在：取消完全靠记录上的协作取消标记
+        self.assertIsNone(store.one("SELECT state FROM scan_jobs WHERE kind='scan_object' AND object_id=?", (obj["id"],)))
+        self.assertEqual(1, service.get_object(obj["id"])["cancel_requested"])
+        release.set()
+        deadline = __import__("time").monotonic() + 10
+        while service.get_object(obj["id"])["state"] == "scanning" and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.05)
+        obj = service.get_object(obj["id"])
+        self.assertEqual("quarantined", obj["state"])
+        self.assertIn("user-cancel", obj["scan_detail"])
+        # Rescan after cancel resets the flag and runs a fresh attempt.
+        service.rescan(obj["id"])
+        deadline = __import__("time").monotonic() + 10
+        while service.get_object(obj["id"])["state"] != "released" and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.05)
+        obj = service.get_object(obj["id"])
+        self.assertEqual("released", obj["state"])
+        self.assertEqual(0, obj["cancel_requested"])
+        __import__("time").sleep(0.3)  # let the worker thread finish its audit write
+        deadline = __import__("time").monotonic() + 10
+        while service.get_object(obj["id"])["state"] != "released" and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.05)
+        self.assertEqual("released", service.get_object(obj["id"])["state"])
+
+    def test_cancel_requires_ownership_or_admin_and_active_job(self):
+        service = SFSSService(self.settings, self.store, [MockScanner()], InlineJobQueue())
+        obj = self.upload("no-job.txt", b"plain\n")
+        with self.assertRaises(ServiceError) as ctx:
+            service.cancel_scan(obj["id"], "alice")  # scan already finished: nothing to cancel
+        self.assertEqual(409, ctx.exception.status)
+        with self.assertRaises(ServiceError) as ctx:
+            service.cancel_scan(obj["id"], "reader")  # not owner, not admin
+        self.assertEqual(404, ctx.exception.status)
+
+    def test_scan_progress_visible_during_scan_is_replaced_by_final_verdicts(self):
+        seen = []
+        store = self.store
+        class Observer(MockScanner):
+            def scan(self, path):
+                row = store.one("SELECT scan_detail FROM objects WHERE storage_path=? AND state='scanning'", (str(path),))
+                seen.extend(json.loads(row["scan_detail"]))
+                return super().scan(path)
+        self.service.scanners = [MockScanner(), Observer()]
+        obj = self.upload("progress.txt", b"progress test\n")
+        self.assertEqual([(1, 2, "running")], [(r["completed"], r["total"], r["status"]) for r in seen])
+        obj = self.service.get_object(obj["id"])
+        self.assertEqual("released", obj["state"])
+        self.assertEqual(["clean", "clean"], [r["status"] for r in json.loads(obj["scan_detail"])])
 
     def test_scanner_error_fails_closed(self):
         service = SFSSService(self.settings, self.store, [ErrorScanner()], InlineJobQueue())

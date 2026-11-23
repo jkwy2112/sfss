@@ -29,7 +29,7 @@ from .zone_manager import (ManagerError,
                            create_zone, delete_container, delete_policy,
                            delete_wecom_workflow, delete_zone,
                            list_containers, list_policies, list_wecom_workflows,
-                           list_zones, rebuild_registry,
+                           zone_inventory, rebuild_registry,
                            update_container, update_policy,
                            update_wecom_workflow, update_zone)
 from .ldap_sync import (LdapSyncError, ldap_sync_document, run_ldap_sync,
@@ -128,7 +128,7 @@ def public_object(obj):
     return {key: obj[key] for key in (
         "id", "uploader", "filename", "size", "sha256", "media_type",
         "type_known", "type_conflict", "state", "created_at", "updated_at", "expires_at",
-        "scan_detail",
+        "scan_detail", "cancel_requested",
     )}
 
 
@@ -136,7 +136,7 @@ def public_outbound(obj):
     keys = ("id", "uploader", "filename", "size", "sha256", "media_type",
             "type_known", "type_conflict", "classification", "state", "scan_detail",
             "approval_provider", "approval_id", "approval_actor", "approval_comment", "created_at",
-            "updated_at", "approval_expires_at", "download_expires_at", "purpose")
+            "updated_at", "approval_expires_at", "download_expires_at", "purpose", "cancel_requested")
     return {key: obj.get(key) for key in keys}
 
 
@@ -163,7 +163,7 @@ def build_authenticator(settings: Settings, store=None):
             tokens, local_credentials(settings.local_credentials), store,
             settings.session_ttl_seconds, settings.session_idle_seconds,
             settings.max_sessions_per_user,
-            allowed_zones=settings.zone_registry.session_ids,
+            allowed_zones=lambda: settings.zone_registry.session_ids,
         )
     if settings.auth_backend == "ldap":
         return LDAPAuthenticator(
@@ -179,6 +179,7 @@ def build_authenticator(settings: Settings, store=None):
             settings.bootstrap_admins,
             settings.ldap_fallback_admin,
             local_credentials(settings.local_credentials) if settings.ldap_fallback_admin else None,
+            allowed_zones=lambda: settings.zone_registry.session_ids,
         )
     raise ValueError("SFSS_AUTH_BACKEND must be local or ldap")
 
@@ -985,7 +986,7 @@ def make_handler(service: SFSSService, authenticator):
 
             if path[:3] == ["v1", "admin", "managed-zones"]:
                 if method == "GET" and len(path) == 3:
-                    return self.respond(200, {"zones": handle_manager_call(list_zones, service.store)})
+                    return self.respond(200, handle_manager_call(zone_inventory, service.store, service.settings))
                 if method == "POST" and len(path) == 3:
                     data = self.read_json()
                     zone = handle_manager_call(create_zone, service.store, service.settings, data, actor)
@@ -1641,6 +1642,12 @@ def make_handler(service: SFSSService, authenticator):
                 self._body_consumed = True
                 return self.respond(202, public_object(obj), {"Location": f"/v1/objects/{obj['id']}"})
 
+            if method == "POST" and len(path) == 4 and path[:2] == ["v1", "objects"] and path[3] == "cancel-scan":
+                service.cancel_scan(path[2], actor)
+                obj = service.get_object(path[2])
+                self.audit(actor, "scan.cancelled", "success", object_id=path[2])
+                return self.respond(200, public_object(obj))
+
             if method == "GET" and len(path) == 3 and path[:2] == ["v1", "objects"]:
                 obj = service.get_object(path[2])
                 if obj["uploader"] != actor and not service.store.is_global_admin(actor):
@@ -1660,6 +1667,12 @@ def make_handler(service: SFSSService, authenticator):
                 self.audit(actor, "object.download", "success", path[2],
                            {"sha256": obj["sha256"], "size": obj["size"], "range": self.headers.get("Range")})
                 return
+
+            if method == "POST" and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "cancel-scan":
+                service.cancel_scan(path[2], actor)
+                transfer = service.get_outbound(path[2])
+                self.audit(actor, "scan.cancelled", "success", object_id=path[2])
+                return self.respond(200, public_outbound(transfer))
 
             if method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"]:
                 transfer_id = path[2]
@@ -1940,6 +1953,7 @@ def create_runtime(settings: Settings):
     settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     settings.data_dir.chmod(0o700)
     store = Store(settings.data_dir / "sfss.db")
+    rebuild_registry(store, settings)
     _validate_deployment_database_scope(settings, store)
     if settings.environment == "production" and legacy_ldap_secret_present(store):
         raise ValueError(

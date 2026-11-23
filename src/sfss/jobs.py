@@ -78,10 +78,16 @@ class SQLiteJobQueue(JobQueue):
         if kind not in self.allowed_kinds or len(args) != 1 or not isinstance(args[0], str):
             raise ValueError("unsupported durable scan job")
         now = int(time.time())
-        self.store.execute(
+        inserted = self.store.execute(
             "INSERT OR IGNORE INTO scan_jobs(kind,object_id,state,attempts,available_at,created_at,updated_at) "
             "VALUES(?,?,'queued',0,?,?,?)", (kind, args[0], now, now, now),
         )
+        if not inserted:
+            # The active unique index covers 'cancelled': resubmitting after a
+            # user cancel revives that row instead of dropping the request.
+            self.store.execute(
+                "UPDATE scan_jobs SET state='queued',attempts=0,available_at=?,updated_at=?,last_error='' "
+                "WHERE kind=? AND object_id=? AND state='cancelled'", (now, now, kind, args[0]))
         with self._condition: self._condition.notify()
 
     def _claim(self):

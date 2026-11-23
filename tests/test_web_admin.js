@@ -47,3 +47,14 @@ assert.match(elements.get('#config-clam-max-files-current').textContent,/10000.*
 context.configureClamavLimit({clamav_policy_available:false});
 assert.equal(elements.get('#config-clam-max-files').disabled,true);
 console.log('Admin UI: current vs pending ClamAV file limit and restart guidance OK');
+
+const nav={state:{rolePermissions:{admin_pages:[],can_transfer:1,capabilities:['inbound_upload','inbound_download']}},
+  currentZone:'green',zoneCatalog:[{id:'green',capabilities:['inbound_upload']},{id:'red',capabilities:['inbound_download']}],
+  ADMIN_PAGES:new Set(['zone-mgmt']),inboundAvailable:()=>true,outboundAvailable:()=>false};
+vm.runInNewContext(code.slice(code.indexOf('function transferAllowed('),code.indexOf('function refreshNav(')),nav);
+const pages=['dashboard','zones','zone-mgmt','transfer-upload','transfer-submit','transfer-download'];
+assert.deepEqual(pages.filter(nav.pageVisible),['transfer-upload']);
+nav.currentZone='red';
+assert.deepEqual(pages.filter(nav.pageVisible),['transfer-download']);
+nav.state.rolePermissions={admin_pages:['*'],can_transfer:0};
+assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']);

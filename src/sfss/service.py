@@ -41,6 +41,10 @@ OUTBOUND_TRANSITIONS = {
 }
 
 
+class ScanCancelled(RuntimeError):
+    """Cooperative cancel signal raised between scanner stages."""
+
+
 class ServiceError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -613,7 +617,7 @@ class SFSSService:
         self.require_workflow("outbound")
         current = self.get_outbound(transfer_id)
         if target not in OUTBOUND_TRANSITIONS[current["state"]]: raise RuntimeError(f"invalid outbound transition {current['state']} -> {target}")
-        assignments = ["state=?", "updated_at=?"] + [f"{key}=?" for key in fields]
+        assignments = ["state=?", "updated_at=?", "cancel_requested=0"] + [f"{key}=?" for key in fields]
         values = [target, int(time.time())] + list(fields.values()) + [transfer_id, current["state"]]
         audit_details = {"from":current["state"], "to":target}
         for key in ("classification", "approval_id", "approval_actor", "approval_comment",
@@ -681,6 +685,88 @@ class SFSSService:
         self.queue.submit(self.scan_outbound, transfer_id)
         return self.get_outbound(transfer_id)
 
+    def _run_scanners(self, path, record_id, *, outbound=False):
+        table = "outbound_transfers" if outbound else "objects"
+        scanners = tuple(self.scanners)
+        results = []
+        def progress(stage):
+            marker = {"scanner": stage, "status": "running", "completed": len(results),
+                      "total": len(scanners), "started_at": int(time.time()),
+                      "cancellable": stage not in ("finalizing",)}
+            if not self.store.execute(
+                f"UPDATE {table} SET scan_detail=? WHERE id=? AND state='scanning'",
+                (json.dumps([marker]), record_id),
+            ):
+                raise RuntimeError("record is no longer scanning")
+        def raise_if_cancelled(stage):
+            row = self.store.one(f"SELECT cancel_requested AS flag FROM {table} WHERE id=?", (record_id,))
+            if row and row["flag"]:
+                raise ScanCancelled(f"{stage} aborted: scan cancelled by owner")
+        for scanner in scanners:
+            raise_if_cancelled(scanner.name)
+            progress(scanner.name)
+            results.append(scanner.scan(path))
+            raise_if_cancelled(scanner.name)
+        raise_if_cancelled("finalizing")
+        progress("finalizing")
+        return results
+
+    CANCEL_DETAIL = [{"scanner": "user-cancel", "status": "error",
+                      "detail": "扫描已被用户取消；可联系管理员重新扫描"}]
+
+    def cancel_scan(self, record_id: str, actor: str):
+        """Owner (or platform admin) stops a queued or running scan.
+
+        pending_scan: the record parks in quarantined immediately; a durable
+        queue row is cancelled so no worker claims it later.
+        scanning: a cooperative flag is raised; _run_scanners aborts at the
+        next stage boundary and the pipeline parks the record in quarantined.
+        The in-flight scanner pass is not killed and its verdict is discarded.
+        """
+        self._require_active_user(actor)
+        record = self.store.one("SELECT uploader,state FROM objects WHERE id=?", (record_id,))
+        outbound = False
+        if not record:
+            record = self.store.one("SELECT uploader,state FROM outbound_transfers WHERE id=?", (record_id,))
+            outbound = bool(record)
+        if not record:
+            raise ServiceError(404, "object not found")
+        if not (self.store.is_global_admin(actor) or record["uploader"] == actor):
+            raise ServiceError(404, "object not found")
+        table = "outbound_transfers" if outbound else "objects"
+        state = record["state"]
+        if state == "pending_scan":
+            updated = self.store.execute(
+                f"UPDATE {table} SET state='quarantined',updated_at=?,scan_detail=? "
+                "WHERE id=? AND state='pending_scan'",
+                (int(time.time()), json.dumps(self.CANCEL_DETAIL, sort_keys=True), record_id))
+        elif state == "scanning":
+            updated = self.store.execute(
+                f"UPDATE {table} SET cancel_requested=1,updated_at=? WHERE id=? AND state='scanning'",
+                (int(time.time()), record_id))
+        else:
+            raise ServiceError(409, "没有可取消的扫描任务（可能已在其他流程或已结束）")
+        if not updated:
+            raise ServiceError(409, "状态已变化，请刷新后重试")
+        kind = "scan_outbound" if outbound else "scan_object"
+        try:
+            self.store.execute_audited(
+                "UPDATE scan_jobs SET state='cancelled',updated_at=? "
+                "WHERE kind=? AND object_id=? AND state IN ('queued','running')",
+                (int(time.time()), kind, record_id),
+                error="scan job changed concurrently",
+                audit={"request_id": f"scan-cancel-{record_id}", "actor": actor,
+                       "action": "scan.cancelled", "object_id": record_id,
+                       "outcome": "success", "source_zone": "isolation", "remote_addr": "local",
+                       "details": {"state": state, "kind": kind}})
+        except RuntimeError:
+            pass  # thread/inline queues keep no durable job rows
+        self.store.audit(request_id=f"scan-cancel-{record_id}", actor=actor,
+                         action="scan.cancelled", object_id=record_id,
+                         outcome="success", source_zone="isolation", remote_addr="local",
+                         details={"state": state, "kind": kind})
+        return self.get_outbound(record_id) if outbound else self.get_object(record_id)
+
     def scan_outbound(self, transfer_id: str):
         try:
             self.outbound_transition(transfer_id, "scanning")
@@ -702,7 +788,7 @@ class SFSSService:
                 details = [{"scanner":"integrity","status":"error","detail":"payload changed after upload"}]
                 self.outbound_transition(transfer_id, "quarantined", scan_detail=json.dumps(details, sort_keys=True))
                 self.audit_outbound_scan(transfer, "quarantined", details); return
-            results = [scanner.scan(path) for scanner in self.scanners]
+            results = self._run_scanners(path, transfer_id, outbound=True)
             details = [{"scanner": r.scanner, "status": r.status, "detail": r.detail} for r in results]
             if transfer["type_conflict"]:
                 details.append({"scanner":"type-policy", "status":"error", "detail":"filename extension conflicts with detected content type"})
@@ -732,6 +818,18 @@ class SFSSService:
             self.outbound_transition(transfer_id, "pending_approval", approval_id=approval_id,
                                      approval_expires_at=int(time.time()) + int(policy["approval_timeout_hours"]) * 3600)
             self.audit_outbound_scan(transfer, "pending_approval", details)
+        except ScanCancelled:
+            try:
+                current = self.get_outbound(transfer_id)
+                if current["state"] == "scanning":
+                    self.outbound_transition(transfer_id, "quarantined",
+                                             scan_detail=json.dumps(self.CANCEL_DETAIL, sort_keys=True))
+            finally:
+                current = self.get_outbound(transfer_id)
+                self.store.audit(request_id=f"outbound-scan-{transfer_id}", actor="system",
+                  action="scan.cancelled", object_id=transfer_id, outcome=current["state"],
+                  source_zone="isolation", remote_addr="local", details={"results": self.CANCEL_DETAIL})
+            return
         except Exception as exc:
             try:
                 current = self.get_outbound(transfer_id)
@@ -1097,7 +1195,7 @@ class SFSSService:
         audit_details = {"from":current["state"], "to":target}
         if scan_detail is not None: audit_details["scan_detail"] = scan_detail
         self.store.execute_audited(
-            "UPDATE objects SET state=?,updated_at=?,scan_detail=? WHERE id=? AND state=?",
+            "UPDATE objects SET state=?,updated_at=?,cancel_requested=0,scan_detail=? WHERE id=? AND state=?",
             (target, int(time.time()), detail, object_id, current["state"]),
             error="concurrent object state transition rejected",
             audit={"request_id":f"state-{object_id}-{target}", "actor":"system",
@@ -1134,7 +1232,7 @@ class SFSSService:
                                  object_id=object_id, outcome="quarantined",
                                  source_zone="isolation", remote_addr="local", details={"results":details})
                 return
-            results = [scanner.scan(path) for scanner in self.scanners]
+            results = self._run_scanners(path, object_id)
             details = [{"scanner": r.scanner, "status": r.status, "detail": r.detail} for r in results]
             if not obj["type_known"]:
                 details.append({"scanner":"type-policy", "status":"error", "detail":"unknown file content type"})
@@ -1161,6 +1259,18 @@ class SFSSService:
             self.store.audit(request_id=f"scan-{object_id}", actor="system", action="scan.complete",
                              object_id=object_id, outcome=target,
                              source_zone="isolation", remote_addr="local", details={"results": details})
+        except ScanCancelled:
+            try:
+                current = self.get_object(object_id)
+                if current["state"] == "scanning":
+                    self.transition(object_id, "quarantined", self.CANCEL_DETAIL)
+            finally:
+                current = self.get_object(object_id)
+                self.store.audit(request_id=f"scan-{object_id}", actor="system", action="scan.cancelled",
+                                 object_id=object_id, outcome=current["state"],
+                                 source_zone="isolation", remote_addr="local",
+                                 details={"results": self.CANCEL_DETAIL})
+            return
         except Exception as exc:
             # Any pipeline exception is fail-closed. A scanning object remains inaccessible.
             try:

@@ -164,6 +164,9 @@ tbody tr:hover { background: var(--tbl-hover) }
 .status-enabled { color: var(--xt-success-text); font-weight: 700 }
 .status-disabled { color: var(--xt-error-text); font-weight: 700 }
 .scan-reason { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 32rem; margin: .45rem 0; font-size: 13px }
+.scan-details-cell { min-width: 8em; color: var(--xt-text-muted) }
+.active-scan { white-space: normal }
+.active-scan progress { display: block; width: 100%; margin-top: 4px; accent-color: var(--xt-info) }
 
 /* ---------- 区域语义（映射 XTUI 语义令牌；深底面板用恒定色） ---------- */
 .zone { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px;

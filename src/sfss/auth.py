@@ -133,7 +133,12 @@ class PersistentSessions:
         if auth_backend not in {"local", "ldap"}: raise ValueError("invalid session authentication backend")
         self.auth_backend = auth_backend
         # 会话可绑定入口：默认保持既有集合；部署时传入区域注册表的 session_ids。
-        self.allowed_zones = frozenset(allowed_zones) if allowed_zones else HUMAN_SESSION_ZONES
+        self._allowed_zones = (allowed_zones if callable(allowed_zones) else
+                               frozenset(HUMAN_SESSION_ZONES if allowed_zones is None else allowed_zones))
+
+    @property
+    def allowed_zones(self):
+        return self._allowed_zones() if callable(self._allowed_zones) else self._allowed_zones
 
     @staticmethod
     def token_hash(token: str) -> str:

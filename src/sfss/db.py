@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 9
+    SCHEMA_VERSION = 10
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -101,6 +101,7 @@ class Store:
               expires_at INTEGER NOT NULL,
               integrity_mtime_ns INTEGER,
               integrity_ctime_ns INTEGER,
+              cancel_requested INTEGER NOT NULL DEFAULT 0,
               scan_detail TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -222,6 +223,7 @@ class Store:
                ,integrity_mtime_ns INTEGER
                ,integrity_ctime_ns INTEGER
                ,purpose TEXT NOT NULL DEFAULT ''
+               ,cancel_requested INTEGER NOT NULL DEFAULT 0
              );
             CREATE TABLE IF NOT EXISTS upload_sessions (
               id TEXT PRIMARY KEY,
@@ -261,7 +263,7 @@ class Store:
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               kind TEXT NOT NULL CHECK(kind IN ('scan_object','scan_outbound')),
               object_id TEXT NOT NULL,
-              state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed')),
+              state TEXT NOT NULL CHECK(state IN ('queued','running','cancelled','completed','failed')),
               attempts INTEGER NOT NULL DEFAULT 0,
               available_at INTEGER NOT NULL,
               lease_until INTEGER,
@@ -271,7 +273,7 @@ class Store:
               last_error TEXT NOT NULL DEFAULT ''
             );
             CREATE UNIQUE INDEX IF NOT EXISTS scan_jobs_active_idx
-              ON scan_jobs(kind,object_id) WHERE state IN ('queued','running');
+              ON scan_jobs(kind,object_id) WHERE state IN ('queued','running','cancelled');
             CREATE INDEX IF NOT EXISTS scan_jobs_claim_idx ON scan_jobs(state,available_at,lease_until,id);
             CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_events
             BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
@@ -359,9 +361,20 @@ class Store:
                     db.execute(f"ALTER TABLE objects ADD COLUMN {column} INTEGER")
                 if column not in outbound_columns:
                     db.execute(f"ALTER TABLE outbound_transfers ADD COLUMN {column} INTEGER")
+            # v10：用户自行停止扫描的协作取消标记（扫描管线在每个阶段边界检查）
+            for column in ("cancel_requested",):
+                if column not in object_columns:
+                    db.execute(f"ALTER TABLE objects ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+                if column not in outbound_columns:
+                    db.execute(f"ALTER TABLE outbound_transfers ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
             scan_job_columns = {row[1] for row in db.execute("PRAGMA table_info(scan_jobs)")}
             if "lease_owner" not in scan_job_columns:
                 db.execute("ALTER TABLE scan_jobs ADD COLUMN lease_owner TEXT")
+            # v9 → v10：scan_jobs 新增 cancelled 状态；重建活跃唯一索引覆盖 cancelled，
+            # 使已取消的扫描任务不可被重复提交或认领（幂等：索引名不变）。
+            db.execute("DROP INDEX IF EXISTS scan_jobs_active_idx")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS scan_jobs_active_idx"
+                       " ON scan_jobs(kind,object_id) WHERE state IN ('queued','running','cancelled')")
             session_columns = {row[1] for row in db.execute("PRAGMA table_info(upload_sessions)")}
             if "purpose" not in session_columns:
                 db.execute("ALTER TABLE upload_sessions ADD COLUMN purpose TEXT NOT NULL DEFAULT ''")

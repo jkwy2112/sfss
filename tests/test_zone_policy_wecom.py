@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from email.message import Message
 from pathlib import Path
+from dataclasses import replace
 from types import MethodType
 
 from sfss.auth import LocalAuthenticator
@@ -12,7 +13,7 @@ from sfss.config import Settings
 from sfss.db import Store
 from sfss.jobs import InlineJobQueue
 from sfss.scanners import MockScanner
-from sfss.server import make_handler
+from sfss.server import build_authenticator, create_runtime, make_handler
 from sfss.service import SFSSService
 
 
@@ -116,6 +117,7 @@ class ZoneCRUDTest(ZonePolicyWecomTestBase):
 
     def test_zone_lifecycle_rebuilds_registry(self):
         admin = self.admin_headers()
+        auth = build_authenticator(self.settings, self.store)
         # 创建
         body, headers = self.json_body({"id": "lab", "display_name": "实验室", "kind": "data",
                                         "capabilities": ["inbound_upload", "inbound_download"],
@@ -125,6 +127,20 @@ class ZoneCRUDTest(ZonePolicyWecomTestBase):
         # 注册表已重建
         self.assertIn("lab", self.settings.zone_registry.ids)
         self.assertIn("lab", self.settings.zone_registry.zones_with("inbound_upload"))
+        entrance = {"X-SFSS-Zone": "lab", "X-SFSS-Gateway-Role": "lab"}
+        token = auth.login("admin", "admin123", "lab")
+        self.assertEqual("admin", auth.authenticate({**entrance, "Authorization": "Bearer " + token}).username)
+        restarted = create_runtime(replace(self.settings))
+        self.assertEqual(self.settings.zone_registry.ids, restarted.settings.zone_registry.ids)
+        after_restart = build_authenticator(restarted.settings, restarted.store)
+        self.assertTrue(after_restart.login("admin", "admin123", "lab"))
+
+        # A rejected edit must change neither SQLite nor live permissions.
+        body, headers = self.json_body({"enabled": False})
+        status, _ = self.request("PUT", "/v1/admin/managed-zones/lab", body, {**admin, **headers})
+        self.assertEqual(400, status)
+        self.assertEqual(1, self.store.one("SELECT enabled FROM managed_zones WHERE id='lab'")["enabled"])
+        self.assertIn("lab", auth.sessions.allowed_zones)
 
         # 列表
         status, payload = self.request("GET", "/v1/admin/managed-zones", headers=admin)
@@ -141,6 +157,7 @@ class ZoneCRUDTest(ZonePolicyWecomTestBase):
         status, _ = self.request("DELETE", "/v1/admin/managed-zones/lab", headers=admin)
         self.assertEqual(204, status)
         self.assertNotIn("lab", self.settings.zone_registry.ids)
+        self.assertNotIn("lab", auth.sessions.allowed_zones)
 
     def test_zone_delete_blocked_by_policy(self):
         admin = self.admin_headers()
