@@ -162,9 +162,29 @@ def verify_data(data_dir: Path):
         if mode & 0o077:
             raise OperationError(f"SFSS data entry permissions grant group or other access: {path}")
     store = Store(root / "sfss.db", read_only=True)
+    # S3 载荷校验需要存储配置：核心容器内运行时环境即部署配置（离线备份校验场景
+    # 若环境未配置 S3 而库里存在 s3:// 记录，会以 StorageError 形式失败关闭）。
+    settings = replace(Settings.from_env(), data_dir=root)
     audit = store.verify_audit_chain(); payload_count = 0; payload_bytes = 0
     for table in ("objects", "outbound_transfers"):
         for record in store.all(f"SELECT id,size,sha256,storage_path FROM {table} WHERE storage_path!=''"):
+            if record["storage_path"].startswith("s3://"):
+                # S3 载荷：离线校验经 PayloadStore 完成（head 封存一致性 + 流式 SHA-256），
+                # 不落本地数据树，因此跳过本地路径/权限检查。
+                from .payload_store import build_payload_store, StorageError, StorageIntegrityError
+                store_backend = build_payload_store(settings)
+                try:
+                    payload_stat = store_backend.stat(record["storage_path"])
+                except StorageError as exc:
+                    raise OperationError(f"invalid or missing payload path for {table}:{record['id']}") from exc
+                if payload_stat["size"] != record["size"]:
+                    raise OperationError(f"payload integrity mismatch for {table}:{record['id']}")
+                try:
+                    store_backend.verify_hash(record["storage_path"], record["sha256"])
+                except (StorageError, StorageIntegrityError) as exc:
+                    raise OperationError(f"payload integrity mismatch for {table}:{record['id']}") from exc
+                payload_count += 1; payload_bytes += payload_stat["size"]
+                continue
             path = Path(record["storage_path"]).resolve()
             if not _inside(root, path) or not path.is_file() or path.is_symlink():
                 raise OperationError(f"invalid or missing payload path for {table}:{record['id']}")

@@ -130,7 +130,7 @@ class PersistentSessions:
         self.ttl_seconds = max(60, ttl_seconds)
         self.idle_seconds = max(60, idle_seconds)
         self.max_sessions_per_user = max(1, max_sessions_per_user)
-        if auth_backend not in {"local", "ldap"}: raise ValueError("invalid session authentication backend")
+        if auth_backend not in {"local", "ldap", "oidc"}: raise ValueError("invalid session authentication backend")
         self.auth_backend = auth_backend
         # 会话可绑定入口：默认保持既有集合；部署时传入区域注册表的 session_ids。
         self._allowed_zones = (allowed_zones if callable(allowed_zones) else

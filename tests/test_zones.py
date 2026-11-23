@@ -46,6 +46,36 @@ class ZoneRegistryTest(unittest.TestCase):
         public = registry.as_public_list()
         self.assertEqual({"id", "kind", "capabilities"}, set(public[0]))
 
+    def test_v10_auth_sessions_check_rebuild_accepts_oidc(self):
+        import sqlite3 as _sq
+        import tempfile as _tf
+        temp_dir = _tf.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = Path(temp_dir.name) / "legacy-auth.db"
+        connection = _sq.connect(path)
+        connection.executescript("""
+            CREATE TABLE schema_metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+            INSERT INTO schema_metadata VALUES(1, 10, 0);
+            CREATE TABLE users (username TEXT PRIMARY KEY, global_admin INTEGER DEFAULT 0,
+              approver INTEGER DEFAULT 0, principal_type TEXT DEFAULT 'human',
+              enabled INTEGER DEFAULT 1, ldap_synced INTEGER DEFAULT 0);
+            INSERT INTO users VALUES('u1',0,0,'human',1,0);
+            CREATE TABLE auth_sessions (
+              token_hash TEXT PRIMARY KEY,
+              username TEXT NOT NULL REFERENCES users(username),
+              auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','legacy')),
+              zone TEXT NOT NULL DEFAULT 'legacy',
+              created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+              last_seen_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+            );
+        """)
+        connection.commit(); connection.close()
+        store = Store(path)
+        self.assertEqual(11, store.schema_version())
+        store.execute("INSERT INTO auth_sessions(token_hash,username,auth_backend,zone,created_at,expires_at,last_seen_at,revoked)"
+                      " VALUES('h','u1','oidc','green',0,9999999999,0,0)")
+        self.assertEqual("oidc", store.one("SELECT auth_backend FROM auth_sessions WHERE token_hash='h'")["auth_backend"])
+
     def test_v9_scan_jobs_check_rebuild_accepts_cancelled(self):
         import tempfile
         temp = tempfile.TemporaryDirectory()
@@ -74,7 +104,7 @@ class ZoneRegistryTest(unittest.TestCase):
         connection.commit(); connection.close()
 
         store = Store(path)
-        self.assertEqual(10, store.schema_version())
+        self.assertEqual(11, store.schema_version())
         store.execute("UPDATE scan_jobs SET state='cancelled' WHERE object_id='legacy-1'")
         self.assertEqual("cancelled", store.one(
             "SELECT state FROM scan_jobs WHERE object_id='legacy-1'")["state"])
@@ -183,7 +213,7 @@ class SchemaV4ZoneMigrationTest(unittest.TestCase):
             connection.commit(); connection.close()
 
             store = Store(path)
-            self.assertEqual(10, store.schema_version())
+            self.assertEqual(11, store.schema_version())
             session = store.one("SELECT zone FROM auth_sessions WHERE token_hash='h1'")
             self.assertEqual("green", session["zone"])
             token = store.one("SELECT zone FROM service_tokens WHERE id='t1'")

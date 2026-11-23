@@ -46,6 +46,13 @@ class PayloadStore(Protocol):
     def stat(self, storage_path: str) -> Dict:
         """返回 {size, mtime_ns, ctime_ns}；S3 下 mtime/ctime 用 ETag 摘要代替。"""
 
+    def inventory(self, bucket_class: str) -> Dict:
+        """桶用量盘点：{"objects": n, "bytes": n}。"""
+
+    def bucket_classes(self) -> tuple:
+        """本实现支持的桶类清单。"""
+        raise NotImplementedError
+
     def verify_hash(self, storage_path: str, expected_sha256: str) -> None:
         """流式校验 SHA-256；不匹配抛 StorageIntegrityError。"""
 
@@ -129,13 +136,29 @@ class LocalPayloadStore:
         if digest.hexdigest() != expected_sha256:
             raise StorageIntegrityError("hash mismatch")
 
+    def bucket_classes(self) -> tuple:
+        return tuple(self.roots)
+
+    def inventory(self, bucket_class: str) -> Dict:
+        root = self._resolve_root(bucket_class)
+        count = 0; total = 0
+        for path in root.rglob("*"):
+            if path.is_file():
+                count += 1; total += path.stat().st_size
+        return {"objects": count, "bytes": total}
+
+    def _resolve_root(self, bucket_class: str) -> Path:
+        if bucket_class not in self.roots:
+            raise StorageError(f"unknown bucket class {bucket_class!r}")
+        return self.roots[bucket_class]
+
 
 # ---------------------------------------------------------------------------
 # S3 兼容实现（boto3 可选依赖；凭据只从受控文件读取）
 # ---------------------------------------------------------------------------
 
 S3_BUCKET_CLASSES = ("inbound-isolation", "inbound-released",
-                     "outbound-isolation", "outbound-released")
+                     "outbound-isolation", "outbound-released", "archive")
 
 
 class S3PayloadStore:
@@ -224,6 +247,18 @@ class S3PayloadStore:
                 digest.update(block)
         if digest.hexdigest() != expected_sha256:
             raise StorageIntegrityError("hash mismatch")
+
+    def bucket_classes(self) -> tuple:
+        return S3_BUCKET_CLASSES
+
+    def inventory(self, bucket_class: str) -> Dict:
+        bucket = self.bucket(bucket_class)
+        count = 0; total = 0
+        paginator = self.client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket):
+            for obj in page.get("Contents", []):
+                count += 1; total += obj["Size"]
+        return {"objects": count, "bytes": total}
 
     @staticmethod
     def parse(storage_path: str) -> tuple:

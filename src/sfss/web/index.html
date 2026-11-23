@@ -33,6 +33,7 @@
       <label>用户名<input id="username" name="login-user" autocomplete="off" placeholder="请输入账号" required></label>
       <label>密码<input id="password" name="login-pass" type="password" autocomplete="new-password" placeholder="请输入密码" required></label>
       <button type="submit" class="primary">登录</button>
+      <a id="sso-login" class="secondary sso-link" href="/v1/auth/sso/login" hidden>使用企业 SSO 登录</a>
       <p class="hint">开发测试账号：<code>admin / 123456</code>（本地兜底管理员）</p>
       <p id="login-error" class="error" hidden></p>
     </form>
@@ -376,7 +377,7 @@
           <div class="card info"><h3>当前生效后端</h3><p><strong id="storage-current-backend">本地文件系统</strong></p>
             <p>本地模式：隔离/放行桶对应数据目录 objects/isolation、objects/released、outbound/isolation、outbound/released-green。S3 模式按功能分桶（见下表），凭据只从受控文件读取，不在任何界面回显密钥。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>隔离区功能桶</h3><span id="storage-backend-value">—</span></div>
-            <div class="table-wrap"><table><thead><tr><th>桶</th><th>用途</th><th>状态</th></tr></thead><tbody id="storage-bucket-rows"></tbody></table></div>
+            <div class="table-wrap"><table><thead><tr><th>桶</th><th>用途</th><th>对象数</th><th>字节</th><th>状态</th></tr></thead><tbody id="storage-bucket-rows"></tbody></table></div>
             <div class="table-heading"><span>端点：<span id="storage-endpoint-value">—</span> · 桶前缀：<span id="storage-prefix-value">sfss</span> · 区域：<span id="storage-region-value">us-east-1</span></span></div>
             <div class="table-heading"><span>AK 文件：<span id="storage-keyfile-value">—</span> · Secret 文件：<span id="storage-secretfile-value">—</span></span></div>
           </div>

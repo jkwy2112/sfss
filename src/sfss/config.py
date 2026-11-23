@@ -216,6 +216,11 @@ class Settings:
     # 生产上 S3 端点必须 HTTPS；仅在端点位于部署内网（如捆绑 MinIO 的 s3 网络）
     # 且运维显式豁免时允许 http。该字段进入配置指纹，豁免即审计。
     s3_allow_insecure_endpoint: bool = False
+    s3_archive_enabled: bool = False
+    sso_issuer_url: str = ""
+    sso_client_id: str = "sfss-web"
+    sso_client_secret_file: str = ""
+    sso_allow_insecure_endpoint: bool = False
     approval_relay_url: str = ""
     approval_relay_ca_file: str = ""
     approval_relay_client_cert: str = ""
@@ -314,6 +319,15 @@ class Settings:
             ).lower() in {"1", "true", "yes"},
             s3_allow_insecure_endpoint=os.getenv(
                 "SFSS_S3_ALLOW_INSECURE_ENDPOINT", "false"
+            ).lower() in {"1", "true", "yes"},
+            s3_archive_enabled=os.getenv(
+                "SFSS_S3_ARCHIVE_ENABLED", "false"
+            ).lower() in {"1", "true", "yes"},
+            sso_issuer_url=os.getenv("SFSS_SSO_ISSUER_URL", "").strip(),
+            sso_client_id=os.getenv("SFSS_SSO_CLIENT_ID", "sfss-web").strip(),
+            sso_client_secret_file=os.getenv("SFSS_SSO_CLIENT_SECRET_FILE", "").strip(),
+            sso_allow_insecure_endpoint=os.getenv(
+                "SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "false"
             ).lower() in {"1", "true", "yes"},
             approval_relay_url=os.getenv("SFSS_APPROVAL_RELAY_URL", ""),
             approval_relay_ca_file=os.getenv("SFSS_APPROVAL_RELAY_CA_FILE", ""),
@@ -433,13 +447,25 @@ class Settings:
                 raise ValueError("S3 storage requires SFSS_S3_ACCESS_KEY_FILE and SFSS_S3_SECRET_FILE")
             if not self.s3_bucket_prefix or not 3 <= len(self.s3_bucket_prefix) <= 40:
                 raise ValueError("SFSS_S3_BUCKET_PREFIX must be 3-40 characters")
+            if self.s3_archive_enabled and self.storage_backend != "s3":
+                raise ValueError("SFSS_S3_ARCHIVE_ENABLED requires SFSS_STORAGE_BACKEND=s3")
+        if self.auth_backend == "oidc":
+            if not self.sso_issuer_url.startswith(("http://", "https://")):
+                raise ValueError("SFSS_SSO_ISSUER_URL must be http(s)://")
+            if not self.sso_client_secret_file:
+                raise ValueError("oidc auth requires SFSS_SSO_CLIENT_SECRET_FILE")
+            if self.environment == "production" and not self.sso_issuer_url.startswith("https://") \
+                    and not self.sso_allow_insecure_endpoint:
+                raise ValueError("production SSO issuer must use HTTPS, or set "
+                                 "SFSS_SSO_ALLOW_INSECURE_ENDPOINT=true for an isolated internal Keycloak")
             if self.environment == "production" and not self.s3_endpoint_url.startswith("https://") \
                     and not self.s3_allow_insecure_endpoint:
                 raise ValueError("production S3 endpoint must use HTTPS, or set "
                                  "SFSS_S3_ALLOW_INSECURE_ENDPOINT=true for an isolated internal endpoint")
         # SFSS_ZONES 已在 __post_init__ 解析；ZoneSpecError 是 ValueError 子类，
         # 非法清单在构造时即失败关闭。
-        if self.auth_backend not in {"local", "ldap"}: raise ValueError("SFSS_AUTH_BACKEND must be local or ldap")
+        if self.auth_backend not in {"local", "ldap", "oidc"}:
+            raise ValueError("SFSS_AUTH_BACKEND must be local, oidc, or ldap (deprecated)")
         if self.auth_backend == "ldap":
             try:
                 parsed_ldap = urlparse(self.ldap_uri)

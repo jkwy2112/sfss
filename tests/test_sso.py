@@ -1,0 +1,181 @@
+"""Keycloak/OIDC SSO 单元测试：客户端协议 + 回调会话签发与区域绑定。"""
+import io
+import json
+import tempfile
+import urllib.parse
+import unittest
+from email.message import Message
+from pathlib import Path
+from types import MethodType
+
+from sfss.auth import LocalAuthenticator
+from sfss.auth_sso import OIDCClient, SSOError
+from sfss.config import Settings
+from sfss.db import Store
+from sfss.jobs import InlineJobQueue
+from sfss.scanners import MockScanner
+from sfss.server import build_authenticator, make_handler
+from sfss.service import SFSSService
+
+ISSUER = "http://keycloak:8080/realms/sfss"
+SECRET = "unit-test-secret"
+
+
+class OIDCClientTest(unittest.TestCase):
+    def _client(self, transport):
+        secret_file = Path(self.temp.name) / "sso-secret"
+        secret_file.write_text(SECRET + "\n")
+        return OIDCClient(ISSUER, "sfss-web", str(secret_file), transport=transport)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_discovery_authorization_url_pkce_and_exchange(self):
+        calls = []
+        def transport(method, url, body, headers):
+            calls.append((method, url, body, headers))
+            if url.endswith("/.well-known/openid-configuration"):
+                return 200, json.dumps({
+                    "authorization_endpoint": ISSUER + "/protocol/openid-connect/auth",
+                    "token_endpoint": ISSUER + "/protocol/openid-connect/token",
+                    "userinfo_endpoint": ISSUER + "/protocol/openid-connect/userinfo",
+                }).encode()
+            if url.endswith("/token"):
+                return 200, json.dumps({"access_token": "at", "token_type": "Bearer"}).encode()
+            raise AssertionError(url)
+        client = self._client(transport)
+        url = client.authorization_url("https://g/v1/auth/sso/callback", "state-1", "nonce-1", "verifier-1")
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        self.assertIn("protocol/openid-connect/auth", url)
+        self.assertEqual(query["client_id"], ["sfss-web"])
+        self.assertEqual(query["state"], ["state-1"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        tokens = client.exchange("code-1", "https://g/v1/auth/sso/callback", "verifier-1")
+        self.assertEqual(tokens["access_token"], "at")
+        method, url, body, headers = calls[-1]
+        form = urllib.parse.parse_qs(body.decode())
+        self.assertEqual(form["code"], ["code-1"])
+        self.assertEqual(form["client_secret"], [SECRET])
+
+    def test_userinfo_and_failures(self):
+        def transport(method, url, body, headers):
+            if url.endswith("/.well-known/openid-configuration"):
+                return 200, json.dumps({"userinfo_endpoint": ISSUER + "/u"}).encode()
+            if url.endswith("/u"):
+                assert headers["Authorization"] == "Bearer at"
+                return 200, json.dumps({"preferred_username": "qa-alice"}).encode()
+            return 500, b""
+        client = self._client(transport)
+        claims = client.userinfo("at")
+        self.assertEqual(claims["preferred_username"], "qa-alice")
+        with self.assertRaises(SSOError):
+            client.exchange("c", "r", "v")  # token 端点不存在于该伪造层
+
+
+class SSORouteTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.settings = Settings(data_dir=Path(self.temp.name), deployment_mode="combined",
+                                 auth_backend="oidc",
+                                 sso_issuer_url=ISSUER, sso_client_id="sfss-web",
+                                 sso_client_secret_file=str(Path(self.temp.name) / "sso-secret"))
+        (Path(self.temp.name) / "sso-secret").write_text(SECRET + "\n")
+        self.store = Store(self.settings.data_dir / "sfss.db")
+        self.store.ensure_user("admin", True)
+        self.service = SFSSService(self.settings, self.store, [MockScanner()], InlineJobQueue())
+        from sfss.auth import PersistentSessions
+        self.auth = LocalAuthenticator({}, {"admin": "admin123"}, self.store)
+        # 与生产 oidc 分支一致：会话后端标记为 oidc（无本地口令守卫）
+        self.auth.sessions = PersistentSessions(self.store, self.settings.session_ttl_seconds,
+            self.settings.session_idle_seconds, self.settings.max_sessions_per_user, "oidc",
+            allowed_zones=self.settings.zone_registry.session_ids)
+        self.handler_type = make_handler(self.service, self.auth)
+        # 注入伪造 OIDC HTTP 层
+        self.oidc = OIDCClient(ISSUER, "sfss-web", str(Path(self.temp.name) / "sso-secret"),
+                               transport=self.fake_transport)
+        self.auth.sso_client = self.oidc
+
+    def fake_transport(self, method, url, body, headers):
+        if url.endswith("/.well-known/openid-configuration"):
+            return 200, json.dumps({
+                "authorization_endpoint": ISSUER + "/protocol/openid-connect/auth",
+                "token_endpoint": ISSUER + "/protocol/openid-connect/token",
+                "userinfo_endpoint": ISSUER + "/protocol/openid-connect/userinfo"}).encode()
+        if url.endswith("/token"):
+            self.exchange_form = urllib.parse.parse_qs(body.decode())
+            return 200, json.dumps({"access_token": "at"}).encode()
+        if url.endswith("/userinfo"):
+            return 200, json.dumps({"preferred_username": "qa-alice"}).encode()
+        raise AssertionError(url)
+
+    def _handler(self):
+        handler = object.__new__(self.handler_type)
+        handler.path = ""
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.rfile = io.BytesIO(b"")
+        handler.wfile = io.BytesIO()
+        handler.headers = Message()
+        handler._request_id = "req-test"
+        captured = {"status": None, "headers": []}
+        handler.send_response = MethodType(lambda this, status: captured.update(status=status), handler)
+        handler.send_header = MethodType(lambda this, key, value: captured["headers"].append((key, value)), handler)
+        handler.end_headers = MethodType(lambda this: None, handler)
+        return handler, captured
+
+    def test_sso_login_redirects_and_callback_issues_bound_session(self):
+        handler, captured = self._handler()
+        handler.headers["X-Forwarded-Proto"] = "https"
+        handler.headers["X-Forwarded-Host"] = "green-in.sfss.example.internal"
+        handler.headers["X-SFSS-Zone"] = "green"
+        handler.headers["X-SFSS-Gateway-Role"] = "green"
+        handler.path = "/v1/auth/sso/login"
+        handler.send_response = MethodType(lambda this, status: captured.update(status=status), handler)
+        handler.send_header = MethodType(lambda this, k, v: captured["headers"].append((k, v)), handler)
+        handler.end_headers = MethodType(lambda this: None, handler)
+        handler.handle_method("GET")
+        location = dict(captured["headers"]).get("Location", "")
+        self.assertIn("/protocol/openid-connect/auth", location)
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["state"][0]
+
+        handler2, captured2 = self._handler()
+        for k, v in handler.headers.items():
+            handler2.headers[k] = v
+        handler2.path = f"/v1/auth/sso/callback?code=abc&state={state}"
+        handler2.send_response = MethodType(lambda this, status: captured2.update(status=status), handler2)
+        handler2.send_header = MethodType(lambda this, k, v: captured2["headers"].append((k, v)), handler2)
+        handler2.end_headers = MethodType(lambda this: None, handler2)
+        handler2.handle_method("GET")
+        for r in self.store.all("SELECT action,details FROM audit_events ORDER BY id DESC LIMIT 3"):
+            print("AUDIT", r["action"], r["details"][:160])
+        self.assertEqual(captured2["status"], 302)
+        headers2 = dict(captured2["headers"])
+        self.assertIn("__Host-sfss_session=", headers2.get("Set-Cookie", ""))
+        self.assertTrue(headers2["Location"].startswith("https://green-in.sfss.example.internal"))
+        row = self.store.one("SELECT zone,auth_backend FROM auth_sessions ORDER BY created_at DESC LIMIT 1")
+        self.assertIsNotNone(row)
+        self.assertEqual("green", row["zone"])
+        self.assertEqual("oidc", row["auth_backend"])
+        # qa-alice 首次 SSO 登录即开通普通用户
+        self.assertIsNotNone(self.store.one("SELECT username FROM users WHERE username='qa-alice'"))
+        # token 交换的 redirect_uri 与 state 登记一致
+        self.assertEqual(self.exchange_form["redirect_uri"],
+                         ["https://green-in.sfss.example.internal/v1/auth/sso/callback"])
+
+    def test_callback_rejects_unknown_state(self):
+        handler, captured = self._handler()
+        handler.headers["X-Forwarded-Proto"] = "https"
+        handler.headers["X-Forwarded-Host"] = "green-in.sfss.example.internal"
+        handler.headers["X-SFSS-Zone"] = "green"
+        handler.path = "/v1/auth/sso/callback?code=abc&state=bogus"
+        handler.send_response = MethodType(lambda this, status: captured.update(status=status), handler)
+        handler.send_header = MethodType(lambda this, k, v: captured["headers"].append((k, v)), handler)
+        handler.end_headers = MethodType(lambda this: None, handler)
+        handler.handle_method("GET")
+        self.assertEqual(captured["status"], 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

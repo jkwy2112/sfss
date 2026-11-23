@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 10
+    SCHEMA_VERSION = 11
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -343,6 +343,23 @@ class Store:
                 db.execute("ALTER TABLE users ADD COLUMN approver INTEGER NOT NULL DEFAULT 0")
             if "ldap_synced" not in user_columns:
                 db.execute("ALTER TABLE users ADD COLUMN ldap_synced INTEGER NOT NULL DEFAULT 0")
+            # v10 → v11：auth_sessions 的 auth_backend CHECK 加入 oidc（表重建，幂等）
+            auth_sess_sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_sessions'").fetchone()
+            if auth_sess_sql and "'oidc'" not in auth_sess_sql[0]:
+                db.execute("ALTER TABLE auth_sessions RENAME TO auth_sessions_v10")
+                db.execute("""CREATE TABLE auth_sessions (
+                  token_hash TEXT PRIMARY KEY,
+                  username TEXT NOT NULL REFERENCES users(username),
+                  auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','oidc','legacy')),
+                  zone TEXT NOT NULL DEFAULT 'legacy',
+                  created_at INTEGER NOT NULL,
+                  expires_at INTEGER NOT NULL,
+                  last_seen_at INTEGER NOT NULL,
+                  revoked INTEGER NOT NULL DEFAULT 0
+                )""")
+                db.execute("INSERT INTO auth_sessions SELECT * FROM auth_sessions_v10")
+                db.execute("DROP TABLE auth_sessions_v10")
             session_columns = {row[1] for row in db.execute("PRAGMA table_info(auth_sessions)")}
             if "auth_backend" not in session_columns:
                 db.execute("ALTER TABLE auth_sessions ADD COLUMN auth_backend TEXT NOT NULL DEFAULT 'legacy'")

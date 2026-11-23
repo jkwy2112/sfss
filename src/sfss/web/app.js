@@ -171,6 +171,13 @@ async function downloadFile(path,record,zone){
 function showLogin(){ $("#login-view").hidden=false; $("#app-view").hidden=true; clearLoginForm(); }
 function clearLoginForm(){ const form=$("#login-form"); if(form){ $("#username").value=""; $("#password").value=""; $("#login-error").hidden=true; } }
 document.addEventListener("DOMContentLoaded",()=>{ const u=$("#username"); if(u){ u.setAttribute("autocomplete","off"); } });
+// SSO 可用性探测：未登录时 GET /v1/auth/sso/login —— oidc 部署返回 302（fetch 跟随后到 Keycloak 页面），
+// 未启用返回 404。此处仅以 404 区分“未启用”，其余一律展示按钮（跳转后由 Keycloak 把关）。
+document.addEventListener("DOMContentLoaded",async()=>{
+  const link=$("#sso-login"); if(!link) return;
+  try{ const r=await fetch("/v1/auth/sso/login",{redirect:"manual"}); link.hidden=(r.status===404);
+  }catch{ link.hidden=false; }
+});
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
 function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; sessionStorage.removeItem("sfss_token"); showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
@@ -999,14 +1006,22 @@ async function loadStorageMgmt(){
     $("#storage-current-backend").textContent=data.backend==="s3"?"S3 对象存储":"本地文件系统";
     const rows=$("#storage-bucket-rows");rows.replaceChildren();
     const prefix=data.s3_bucket_prefix||"sfss";
-    const buckets=[
-      {name:`${prefix}-inbound-isolation`,use:"传入文件隔离扫描"},
-      {name:`${prefix}-inbound-released`,use:"传入文件已放行"},
-      {name:`${prefix}-outbound-isolation`,use:"外发文件隔离扫描"},
-      {name:`${prefix}-outbound-released`,use:"外发文件已放行至绿区"}];
-    buckets.forEach(b=>{const tr=document.createElement("tr");
-      tr.append(cell(b.name),cell(b.use),cell(data.backend==="s3"?"启用":"未启用",
-        data.backend==="s3"?"status-enabled":""));rows.append(tr);});
+    const inventory={};
+    (data.inventory||[]).forEach(item=>inventory[item.bucket_class]=item);
+    const uses={"inbound-isolation":"传入文件隔离扫描","inbound-released":"传入文件已放行",
+                "outbound-isolation":"外发文件隔离扫描","outbound-released":"外发文件已放行至绿区",
+                "archive":"过期文件归档（保留期后转存）"};
+    const classes=[...service_classes(data)];
+    function service_classes(d){const base=["inbound-isolation","inbound-released","outbound-isolation","outbound-released"];if(d.archive_enabled)base.push("archive");return base;}
+    buckets_loop:
+    for(const cls of classes){
+      const inv=inventory[cls]||{objects:0,bytes:0};
+      const tr=document.createElement("tr");
+      tr.append(cell(`${prefix}-${cls}`),cell(uses[cls]||cls),
+        cell(String(inv.objects)),cell(formatSize(inv.bytes)),
+        cell(data.backend==="s3"?"启用":"未启用",data.backend==="s3"?"status-enabled":""));
+      rows.append(tr);
+    }
     $("#storage-backend").value=data.backend||"local";
     $("#storage-endpoint").value=data.s3_endpoint_url||"";
     $("#storage-prefix").value=data.s3_bucket_prefix||"sfss";

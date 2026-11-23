@@ -1612,7 +1612,7 @@ class SFSSService:
         for table, action in purge_tables:
             rows = self.store.all(f"SELECT id,storage_path FROM {table} WHERE state='expired' AND updated_at<=? AND storage_path!=''", (cutoff,))
             for row in rows:
-                self._purge_payload(row["storage_path"])
+                self._purge_payload(row)
                 self.store.execute_audited(
                     f"UPDATE {table} SET storage_path='' WHERE id=?", (row["id"],),
                     error="expired payload record disappeared during purge",
@@ -1700,9 +1700,25 @@ class SFSSService:
             self.queue.submit(self.scan_outbound, transfer["id"]); stats["outbound_requeued"] += 1
         return stats
 
-    def _purge_payload(self, storage_path: str):
+    def _purge_payload(self, record: Dict):
+        storage_path = record.get("storage_path", "")
         if not storage_path: return
         if storage_path.startswith("s3://"):
+            archive_path = None
+            if self.settings.s3_archive_enabled:
+                # 过期件归档：保留期满后转存 archive 桶（键含对象与来源桶，供追溯），
+                # 归档桶自身的老化策略由运维在 MinIO 侧配置生命周期规则管理。
+                bucket, key = self.payload_store.parse(storage_path)
+                archive_path = self.payload_store.copy(
+                    storage_path, "archive",
+                    f"expired/{record.get('id')}/{bucket}/{key}")
+                self.payload_store.delete(storage_path)
+                self.store.audit(request_id=f"archive-{record.get('id')}", actor="system",
+                                 action="payload.archived", object_id=record.get("id"),
+                                 outcome="success", source_zone="maintenance", remote_addr="local",
+                                 details={"archive_path": archive_path,
+                                          "source_path": storage_path})
+                return
             self.payload_store.delete(storage_path); return
         root = self.settings.data_dir.resolve(); path = Path(storage_path).resolve()
         try: inside = os.path.commonpath((str(root), str(path))) == str(root)

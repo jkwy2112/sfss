@@ -17,5 +17,6 @@ proxy_set_header Host %%BLUE_HOSTNAME%%;
 %%ZONE_HEADERS%%
 proxy_set_header X-Forwarded-For $remote_addr;
 proxy_set_header X-Forwarded-Proto https;
+proxy_set_header X-Forwarded-Host $host;
 proxy_set_header X-Request-ID $request_id;
 proxy_set_header Connection "";

@@ -13,12 +13,14 @@ import socket
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
+import secrets
 import uuid
 import threading
 import time
 
-from .auth import (AuthenticationError, LDAPAuthenticator, LocalAuthenticator, ServiceTokens,
+from .auth import (AuthenticationError, PersistentSessions, LocalAuthenticator, ServiceTokens,
                    human_session_zone, local_credentials, local_tokens, valid_username)
+from .auth_sso import OIDCClient, SSOError
 from .approvals import relay_signature
 from .roles import (can_approve as _role_can_approve, can_transfer as _role_can_transfer,
                      create_role, delete_role, get_all_roles, get_role,
@@ -124,6 +126,9 @@ def ip_in_cidrs(address: str, configured: str) -> bool:
     return False
 
 
+_SSO_STATES = {}
+
+
 def public_object(obj):
     return {key: obj[key] for key in (
         "id", "uploader", "filename", "size", "sha256", "media_type",
@@ -157,6 +162,24 @@ def public_service_token(record):
 
 
 def build_authenticator(settings: Settings, store=None):
+    if settings.auth_backend == "oidc":
+        # SSO 后端不验证口令；浏览经 Keycloak 完成后由回调在此开通/签发会话。
+        # 复用 PersistentSessions 以保持会话绑定入口、TTL、撤销等全部既有语义。
+        tokens, credentials = {}, {}
+        authenticator = LocalAuthenticator(
+            tokens, credentials, store,
+            settings.session_ttl_seconds, settings.session_idle_seconds,
+            settings.max_sessions_per_user,
+            allowed_zones=settings.zone_registry.session_ids,
+        )
+        authenticator.sessions = (PersistentSessions(store, settings.session_ttl_seconds,
+            settings.session_idle_seconds, settings.max_sessions_per_user, "oidc",
+            allowed_zones=settings.zone_registry.session_ids) if store else None)
+        authenticator.sso_client = OIDCClient(
+            settings.sso_issuer_url, settings.sso_client_id,
+            settings.sso_client_secret_file)
+        authenticator.bootstrap_admins = {value.strip() for value in settings.bootstrap_admins.split(",") if value.strip()}
+        return authenticator
     if settings.auth_backend == "local":
         tokens = local_tokens(settings.dev_users) if settings.dev_tokens_enabled else {}
         return LocalAuthenticator(
@@ -165,23 +188,7 @@ def build_authenticator(settings: Settings, store=None):
             settings.max_sessions_per_user,
             allowed_zones=lambda: settings.zone_registry.session_ids,
         )
-    if settings.auth_backend == "ldap":
-        return LDAPAuthenticator(
-            settings.ldap_uri,
-            settings.ldap_base_dn,
-            settings.ldap_user_template,
-            store,
-            settings.session_ttl_seconds,
-            settings.ldap_ca_file,
-            settings.allow_basic_auth,
-            settings.session_idle_seconds,
-            settings.max_sessions_per_user,
-            settings.bootstrap_admins,
-            settings.ldap_fallback_admin,
-            local_credentials(settings.local_credentials) if settings.ldap_fallback_admin else None,
-            allowed_zones=lambda: settings.zone_registry.session_ids,
-        )
-    raise ValueError("SFSS_AUTH_BACKEND must be local or ldap")
+    raise ValueError("SFSS_AUTH_BACKEND must be local or oidc")
 
 
 def make_handler(service: SFSSService, authenticator):
@@ -410,6 +417,56 @@ def make_handler(service: SFSSService, authenticator):
                 return True
             finally:
                 if descriptor >= 0: os.close(descriptor)
+
+        def handle_sso_request(self, action):
+            if service.settings.auth_backend != "oidc":
+                raise ServiceError(404, "SSO login is not enabled on this deployment")
+            if action == "login":
+                zone = human_session_zone(self.headers)
+                if zone not in authenticator.sessions.allowed_zones:
+                    raise ServiceError(403, "SSO login is not allowed from this entrance")
+                state = secrets.token_urlsafe(24)
+                nonce = secrets.token_urlsafe(16)
+                verifier = secrets.token_urlsafe(48)
+                proto = self.headers.get("X-Forwarded-Proto", "https").lower()
+                host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")
+                redirect_uri = f"{proto}://{host}/v1/auth/sso/callback"
+                _SSO_STATES[state] = {"zone": zone, "nonce": nonce, "verifier": verifier,
+                                      "redirect_uri": redirect_uri, "expires": int(time.time()) + 600}
+                url = authenticator.sso_client.authorization_url(redirect_uri, state, nonce, verifier)
+                self.audit("system", "session.login", "redirect", details={"sso": True, "zone": zone})
+                return self.respond(302, None, {"Location": url, "Cache-Control": "no-store"})
+            if action == "callback":
+                query = parse_qs(urlparse(self.path).query)
+                state = (query.get("state") or [""])[0]
+                code = (query.get("code") or [""])[0]
+                entry = _SSO_STATES.pop(state, None) if state else None
+                if entry is None or entry["expires"] < int(time.time()):
+                    raise ServiceError(400, "SSO state is invalid or expired")
+                tokens = authenticator.sso_client.exchange(code, entry["redirect_uri"], entry["verifier"])
+                claims = authenticator.sso_client.userinfo(tokens["access_token"])
+                username = claims["preferred_username"]
+                if not valid_username(username):
+                    raise ServiceError(401, "SSO identity is not a valid SFSS username")
+                is_admin = username in getattr(authenticator, "bootstrap_admins", set())
+                if not service.store.one("SELECT username FROM users WHERE username=?", (username,)):
+                    service.store.ensure_user(username, global_admin=is_admin,
+                                              role="admin" if is_admin else "user")
+                elif is_admin and not service.store.is_global_admin(username):
+                    service.store.ensure_user(username, global_admin=True, role="admin")
+                zone = entry["zone"]
+                token = authenticator.sessions.issue(username, zone,
+                    audit=self.audit_payload(username, "session.login", "success",
+                                             details={"sso": True, "zone": zone}))
+                origin = f"{self.headers.get('X-Forwarded-Proto', 'https').lower()}://{self.headers.get('X-Forwarded-Host') or self.headers.get('Host', '')}"
+                portal = zone if zone in service.settings.zone_registry.ids else "development"
+                location = origin + (f"/{portal}" if portal != "development" else "/")
+                cookie = (f"{self.session_cookie_name()}={token}; Path=/; "
+                          "Max-Age=28800; Secure; HttpOnly; SameSite=Strict")
+                return self.respond(302, None, {"Location": location,
+                                                "Set-Cookie": cookie,
+                                                "Cache-Control": "no-store"})
+            raise ServiceError(404, "unknown SSO endpoint")
 
         def identity_record(self):
             if getattr(self, "_identity", None) is None:
@@ -887,6 +944,7 @@ def make_handler(service: SFSSService, authenticator):
             self.enforce_cookie_csrf(method, path)
             if method == "POST" and path == ["v1", "integrations", "wecom", "callback"]:
                 return self.handle_approval_callback()
+
             if method == "POST" and path == ["v1", "auth", "login"]:
                 data = self.read_json()
                 username = str(data.get("username", ""))
@@ -924,6 +982,11 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond(200, {"token": token, "username": username,
                                           "session_zone": login_zone,
                                           "session_transport":"bearer"})
+            # SSO 回调/跳转不经过认证门（它们本身负责建立会话）
+            if (method == "GET" and path[:3] == ["v1", "auth", "sso"]
+                    and len(path) == 4 and path[3] in ("login", "callback")):
+                return self.handle_sso_request(path[3])
+
             identity = self.identity_record(); actor = identity.username
             self.enforce_service_scope(method, path, identity)
 
@@ -1043,6 +1106,9 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(403, "platform administrator required")
                 if method == "GET" and len(path) == 3:
                     settings = service.settings
+                    inventory = [{"bucket_class": bucket_class,
+                                  **service.payload_store.inventory(bucket_class)}
+                                 for bucket_class in service.payload_store.bucket_classes()]
                     return self.respond(200, {
                         "backend": settings.storage_backend,
                         "s3_endpoint_url": settings.s3_endpoint_url,
@@ -1050,6 +1116,8 @@ def make_handler(service: SFSSService, authenticator):
                         "s3_region": settings.s3_region,
                         "s3_access_key_file": settings.s3_access_key_file or "",
                         "s3_secret_file": settings.s3_secret_file or "",
+                        "archive_enabled": settings.s3_archive_enabled,
+                        "inventory": inventory,
                     })
                 if method == "PUT" and len(path) == 3:
                     data = self.read_json()

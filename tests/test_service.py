@@ -224,6 +224,48 @@ class ServiceTest(unittest.TestCase):
         record = self.service.object_for_download(obj["id"], "alice")
         self.assertEqual(final["storage_path"], record["storage_path"])
 
+    def test_expired_purge_archives_s3_payload_when_archive_enabled(self):
+        """S3+归档：过期清除时复制到 archive 桶（键含对象/来源桶）并删除原件、写审计。"""
+        import io as _io
+        from sfss.payload_store import S3PayloadStore
+
+        class FakeS3:
+            def __init__(self): self.objects = {}
+            def upload_fileobj(self, stream, bucket, key): self.objects[(bucket, key)] = stream.read()
+            def get_object(self, Bucket, Key): return {"Body": _io.BytesIO(self.objects[(Bucket, Key)])}
+            def copy_object(self, Bucket, Key, CopySource):
+                self.objects[(Bucket, Key)] = self.objects[(CopySource["Bucket"], CopySource["Key"])]
+            def delete_object(self, Bucket, Key): self.objects.pop((Bucket, Key), None)
+            def head_object(self, Bucket, Key):
+                data = self.objects[(Bucket, Key)]
+                return {"ContentLength": len(data), "ETag": '"s3-fake-stable-etag"'}
+            def get_paginator(self, operation):
+                store = self
+                class P:
+                    def paginate(self, Bucket):
+                        return [{ "Contents": [{"Size": len(v)} for (b, k), v in store.objects.items() if b == Bucket]}]
+                return P()
+
+        fake = FakeS3()
+        object.__setattr__(self.settings, "storage_backend", "s3")
+        object.__setattr__(self.settings, "s3_archive_enabled", True)
+        self.service.payload_store = S3PayloadStore(endpoint_url="http://s3.test",
+                                                    access_key_file="", secret_file="",
+                                                    bucket_prefix="sfss", client=fake)
+        obj = self.upload("archive-me.txt", b"archive payload\n")
+        final = self.service.get_object(obj["id"])
+        self.assertTrue(final["storage_path"].startswith("s3://sfss-inbound-released/"))
+        self.service.expire_object(obj["id"])
+        # 过期后 purge：grace 归零后由 run_maintenance 真实调用点清除（DB 置空 + 审计）
+        object.__setattr__(self.settings, "purge_grace_seconds", 0)
+        stats = self.service.run_maintenance()
+        self.assertGreaterEqual(stats.get("payloads_purged", 0), 1)
+        self.assertIn(("sfss-archive", f"expired/{obj['id']}/sfss-inbound-released/{obj['id']}/payload"), fake.objects)
+        self.assertNotIn(("sfss-inbound-released", obj["id"] + "/payload"), fake.objects)
+        self.assertEqual("", self.store.one("SELECT storage_path FROM objects WHERE id=?", (obj["id"],))["storage_path"])
+        event = self.store.one("SELECT details FROM audit_events WHERE action='payload.archived' AND object_id=?", (obj["id"],))
+        self.assertIn("sfss-archive", event["details"])
+
     def test_scan_progress_visible_during_scan_is_replaced_by_final_verdicts(self):
         seen = []
         store = self.store

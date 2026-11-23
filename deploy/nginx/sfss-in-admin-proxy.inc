@@ -16,5 +16,6 @@ proxy_set_header Host blue-in-sfss.internal;
 proxy_set_header X-SFSS-Zone "";
 proxy_set_header X-Forwarded-For $remote_addr;
 proxy_set_header X-Forwarded-Proto https;
+proxy_set_header X-Forwarded-Host $host;
 proxy_set_header X-Request-ID $request_id;
 proxy_set_header Connection "";
