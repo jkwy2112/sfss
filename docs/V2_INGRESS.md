@@ -1,5 +1,9 @@
 # V2 多区域 API 生产入口（P4 第一增量）
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
+> V2 目前只剩本地开发口令表这一种身份适配器，生产入口校验会拒绝它；接入 Keycloak 的 OIDC 适配器尚未实现，在此之前 V2 不能以生产模式启动。
+
 状态：入口适配层、登录会话与启动器已实现并通过注入式测试；**真实 mTLS、LDAP 与
 PostgreSQL 的目标环境验收仍未执行**（见文末清单）。契约依据：
 [MULTI_ZONE_INGRESS_CONTRACT.md](MULTI_ZONE_INGRESS_CONTRACT.md)、

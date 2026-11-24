@@ -99,7 +99,7 @@ class V2HTTPFileFlowTests(unittest.TestCase):
         self.uploads = UploadService(self.connect, self.storage)
         self.tokens = {name: self.sessions.issue_authenticated_human(
             principal_id=name, verified_certificate_identity=self.office_identity,
-            auth_backend='ldap') for name in ('alice', 'bob')}
+            auth_backend='local') for name in ('alice', 'bob')}
         self.office = self.make_client(self.office_identity)
         self.lab = self.make_client(self.lab_identity)
         self.headers = {'Authorization': 'Bearer ' + self.tokens['alice']}

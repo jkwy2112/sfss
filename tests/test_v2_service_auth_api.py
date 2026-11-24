@@ -49,7 +49,7 @@ class ServiceTokenAuthTests(unittest.TestCase):
         self.client = TestClient(create_app(
             repository=FakeRepository(), sessions=FakeSessions(),
             resolve_gateway=header_gateway_resolver(IngressConfig(trusted_transport=True)),
-            auth_backend='ldap', service_tokens=self.service_tokens))
+            auth_backend='local', service_tokens=self.service_tokens))
 
     def gateway_headers(self, token=None):
         headers = {"X-SFSS-Gateway-CN": "cert-office-a", "X-Forwarded-Proto": "https"}

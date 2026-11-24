@@ -86,7 +86,7 @@ class APIV2Tests(unittest.TestCase):
         self.assertEqual(response.headers['cache-control'], 'no-store')
         self.assertFalse(self.repository.calls)
         self.assertEqual(self.sessions.calls[0], dict(token='secret-token',
-                         verified_certificate_identity='cert-blue', auth_backend='ldap'))
+                         verified_certificate_identity='cert-blue', auth_backend='local'))
 
     def test_missing_or_empty_resolver_cannot_be_replaced_by_headers(self):
         for resolver, status in ((None, 503), (lambda request: '', 403)):

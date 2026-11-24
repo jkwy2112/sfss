@@ -4,7 +4,7 @@
 装配链（docs/V2_INGRESS.md）：
     psycopg(DATABASE_URL, 迁移已离线应用)
       → PostgresSessions / pg_transfers.Repository
-      → api_v2.create_app(resolve_gateway=受信CN头, identity_adapter=LDAP/本地)
+      → api_v2.create_app(resolve_gateway=受信CN头, identity_adapter=本地；OIDC/Keycloak 适配器待实现)
       → uvicorn 仅 Unix socket（生产禁止 TCP）
 
 启动失败关闭：生产要求 SFSS_ENVIRONMENT=production 时必须 --unix-socket
@@ -19,31 +19,27 @@ import sys
 from pathlib import Path
 
 from .v2_ingress import (IDENTITY_HEADER, IngressConfig, IngressRefused,
-                         LocalIdentityAdapter, LdapIdentityAdapter,
+                         LocalIdentityAdapter,
                          header_gateway_resolver, validate_ingress)
 
 
 def build_identity_adapter():
-    backend = os.getenv("SFSS_V2_AUTH_BACKEND", "ldap").lower().strip()
-    if backend == "ldap":
-        uri = os.getenv("SFSS_V2_LDAP_URI", "").strip()
-        if not uri.lower().startswith(("ldap://", "ldaps://")):
-            raise IngressRefused("SFSS_V2_LDAP_URI must be a plain ldap:// or ldaps:// endpoint")
-        return LdapIdentityAdapter(uri,
-                                   user_template=os.getenv("SFSS_V2_LDAP_USER_TEMPLATE", "{username}"),
-                                   ca_file=os.getenv("SFSS_V2_LDAP_CA_FILE", ""))
-    if backend == "local":
-        credentials = {}
-        raw = os.getenv("SFSS_V2_LOCAL_CREDENTIALS", "")
-        for pair in raw.split(","):
-            if ":" in pair:
-                username, _, password = pair.partition(":")
-                if username.strip() and password:
-                    credentials[username.strip()] = password
-        if not credentials:
-            raise IngressRefused("local identity adapter requires SFSS_V2_LOCAL_CREDENTIALS=user:pass,...")
-        return LocalIdentityAdapter(credentials)
-    raise IngressRefused("SFSS_V2_AUTH_BACKEND must be ldap or local")
+    # 目前只有本地口令表（开发评估用）；生产入口校验会拒绝它。企业身份应由 Keycloak
+    # 提供，而 V2 的 OIDC 适配器尚未实现——在此之前 V2 无法以生产模式启动。
+    backend = os.getenv("SFSS_V2_AUTH_BACKEND", "local").lower().strip()
+    if backend != "local":
+        raise IngressRefused("SFSS_V2_AUTH_BACKEND must be local "
+                             "(the Keycloak/OIDC identity adapter is not implemented yet)")
+    credentials = {}
+    raw = os.getenv("SFSS_V2_LOCAL_CREDENTIALS", "")
+    for pair in raw.split(","):
+        if ":" in pair:
+            username, _, password = pair.partition(":")
+            if username.strip() and password:
+                credentials[username.strip()] = password
+    if not credentials:
+        raise IngressRefused("local identity adapter requires SFSS_V2_LOCAL_CREDENTIALS=user:pass,...")
+    return LocalIdentityAdapter(credentials)
 
 
 def build_app(database_url: str, environment: str, cookie_secure: bool):
@@ -72,7 +68,7 @@ def build_app(database_url: str, environment: str, cookie_secure: bool):
                                                      trusted_transport=True))
     return create_app(repository=repository, sessions=sessions,
                       resolve_gateway=resolver,
-                      auth_backend=os.getenv("SFSS_V2_AUTH_BACKEND", "ldap").lower().strip() or "ldap",
+                      auth_backend="local",
                       allowed_origins=tuple(
                           value.strip() for value in os.getenv("SFSS_V2_ALLOWED_ORIGINS", "").split(",")
                           if value.strip()),

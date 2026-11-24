@@ -52,7 +52,7 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
-def create_app(*, repository, sessions, resolve_gateway=None, auth_backend='ldap',
+def create_app(*, repository, sessions, resolve_gateway=None, auth_backend='local',
                allowed_origins=(), upload_service=None, download_service=None,
                approval_service=None, resolve_approval_relay=None,
                identity_adapter=None, cookie_name='sfss_v2_session',

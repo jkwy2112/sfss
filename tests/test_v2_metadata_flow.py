@@ -81,7 +81,7 @@ class V2MetadataFlowTests(unittest.TestCase):
         self.repository = Repository(self.connect)
         self.token = self.sessions.issue_authenticated_human(
             principal_id='alice', verified_certificate_identity=self.office_identity,
-            auth_backend='ldap')
+            auth_backend='local')
         self.headers = {'Authorization': 'Bearer ' + self.token}
         self.body = dict(destination_zone_id='lab', filename='report.txt',
                          size_bytes=123, purpose='metadata acceptance')
@@ -140,7 +140,7 @@ class V2MetadataFlowTests(unittest.TestCase):
     def test_human_context_channels_creation_and_idempotent_retry(self):
         digest = hashlib.sha256(self.token.encode('ascii')).hexdigest()
         self.assertEqual(self.one('''SELECT token_hash,principal_id,zone_id,auth_backend
-            FROM sfss_v2.human_session'''), (digest, 'alice', 'office', 'ldap'))
+            FROM sfss_v2.human_session'''), (digest, 'alice', 'office', 'local'))
         self.assertNotEqual(digest, self.token)
         context = self.office.get('/v2/context', headers=self.headers)
         self.assertEqual(context.status_code, 200)
@@ -223,7 +223,7 @@ class V2MetadataFlowTests(unittest.TestCase):
 
     def test_revoked_own_session_is_rejected_by_api(self):
         self.assertTrue(self.sessions.revoke(self.token,
-            verified_certificate_identity=self.office_identity, auth_backend='ldap'))
+            verified_certificate_identity=self.office_identity, auth_backend='local'))
         before = self.counts()
         for path in ('/v2/context', '/v2/channels'):
             self.assert_error(self.office.get(path, headers=self.headers), 401, 'authentication_failed')

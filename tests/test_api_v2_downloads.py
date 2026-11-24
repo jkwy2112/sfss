@@ -41,7 +41,7 @@ class DownloadTests(V2FileFlowFixture):
             for owner in ('alice', 'bob'):
                 self.tokens[zone, owner] = self.sessions.issue_authenticated_human(
                     principal_id=owner, verified_certificate_identity='cert-' + zone,
-                    auth_backend='ldap')
+                    auth_backend='local')
         self.path = '/v2/transfers/' + self.transfer_id + '/content'
         self.sql("UPDATE sfss_v2.transfer SET filename=%s", ('文件 "100%".bin',))
 

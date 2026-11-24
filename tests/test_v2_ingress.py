@@ -3,9 +3,9 @@ import unittest
 from pathlib import Path
 
 from sfss.v2_ingress import (IDENTITY_HEADER, IngressConfig, IngressRefused,
-                             LocalIdentityAdapter, LdapIdentityAdapter,
+                             LocalIdentityAdapter,
                              header_gateway_resolver, resolve_gateway_identity,
-                             uri_parse, validate_ingress)
+                             validate_ingress)
 
 
 class FakeRequest:
@@ -88,21 +88,6 @@ class LocalIdentityAdapterTest(unittest.TestCase):
             with self.subTest(username=username):
                 with self.assertRaises(IdentityRejected):
                     self.adapter.authenticate(username, password)
-
-
-class LdapAdapterConfigTest(unittest.TestCase):
-    def test_uri_must_be_plain_ldap(self):
-        with self.assertRaises(IngressRefused):
-            uri_parse("ftp://directory.example")
-        with self.assertRaises(IngressRefused):
-            uri_parse("")
-        parsed = uri_parse("ldaps://directory.example.internal:636")
-        self.assertEqual("directory.example.internal", parsed.hostname)
-
-    def test_bind_template_uses_username_only(self):
-        adapter = LdapIdentityAdapter("ldaps://directory.example.internal",
-                                      user_template="cn={username},ou=people,dc=example")
-        self.assertEqual("cn=alice,ou=people,dc=example", adapter._bind_name("alice"))
 
 
 if __name__ == "__main__":

@@ -11,13 +11,12 @@
   恒覆盖客户端同名头）；本模块不解析、不信任任何浏览器自报区域头。
 - 生产启动前置条件由 validate_ingress 强制：仅 Unix socket、期望路径、
   接入层必须声明 X-Forwarded-Proto=https。
-- 身份适配器（LDAP/本地开发）在验证口令并映射 external_subject 之后才
+- 身份适配器（本地开发；Keycloak/OIDC 适配器待实现）在验证口令并映射 external_subject 之后才
   允许调用 sessions.issue_authenticated_human；绝不接受浏览器自报主体。
 """
 from __future__ import annotations
 
 import re
-import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol, Tuple
@@ -120,60 +119,3 @@ class LocalIdentityAdapter:
         if expected is None or expected != password:
             raise IdentityRejected("invalid credentials")
         return username, username
-
-
-class LdapIdentityAdapter:
-    """真实 LDAP/AD 绑定验证：成功绑定即认证，subject 为绑定得到的用户名。
-
-    ldap3 为可选依赖，仅 LDAP 模式加载；不得在日志或错误中回显口令。
-    """
-
-    name = "ldap"
-
-    def __init__(self, uri: str, user_template: str = "{username}", ca_file: str = "",
-                 receive_timeout: int = 10):
-        self.uri = uri
-        self.user_template = user_template
-        self.ca_file = ca_file
-        self.receive_timeout = receive_timeout
-
-    def _bind_name(self, username: str) -> str:
-        return self.user_template.format(username=username)
-
-    def authenticate(self, username: str, password: str) -> Tuple[str, str]:
-        if not USERNAME_PATTERN.fullmatch(username or "") or not password:
-            raise IdentityRejected("invalid identity")
-        try:
-            import ldap3  # type: ignore
-        except ImportError as exc:
-            raise IngressRefused("ldap3 is required for the LDAP identity adapter") from None
-        parsed = uri_parse(self.uri)
-        use_ssl = parsed.scheme == "ldaps"
-        tls = None
-        if use_ssl:
-            tls = ldap3.Tls(validate=ssl.CERT_REQUIRED,
-                            ca_certs_file=self.ca_file or None)
-        server = ldap3.Server(parsed.hostname, port=parsed.port or (636 if use_ssl else 389),
-                              use_ssl=use_ssl, tls=tls, connect_timeout=self.receive_timeout)
-        try:
-            connection = ldap3.Connection(server, user=self._bind_name(username), password=password,
-                                          auto_bind=True, receive_timeout=self.receive_timeout,
-                                          client_strategy=ldap3.SAFE_SYNC)
-        except Exception:
-            raise IdentityRejected("invalid credentials") from None
-        try:
-            subject = username  # 绑定即认证；subject 采用规范化用户名
-            return subject, username
-        finally:
-            try:
-                connection.unbind()
-            except Exception:
-                pass
-
-
-def uri_parse(uri: str):
-    from urllib.parse import urlparse
-    parsed = urlparse(uri)
-    if parsed.scheme not in {"ldap", "ldaps"} or not parsed.hostname:
-        raise IngressRefused("identity adapter requires a plain ldap:// or ldaps:// URI")
-    return parsed

@@ -100,7 +100,7 @@ class ApprovalTests(V2FileFlowFixture):
         self.assertEqual(self.counts(), (1, 1, 1))
         self.assertEqual(ReleaseWorker(self.connect, self.storage).run_once(), 'released')
         token = self.sessions.issue_authenticated_human(principal_id='alice',
-            verified_certificate_identity='cert-lab', auth_backend='ldap')
+            verified_certificate_identity='cert-lab', auth_backend='local')
         result = self.client.get('/v2/transfers/' + self.transfer_id + '/content',
                                  headers={'Authorization': 'Bearer ' + token})
         self.assertEqual(result.status_code, 200, result.text)
