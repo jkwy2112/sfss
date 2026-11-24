@@ -249,6 +249,10 @@ def make_handler(service: SFSSService, authenticator):
                 self.send_header("Connection", "close")
             if value is not None:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+            # 不带正文的状态码（1xx/204/304）按规范不得携带 Content-Length；其余无正文的响应
+            # （如 SSO 的 302）同样必须声明长度：HTTP/1.1 长连接下既没有 Content-Length 也不
+            # 关闭连接时，客户端（nginx 上游）无从判断正文是否结束，会一直等到 proxy_read_timeout。
+            if not (100 <= status < 200 or status in (204, 304)):
                 self.send_header("Content-Length", str(len(body)))
             for key, val in (headers or {}).items():
                 self.send_header(key, val)

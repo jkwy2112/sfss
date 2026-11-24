@@ -1262,6 +1262,7 @@ class HttpTest(unittest.TestCase):
             status, cleared, _ = self.request("POST", "/v1/auth/logout", headers={
                 "Cookie":pair, "X-SFSS-CSRF":"1"})
             self.assertEqual(204, status); self.assertIn("Max-Age=0", cleared["Set-Cookie"])
+            self.assertNotIn("Content-Length", cleared)   # 204 不得携带 Content-Length
             self.assertEqual(401, self.request("GET", "/v1/me", headers={"Cookie":pair})[0])
         finally:
             self.service.settings = original

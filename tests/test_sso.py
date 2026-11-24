@@ -188,8 +188,12 @@ class SSORouteTest(unittest.TestCase):
         status, headers = self._get("/v1/auth/sso/login")
         self.assertEqual(302, status)
         self.assertIn("/protocol/openid-connect/auth", headers["Location"])
+        self.assertEqual("0", headers.get("Content-Length"))     # 无正文的 302 必须自带 Content-Length: 0
         self.assertEqual(1, len(server._SSO_STATES))
         self.assertEqual(before + 1, self.store.one("SELECT COUNT(*) AS n FROM audit_events")["n"])
+        # 204 按规范没有正文，也不得携带 Content-Length
+        status, headers = self._get("/favicon.ico")
+        self.assertEqual((204, None), (status, headers.get("Content-Length")))
 
     def test_pending_sso_logins_expire_and_are_bounded(self):
         """待完成的登录过期即清、总量有上限，任何未登录客户端都不能让这张表只增不减。"""
