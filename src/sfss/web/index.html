@@ -405,6 +405,25 @@
           <div class="table-card card"><div class="table-heading"><h3>全局审计事件</h3><span>最近 500 条</span></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>结果</th><th>区域</th><th>对象</th><th>原因 / 详情</th></tr></thead><tbody id="admin-audit-rows"></tbody></table></div></div>
         </section>
 
+          <!-- 内容类型白名单（管理台追加自定义类型，内置类型不可删除） -->
+          <div class="card info"><h3>内容类型白名单</h3>
+            <p>只有能被明确识别的文件类型才允许放行——无法识别的内容一律隔离（fail-closed）。内置类型是安全底线，不可删除；<strong>仅平台管理员</strong>可追加自定义类型（如 DER 证书、特定工程文件格式），每次变更写入审计。<strong>生产模式下保存会触发配置指纹漂移并关闭数据面</strong>，须按变更流程重封指纹、预检并重启后恢复。</p></div>
+          <div class="table-card card"><div class="table-heading"><h3>当前生效类型</h3><button class="secondary" type="button" id="content-type-add-btn">添加自定义类型</button></div>
+            <div class="table-wrap"><table><thead><tr><th>媒体类型</th><th>扩展名</th><th>魔数（十六进制）</th><th>说明</th><th>来源</th><th>操作</th></tr></thead><tbody id="content-type-rows"></tbody></table></div>
+            <div class="table-note">魔数：文件头的十六进制字节（1-32 字节），如 DER 证书的 <code>3082</code>、PKCS#12 的 <code>30820f</code>。内容检测在内置签名之后按此清单匹配。</div>
+          </div>
+          <form id="content-type-form" class="xt-drawer" aria-labelledby="content-type-form-title" hidden>
+            <div class="xt-drawer-header"><h3 id="content-type-form-title">添加自定义类型</h3><button class="xt-drawer-close ghost" type="button" aria-label="关闭">×</button></div>
+            <div class="xt-drawer-body">
+              <label>媒体类型（MIME）<input id="ctype-media-type" placeholder="application/x-x509-ca-cert" required></label>
+              <label>扩展名（可选）<input id="ctype-extension" placeholder=".crt"></label>
+              <label>魔数（十六进制）<input id="ctype-magic-hex" placeholder="3082" required></label>
+              <small>文件头的十六进制字节序列（不带空格），检测时按前缀匹配。示例：DER 证书 <code>3082</code>，PEM 文本走纯文本通道不需要魔数。</small>
+              <label>说明<input id="ctype-label" placeholder="DER 编码 X.509 证书" required></label>
+              <button class="primary" type="submit">保存</button>
+            </div>
+          </form>
+
         <!-- 扫描器与病毒库 -->
         <section id="page-governance-scanners" class="page admin-page" hidden>
           <div class="card info" id="clamav-database-panel"><div class="config-title"><div><h3>ClamAV 病毒库管理</h3><p>手动检查并更新病毒库。扫描器加载的新版本会在下方显示。</p></div><div><button id="clamav-version-refresh" class="secondary" type="button">刷新版本</button><button id="clamav-database-update" class="primary" type="button" disabled>检查并更新病毒库</button></div></div><form id="clamav-database-upload-form"><label>离线病毒库文件（官方签名 CVD）<input id="clamav-database-file" type="file" accept=".cvd" required></label><label>病毒库类型<select id="clamav-database-kind"><option value="daily.cvd">daily.cvd（日更新库）</option><option value="main.cvd">main.cvd（基础库）</option><option value="bytecode.cvd">bytecode.cvd（字节码库）</option></select></label><button id="clamav-database-upload" class="secondary" type="submit" disabled>上传并验证更新</button><p>单个文件上限 512 MiB。验证官方签名、库类型和版本后才安装；上传失败保留原库。</p><p id="clamav-upload-status" role="status" aria-live="polite"></p></form><p id="clamav-database-version">正在查询版本…</p><p id="clamav-update-status" role="status" aria-live="polite"></p><details><summary>更新日志</summary><pre id="clamav-update-log" class="report-body"></pre></details></div>

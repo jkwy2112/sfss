@@ -21,6 +21,7 @@ import time
 from .auth import (AuthenticationError, PersistentSessions, LocalAuthenticator, ServiceTokens,
                    human_session_zone, local_credentials, local_tokens, valid_username)
 from .auth_sso import OIDCClient, SSOError
+from .types import (SIGNATURES as BUILTIN_SIGN_LIST, CustomTypeError, parse_custom_types)
 from .approvals import relay_signature
 from .roles import (can_approve as _role_can_approve, can_transfer as _role_can_transfer,
                      create_role, delete_role, get_all_roles, get_role,
@@ -1100,6 +1101,31 @@ def make_handler(service: SFSSService, authenticator):
                     handle_manager_call(delete_wecom_workflow, service.store, path[3])
                     self.audit(actor, "admin.wecom_workflow.delete", "success", details={"id": path[2]})
                     return self.respond(204)
+
+            if path[:3] == ["v1", "admin", "content-types"]:
+                if not service.store.is_global_admin(actor):
+                    raise ServiceError(403, "platform administrator required")
+                if method == "GET" and len(path) == 3:
+                    built_in = [{"media_type": media, "extension": ext, "label": media, "builtin": True}
+                                for _, media, ext in BUILTIN_SIGN_LIST]
+                    return self.respond(200, {"builtin": built_in,
+                                             "custom": service.custom_content_types()})
+                if method == "PUT" and len(path) == 3:
+                    data = self.read_json()
+                    raw_entries = data.get("custom_types")
+                    if not isinstance(raw_entries, list):
+                        raise ServiceError(400, "custom_types must be a JSON array")
+                    from .types import parse_custom_types
+                    try:
+                        entries = parse_custom_types(json.dumps(raw_entries, ensure_ascii=False))
+                    except CustomTypeError as exc:
+                        raise ServiceError(400, str(exc)) from exc
+                    service.set_custom_content_types(entries, actor)
+                    self.audit(actor, "admin.content_types.update", "success",
+                               details={"count": len(entries),
+                                        "media_types": [e["media_type"] for e in entries]})
+                    return self.respond(200, {"custom": entries, "updated": len(entries),
+                                              "restart_required": service.settings.environment == "production"})
 
             if path[:3] == ["v1", "admin", "storage-config"]:
                 if not service.store.is_global_admin(actor):

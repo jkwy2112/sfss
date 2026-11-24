@@ -18,7 +18,8 @@ from .db import MutationConflictError, Store
 from .jobs import JobQueue
 from .payload_store import StorageError, StorageIntegrityError, build_payload_store
 from .scanners import Scanner
-from .types import detect_content, extension_conflicts
+from .types import (CustomTypeError, custom_signatures, detect_content,
+                     extension_conflicts, parse_custom_types)
 from .classifiers import OutboundClassifier
 from .approvals import LocalApprovalProvider, WeComApprovalProvider
 
@@ -61,6 +62,7 @@ class SFSSService:
         self.upload_staging = settings.data_dir / "uploads"
         # F5：载荷存储统一走 store 接口（local 默认 / s3 可选，按功能分桶）
         self.payload_store = build_payload_store(settings)
+        self._custom_type_entries = None   # 缓存；为 None 时在下次检测时重新加载
         self.outbound_classifier = OutboundClassifier()
         self.last_maintenance_at = 0
         self.last_maintenance_error = ""
@@ -180,6 +182,24 @@ class SFSSService:
         reserve = int(self.store.get_config("min_free_bytes", str(self.settings.min_free_bytes)))
         return {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free,
                 "reserve_bytes": reserve, "available_bytes": max(0, usage.free - reserve)}
+
+    def custom_content_types(self):
+        """当前生效的自定义内容类型清单（admin API 管理，DB 持久化，带缓存）。"""
+        if self._custom_type_entries is None:
+            raw = self.store.get_config("custom_content_types", "[]")
+            self._custom_type_entries = parse_custom_types(raw)  # 坏数据 fail-closed（抛错）
+        return self._custom_type_entries
+
+    def set_custom_content_types(self, entries, actor: str):
+        self.store.set_config("custom_content_types", json.dumps(entries, ensure_ascii=False), actor)
+        self._custom_type_entries = list(entries)
+
+    def _detect(self, prefix: bytes):
+        """带上自定义类型的完整内容检测。"""
+        entries = self.custom_content_types()
+        detected = detect_content(prefix, custom_signatures(entries))
+        extra_ext = {e["extension"]: e["media_type"] for e in entries if e["extension"]}
+        return detected, extra_ext
 
     def require_storage_capacity(self, required_bytes: int):
         status = self.storage_status()
@@ -476,7 +496,7 @@ class SFSSService:
 
     def _register_assembled_upload(self, session: Dict, assembled: Path, sha256: str, prefix: bytes) -> Dict:
         self.require_workflow(session["direction"])
-        detected = detect_content(prefix); conflict = extension_conflicts(session["filename"], detected)
+        detected, extra_ext = self._detect(prefix); conflict = extension_conflicts(session["filename"], detected, extra_ext)
         object_id = session.get("object_id")
         if not object_id: raise RuntimeError("upload session has no planned object identity")
         now = int(time.time())
@@ -684,7 +704,7 @@ class SFSSService:
                 temporary.unlink(missing_ok=True)
             if not self._s3: target.chmod(0o600)
             if written != size: raise ServiceError(400, "request body shorter than Content-Length")
-            detected = detect_content(prefix); conflict = extension_conflicts(filename, detected); now = int(time.time())
+            detected, extra_ext = self._detect(prefix); conflict = extension_conflicts(filename, detected, extra_ext); now = int(time.time())
             retention_expires = now + int(self.store.get_config("retention_seconds", str(self.settings.retention_seconds)))
             statement = ("""INSERT INTO outbound_transfers(id,uploader,filename,size,sha256,media_type,type_known,type_conflict,state,storage_path,approval_provider,retention_expires_at,created_at,updated_at)
               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (transfer_id, actor, filename, size, digest.hexdigest(), detected.media_type,
@@ -1216,8 +1236,8 @@ class SFSSService:
             if not self._s3: target.chmod(0o600)
             if written != size:
                 raise ServiceError(400, "request body shorter than Content-Length")
-            detected = detect_content(prefix)
-            conflict = extension_conflicts(filename, detected)
+            detected, extra_ext = self._detect(prefix)
+            conflict = extension_conflicts(filename, detected, extra_ext)
             now = int(time.time())
             statement = (
                 "INSERT INTO objects(id,uploader,filename,size,sha256,media_type,type_known,type_conflict,state,storage_path,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",

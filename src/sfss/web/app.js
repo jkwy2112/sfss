@@ -328,6 +328,7 @@ async function loadPage(page){
     else if(page==="wecom-mgmt"){ await loadWecomMgmt(); }
     else if(page==="governance-scanners"){ void loadClamavDatabase(); await loadAdmin(); }
     else if(page==="storage-mgmt"){ await loadStorageMgmt(); }
+    else if(page==="system-config"){ void loadContentTypes(); }
     else if(page==="user-mgmt"||page==="role-mgmt"){ await loadAdmin(); void loadRoles(); }
     else if(ADMIN_PAGES.has(page)){ await loadAdmin(); }
   }catch(err){ toast(err.message); }
@@ -994,6 +995,57 @@ $("#wecom-form")?.addEventListener("submit",async e=>{e.preventDefault();
     toast("工作流已添加");closeDrawer("wecom-form");await loadWecomMgmt();}catch(e){toast(e.message);}});
 
 // ---- 存储管理（F5 前端） ----
+// ---- 内容类型白名单（管理台追加自定义类型）----
+async function loadContentTypes(){
+  try{
+    const data=await api("/v1/admin/content-types");
+    const rows=$("#content-type-rows"); if(!rows) return;
+    rows.replaceChildren();
+    const all=[
+      ...data.builtin.map(t=>({...t,builtin:true})),
+      ...data.custom.map(t=>({...t,builtin:false})),
+    ];
+    if(!all.length){rows.append(emptyRow(6,"暂无类型"));}
+    all.forEach(t=>{
+      const tr=document.createElement("tr");
+      const del=document.createElement("td");
+      if(!t.builtin){
+        del.append(actionButton("删除",async()=>{
+          if(!confirm(`删除自定义类型 ${t.label}（${t.media_type}）？`))return;
+          const current=data.custom.filter(c=>c.media_type!==t.media_type);
+          try{
+            const result=await api("/v1/admin/content-types",{method:"PUT",json:{custom_types:current}});
+            toast(result.restart_required?"已删除；生产模式需重封指纹并重启后生效":"已删除");await loadContentTypes();
+          }catch(e){toast(e.message);}
+        },true));
+      }else del.textContent="—";
+      tr.append(cell(t.media_type),cell(t.extension||"—"),
+        cell(t.builtin?"（内置）":t.magic_hex),cell(t.label),
+        cell(t.builtin?"内置":"自定义",t.builtin?"":"status-enabled"),del);
+      rows.append(tr);
+    });
+  }catch(err){/* 非管理员或无权限时静默 */}
+}
+$("#content-type-add-btn")?.addEventListener("click",()=>{
+  editing.contentType=null; openDrawer("content-type-form");
+});
+$("#content-type-form")?.addEventListener("submit",async e=>{
+  e.preventDefault();
+  const mediaType=$("#ctype-media-type").value.trim().toLowerCase();
+  const extension=$("#ctype-extension").value.trim().toLowerCase();
+  const magicHex=$("#ctype-magic-hex").value.trim().replace(/\s+/g,"").toLowerCase();
+  const label=$("#ctype-label").value.trim();
+  if(!mediaType||!magicHex||!label){toast("媒体类型、魔数、说明必填");return;}
+  try{
+    const current=await api("/v1/admin/content-types");
+    const custom=current.custom.filter(c=>c.media_type!==mediaType);
+    custom.push({media_type:mediaType,extension,magic_hex:magicHex,label});
+    const result=await api("/v1/admin/content-types",{method:"PUT",json:{custom_types:custom}});
+    toast(result.restart_required?"已保存；生产模式需重封指纹并重启后生效":"自定义类型已保存");
+    closeDrawer("content-type-form");await loadContentTypes();
+  }catch(err){toast(err.message);}
+});
+
 async function loadStorageMgmt(){
   try{
     const data=await api("/v1/admin/storage-config");

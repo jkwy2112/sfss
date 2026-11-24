@@ -1277,3 +1277,58 @@ class HttpTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContentTypesAuthorizationTest(unittest.TestCase):
+    """内容类型白名单：仅平台管理员可读写（普通用户 403，且不改变生效清单）。"""
+
+    # 复用 HttpTest 的夹具与请求助手，但不继承其用例（继承会把它们在本类的 setUp 下重跑）
+    request = HttpTest.request
+    tearDown = HttpTest.tearDown
+
+    def setUp(self):
+        HttpTest.setUp(self)
+        # 同一认证器同时认识管理员与普通用户的静态令牌：alice 能通过认证（否则测到的是 401 而非权限 403）
+        admin_auth = LocalAuthenticator({"adm": "admin", "a": "alice"}, {}, self.service.store)
+        self.handler_type = make_handler(self.service, admin_auth)
+        self.admin_headers = {"Authorization": "Bearer adm", "Content-Type": "application/json"}
+        self.alice_headers = {"Authorization": "Bearer a", "Content-Type": "application/json"}
+
+    def test_only_platform_admin_can_read_or_write_content_types(self):
+        evil = json.dumps({"custom_types": [{"media_type": "application/x-evil", "extension": ".evil",
+                                             "magic_hex": "deadbeef", "label": "evil"}]}).encode()
+        status, _, _ = self.request("GET", "/v1/admin/content-types", headers=self.alice_headers)
+        self.assertEqual(403, status)
+        status, _, _ = self.request("PUT", "/v1/admin/content-types", evil,
+                                 {**self.alice_headers, "Content-Length": str(len(evil))})
+        self.assertEqual(403, status)
+        self.assertEqual([], self.service.custom_content_types())   # 普通用户无法改变现状
+
+        status, _, payload = self.request("GET", "/v1/admin/content-types", headers=self.admin_headers)
+        self.assertEqual(200, status)
+        document = json.loads(payload)
+        self.assertIn("application/pdf", [t["media_type"] for t in document["builtin"]])
+        self.assertEqual([], document["custom"])
+
+        status, _, payload = self.request("PUT", "/v1/admin/content-types", evil,
+                                       {**self.admin_headers, "Content-Length": str(len(evil))})
+        self.assertEqual(200, status)
+        self.assertEqual("application/x-evil", self.service.custom_content_types()[0]["media_type"])
+        event = self.service.store.one("SELECT details FROM audit_events WHERE action='admin.content_types.update'")
+        self.assertIn("application/x-evil", event["details"])   # 变更留痕
+
+    def test_content_types_reject_malformed_or_unsafe_definitions(self):
+        for bad in (
+            [{"media_type": "application/pdf", "magic_hex": "25504446", "label": "冒充内置"}],
+            [{"media_type": "application/x", "magic_hex": "zz", "label": "坏魔数"}],
+            [{"media_type": "application/x", "magic_hex": "ab", "label": ""}],
+            [{"media_type": "application/x", "magic_hex": "ab" * 33, "label": "魔数过长"}],
+            [{"media_type": "not a mime", "magic_hex": "ab", "label": "x"}],
+            "not-a-list",
+        ):
+            with self.subTest(bad=bad):
+                body = json.dumps({"custom_types": bad}).encode()
+                status, _, _ = self.request("PUT", "/v1/admin/content-types", body,
+                                         {**self.admin_headers, "Content-Length": str(len(body))})
+                self.assertEqual(400, status)
+                self.assertEqual([], self.service.custom_content_types())   # 失败不改变现状

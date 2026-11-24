@@ -18,6 +18,7 @@ from sfss.jobs import InlineJobQueue, JobQueue, ThreadJobQueue
 from sfss.scanners import MockScanner, ScanResult, Scanner, YaraScanner
 from sfss.server import create_runtime, validate_bind_host, validate_listener
 from sfss.service import SFSSService, ServiceError
+from sfss.types import extension_conflicts
 
 
 class ErrorScanner(Scanner):
@@ -265,6 +266,35 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual("", self.store.one("SELECT storage_path FROM objects WHERE id=?", (obj["id"],))["storage_path"])
         event = self.store.one("SELECT details FROM audit_events WHERE action='payload.archived' AND object_id=?", (obj["id"],))
         self.assertIn("sfss-archive", event["details"])
+
+    def test_admin_content_type_allowlist_releases_der_certificate(self):
+        """管理员追加 DER 证书类型后，同一二进制从隔离变为放行。"""
+        der = bytes.fromhex("30820331") + b"\x30\x82\x02\x19\xa0\x03\x02\x01\x02" + b"\x00" * 64
+        # 未配置自定义类型：DER 二进制被隔离
+        obj = self.upload("ca_root.crt", der)
+        final = self.service.get_object(obj["id"])
+        self.assertEqual("quarantined", final["state"])
+        detail = json.loads(final["scan_detail"])
+        self.assertTrue(any("unknown file content type" in r.get("detail", "") for r in detail))
+        # 管理员追加 DER 证书类型
+        self.service.set_custom_content_types(
+            [{"media_type": "application/x-x509-ca-cert", "extension": ".crt",
+              "magic_hex": "3082", "label": "DER X.509"}], "admin")
+        detected, extra = self.service._detect(der[:8192])
+        self.assertTrue(detected.known)
+        self.assertEqual("application/x-x509-ca-cert", detected.media_type)
+        self.assertFalse(extension_conflicts("ca_root.crt", detected, extra))
+        # 同一文件重新上传：放行
+        obj2 = self.upload("ca_root.crt", der)
+        final2 = self.service.get_object(obj2["id"])
+        self.assertEqual("released", final2["state"])
+        # 扩展名冲突仍被拦截（.crt 声明与检测到的 zip 冲突）
+        self.assertTrue(extension_conflicts("ca_root.zip", detected, extra))
+        # 清除缓存验证 fail-closed：坏数据抛错
+        self.store.set_config("custom_content_types", "{bad json", "admin")
+        self.service._custom_type_entries = None
+        with self.assertRaises(Exception):
+            self.service.custom_content_types()
 
     def test_scan_progress_visible_during_scan_is_replaced_by_final_verdicts(self):
         seen = []
