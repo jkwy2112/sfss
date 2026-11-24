@@ -9,7 +9,6 @@ import platform
 from pathlib import Path
 import re
 import stat
-import string
 from urllib.parse import urlparse
 
 
@@ -123,12 +122,6 @@ class Settings:
     job_workers: int = 2
     job_lease_seconds: int = 15 * 60
     job_max_attempts: int = 3
-    ldap_uri: str = "ldap://127.0.0.1:389"
-    ldap_base_dn: str = "dc=example,dc=com"
-    ldap_user_template: str = "uid={username},{base_dn}"
-    ldap_fallback_admin: str = ""
-    ldap_ca_file: str = ""
-    ldap_ca_sha256: str = ""
     allow_basic_auth: bool = True
     max_active_uploads_per_user: int = 4
     max_staged_bytes_per_user: int = 4 * 1024 * 1024 * 1024
@@ -217,12 +210,6 @@ class Settings:
             job_workers=int(os.getenv("SFSS_JOB_WORKERS", "2")),
             job_lease_seconds=int(os.getenv("SFSS_JOB_LEASE_SECONDS", str(15 * 60))),
             job_max_attempts=int(os.getenv("SFSS_JOB_MAX_ATTEMPTS", "3")),
-            ldap_uri=os.getenv("SFSS_LDAP_URI", "ldap://127.0.0.1:389"),
-            ldap_base_dn=os.getenv("SFSS_LDAP_BASE_DN", "dc=example,dc=com"),
-            ldap_user_template=os.getenv("SFSS_LDAP_USER_TEMPLATE", "uid={username},{base_dn}"),
-            ldap_fallback_admin=os.getenv("SFSS_LDAP_FALLBACK_ADMIN", "").strip(),
-            ldap_ca_file=os.getenv("SFSS_LDAP_CA_FILE", ""),
-            ldap_ca_sha256=os.getenv("SFSS_LDAP_CA_SHA256", "").lower().strip(),
             allow_basic_auth=os.getenv("SFSS_ALLOW_BASIC_AUTH", "true").lower() in {"1", "true", "yes"},
             max_active_uploads_per_user=int(os.getenv("SFSS_MAX_ACTIVE_UPLOADS_PER_USER", "4")),
             max_staged_bytes_per_user=int(os.getenv("SFSS_MAX_STAGED_BYTES_PER_USER", str(4 * 1024 * 1024 * 1024))),
@@ -350,6 +337,12 @@ class Settings:
                 raise ValueError("SFSS_S3_BUCKET_PREFIX must be 3-40 characters")
             if self.s3_archive_enabled and self.storage_backend != "s3":
                 raise ValueError("SFSS_S3_ARCHIVE_ENABLED requires SFSS_STORAGE_BACKEND=s3")
+            # 生产环境的 S3 端点必须 HTTPS；隔离的内部端点（如 minio 容器）需显式放行，该开关计入配置指纹。
+            # 这条规则此前被缩进在 oidc 分支里：只对 SSO 后端生效，且本地存储也会被误判。
+            if self.environment == "production" and not self.s3_endpoint_url.startswith("https://") \
+                    and not self.s3_allow_insecure_endpoint:
+                raise ValueError("production S3 endpoint must use HTTPS, or set "
+                                 "SFSS_S3_ALLOW_INSECURE_ENDPOINT=true for an isolated internal endpoint")
         if self.auth_backend == "oidc":
             if not self.sso_issuer_url.startswith(("http://", "https://")):
                 raise ValueError("SFSS_SSO_ISSUER_URL must be http(s)://")
@@ -359,38 +352,16 @@ class Settings:
                     and not self.sso_allow_insecure_endpoint:
                 raise ValueError("production SSO issuer must use HTTPS, or set "
                                  "SFSS_SSO_ALLOW_INSECURE_ENDPOINT=true for an isolated internal Keycloak")
-            if self.environment == "production" and not self.s3_endpoint_url.startswith("https://") \
-                    and not self.s3_allow_insecure_endpoint:
-                raise ValueError("production S3 endpoint must use HTTPS, or set "
-                                 "SFSS_S3_ALLOW_INSECURE_ENDPOINT=true for an isolated internal endpoint")
         # SFSS_ZONES 已在 __post_init__ 解析；ZoneSpecError 是 ValueError 子类，
         # 非法清单在构造时即失败关闭。
-        if self.auth_backend not in {"local", "ldap", "oidc"}:
-            raise ValueError("SFSS_AUTH_BACKEND must be local, oidc, or ldap (deprecated)")
-        if self.auth_backend == "ldap":
-            try:
-                parsed_ldap = urlparse(self.ldap_uri)
-                _ = parsed_ldap.port
-                if (parsed_ldap.scheme not in {"ldap", "ldaps"} or not parsed_ldap.hostname or
-                        parsed_ldap.username or parsed_ldap.password or parsed_ldap.path not in {"", "/"} or
-                        parsed_ldap.query or parsed_ldap.fragment):
-                    raise ValueError
-            except ValueError as exc:
-                raise ValueError("SFSS_LDAP_URI must be a plain ldap:// or ldaps:// host endpoint") from exc
-            try:
-                fields = {field for _, field, _, _ in string.Formatter().parse(self.ldap_user_template) if field}
-                if "username" not in fields or not fields.issubset({"username", "base_dn"}): raise ValueError
-                self.ldap_user_template.format(username="preflight", base_dn=self.ldap_base_dn)
-            except (KeyError, ValueError, IndexError) as exc:
-                raise ValueError("SFSS_LDAP_USER_TEMPLATE must use only {username} and optional {base_dn}") from exc
-            if self.ldap_fallback_admin:
-                identity_style = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._@+\-]{0,126}[A-Za-z0-9])?\Z")
-                if not identity_style.fullmatch(self.ldap_fallback_admin):
-                    raise ValueError("SFSS_LDAP_FALLBACK_ADMIN must be a single valid username")
-            bootstrap = [value.strip() for value in self.bootstrap_admins.split(",") if value.strip()]
+        if self.auth_backend not in {"local", "oidc"}:
+            raise ValueError("SFSS_AUTH_BACKEND must be local or oidc")
+        if self.auth_backend == "oidc":
+            # 引导管理员在首次 SSO 登录时获得平台管理员身份，必须是合法的用户名
             identity_pattern = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._@+\-]{0,126}[A-Za-z0-9])?\Z")
+            bootstrap = [value.strip() for value in self.bootstrap_admins.split(",") if value.strip()]
             if any(not identity_pattern.fullmatch(value) for value in bootstrap):
-                raise ValueError("SFSS_BOOTSTRAP_ADMINS contains an invalid LDAP identity")
+                raise ValueError("SFSS_BOOTSTRAP_ADMINS contains an invalid identity")
         if not math.isfinite(self.clamav_scan_timeout_seconds) or not 0 < self.clamav_scan_timeout_seconds <= 86400:
             raise ValueError("SFSS_CLAMAV_SCAN_TIMEOUT_SECONDS must be positive and at most 86400 seconds")
         if self.clamav_config_file and not Path(self.clamav_config_file).is_absolute():
@@ -449,22 +420,6 @@ class Settings:
         if not re.fullmatch(r"[0-9a-f]{64}", self.expected_config_sha256):
             errors.append("production expected configuration SHA-256 is required")
         if self.auth_backend == "local": errors.append("local authentication is forbidden in production")
-        if self.auth_backend == "ldap":
-            if urlparse(self.ldap_uri).scheme.lower() != "ldaps": errors.append("production LDAP must use ldaps://")
-            if not self.ldap_base_dn.strip(): errors.append("production LDAP base DN is required")
-            if not self.bootstrap_admins.strip(): errors.append("production LDAP requires explicit bootstrap administrators")
-            if not self.ldap_ca_file or not Path(self.ldap_ca_file).is_absolute():
-                errors.append("production LDAP requires an absolute CA certificate path")
-            if not re.fullmatch(r"[0-9a-f]{64}", self.ldap_ca_sha256):
-                errors.append("production LDAP CA SHA-256 is required")
-            else:
-                try:
-                    if not hmac.compare_digest(
-                            trusted_artifact_sha256(self.ldap_ca_file, "production LDAP CA"),
-                            self.ldap_ca_sha256):
-                        errors.append("production LDAP CA SHA-256 does not match")
-                except ValueError as exc: errors.append(str(exc))
-            if self.allow_basic_auth: errors.append("per-request LDAP Basic authentication must be disabled")
         if self.dev_tokens_enabled: errors.append("development bearer tokens must be disabled")
         if self.session_ttl_seconds > 3600:
             errors.append("production human session lifetime must not exceed 3600 seconds")
@@ -523,6 +478,4 @@ class Settings:
             errors.append("production storage safety reserve must be at least 1 GiB")
         if self.allow_local_approval:
             errors.append("local outbound approval is forbidden in production")
-        if self.auth_backend == "ldap" and self.ldap_ca_file and not Path(self.ldap_ca_file).is_file():
-            errors.append("production LDAP CA certificate file is unavailable")
         if errors: raise ValueError("unsafe production configuration: " + "; ".join(errors))

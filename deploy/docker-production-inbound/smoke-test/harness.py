@@ -57,6 +57,9 @@ def main():
     parser.add_argument("--clamav-image", help="explicit versioned image source override")
     parser.add_argument("--offline-images", action="store_true", help="use already cached digest-bearing base images")
     args = parser.parse_args()
+    raise SystemExit("smoke-test 暂不可用：本夹具仍以合成 LDAP 目录登录，而 LDAP 认证已移除。"
+                     "需先把身份引导改造为 Keycloak SSO（SFSS_AUTH_BACKEND=oidc）再运行；"
+                     "现状与待办见 docs/DOCKER_INBOUND_ACCEPTANCE.md。")
     package = Path(__file__).resolve().parent.parent
     fixture = Path(tempfile.mkdtemp(prefix="sfss-production-qa-"))
     project = "sfss-prod-qa-" + secrets.token_hex(5)

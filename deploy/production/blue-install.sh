@@ -15,6 +15,8 @@
 #   /etc/sfss/tls/zone-gateway-ca.pem + .crl.pem           网关 CA 与 CRL
 #   nginx、Python 3.12+、本机 clamd(127.0.0.1:3310)、LDAPS 可达
 set -euo pipefail
+echo "错误: LDAP 认证已移除（登录统一经 Keycloak SSO）。本脚本仍按 LDAPS 引导部署，已失效；待改造为 SSO 引导后方可使用。" >&2
+exit 1
 
 MODE=""
 ANSWERS=""

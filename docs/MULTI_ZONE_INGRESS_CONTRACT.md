@@ -1,5 +1,7 @@
 # V2 API 接入与会话边界
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 状态：实现契约；尚未部署 V2 HTTP 入口。本文约束数据库模块与后续 ASGI 适配层的接线方式，不能用普通浏览器请求头代替可信上下文。
 
 ## 1. 信任路径

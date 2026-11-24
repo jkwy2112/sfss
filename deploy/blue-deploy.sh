@@ -12,6 +12,8 @@
 #   /opt/sfss/venv、/srv/sfss-{inbound,outbound}、systemd 两单元、
 #   /etc/nginx/sfss/{blue-core.conf,edge.conf,admin.conf}
 set -euo pipefail
+echo "错误: LDAP 认证已移除（登录统一经 Keycloak SSO）。本脚本仍按 LDAPS 引导部署，已失效；待改造为 SSO 引导后方可使用。" >&2
+exit 1
 
 MODE="${1:-}"
 [[ "$MODE" == "pilot" || "$MODE" == "production" ]] || { echo "用法: $0 {pilot|production}"; exit 1; }

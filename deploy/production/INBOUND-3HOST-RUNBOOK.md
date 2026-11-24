@@ -1,5 +1,7 @@
 # SFSS 入站系统生产部署手册（三主机拓扑 · 方案B）
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 > 适用范围：**入站系统（System 1）**——绿区上传 → 蓝区隔离/扫描 → 红区只读下载。
 > 拓扑：**三主机精简部署**（green-gw / red-gw / blue-in，管理面合并到蓝区主机 9443）。
 > 本手册偏离 `deploy/production/README.md` 的四主机基线，差异点见第 0.2 节，

@@ -1,5 +1,7 @@
 # SFSS 外发系统生产部署（红区上传 → 审批 → 绿区下载）
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 本文是 [deploy/production/README.md](README.md) 的外发系统（System 2）专项补充，覆盖完整数据流：
 
 ```

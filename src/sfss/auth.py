@@ -1,15 +1,12 @@
 from abc import ABC, abstractmethod
-import base64
 import json
 import secrets
 import hashlib
-import ssl
 import time
 import uuid
 import re
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
-from urllib.parse import urlparse
 
 from .db import MutationConflictError
 
@@ -130,7 +127,7 @@ class PersistentSessions:
         self.ttl_seconds = max(60, ttl_seconds)
         self.idle_seconds = max(60, idle_seconds)
         self.max_sessions_per_user = max(1, max_sessions_per_user)
-        if auth_backend not in {"local", "ldap", "oidc"}: raise ValueError("invalid session authentication backend")
+        if auth_backend not in {"local", "oidc"}: raise ValueError("invalid session authentication backend")
         self.auth_backend = auth_backend
         # 会话可绑定入口：默认保持既有集合；部署时传入区域注册表的 session_ids。
         self._allowed_zones = (allowed_zones if callable(allowed_zones) else
@@ -362,127 +359,6 @@ class LocalAuthenticator(Authenticator):
 
     def set_enabled(self, username: str, enabled: bool, *, audit=None):
         self.mutate_account(username, enabled=enabled, audit=audit)
-
-
-class LDAPAuthenticator(Authenticator):
-    """LDAP/AD adapter. ldap3 is optional and loaded only in LDAP mode."""
-
-    def __init__(self, server_uri: str, base_dn: str, user_template: str = "{username}", store=None,
-                 session_ttl_seconds: int = 8 * 3600, ca_file: str = "", allow_basic: bool = True,
-                 session_idle_seconds: int = 30 * 60, max_sessions_per_user: int = 3,
-                 bootstrap_admins: str = "", fallback_admin: str = "",
-                 fallback_credentials: Optional[Dict[str, str]] = None,
-                 allowed_zones=None):
-        self.server_uri = server_uri
-        self.base_dn = base_dn
-        self.user_template = user_template
-        self.store = store
-        self.ca_file = ca_file
-        self.allow_basic = allow_basic
-        self.bootstrap_admins = {value.strip() for value in bootstrap_admins.split(",") if value.strip()}
-        # Break-glass identity: exactly one username may authenticate against the
-        # local password store when the directory is unreachable or misconfigured.
-        self.fallback_admin = (fallback_admin or "").strip()
-        self.fallback_credentials = dict(fallback_credentials or {})
-        self.sessions = (PersistentSessions(store, session_ttl_seconds, session_idle_seconds,
-                                            max_sessions_per_user, "ldap",
-                                            allowed_zones=allowed_zones) if store else None)
-        self.service_tokens = ServiceTokens(store) if store else None
-
-    def authenticate(self, headers) -> Identity:
-        value = headers.get("Authorization", "")
-        if value.startswith("Bearer ") and self.sessions:
-            try: return self.sessions.authenticate(value[7:], human_session_zone(headers))
-            except AuthenticationError:
-                if self.service_tokens: return self.service_tokens.authenticate(value[7:])
-                raise
-        if not self.allow_basic or not value.startswith("Basic "):
-            raise AuthenticationError("LDAP mode requires a bearer session")
-        try:
-            raw = base64.b64decode(value[6:], validate=True).decode("utf-8")
-            username, password = raw.split(":", 1)
-            self._bind(username, password)
-        except Exception as exc:
-            if isinstance(exc, AuthenticationError): raise
-            raise AuthenticationError("LDAP authentication failed") from exc
-        return Identity(username)
-
-    def _bind(self, username: str, password: str):
-        if not valid_username(username) or not password: raise AuthenticationError("invalid username or password")
-        if self.store:
-            principal = self.store.one("SELECT principal_type,enabled FROM users WHERE username=?", (username,))
-            if principal and (principal["principal_type"] != "human" or not principal["enabled"]):
-                raise AuthenticationError("interactive login is disabled for this principal")
-        try:
-            import ldap3  # type: ignore
-            parsed = urlparse(self.server_uri)
-            if parsed.scheme not in {"ldap", "ldaps"} or not parsed.hostname:
-                raise AuthenticationError("invalid LDAP server URI")
-            use_ssl = parsed.scheme == "ldaps"
-            tls = ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=self.ca_file or None) if use_ssl else None
-            server = ldap3.Server(parsed.hostname, port=parsed.port or (636 if use_ssl else 389),
-                                  use_ssl=use_ssl, tls=tls, connect_timeout=10)
-            bind_name = self.user_template.format(username=username, base_dn=self.base_dn)
-            connection = ldap3.Connection(server, user=bind_name, password=password, auto_bind=True,
-                                          receive_timeout=10, client_strategy=ldap3.SAFE_SYNC)
-            connection.unbind()
-        except AuthenticationError: raise
-        except Exception as exc: raise AuthenticationError("LDAP authentication failed") from exc
-
-    def _verify_fallback(self, username: str, password: str) -> bool:
-        if not self.fallback_admin or username != self.fallback_admin or not password:
-            return False
-        if self.store:
-            account = self.store.one(
-                "SELECT a.*,u.enabled AS principal_enabled,u.principal_type FROM local_accounts a "
-                "JOIN users u ON u.username=a.username WHERE a.username=?", (username,))
-            if account:
-                if (not account["enabled"] or not account["principal_enabled"] or
-                        account["principal_type"] != "human"):
-                    return False
-                candidate = LocalAuthenticator._hash(password, account["password_salt"])
-                return secrets.compare_digest(account["password_hash"], candidate)
-            # No durable local account (LDAP mode never seeds one). Accept the
-            # configured credential only outside production; a production
-            # deployment must provision the break-glass account offline.
-            import os
-            if os.getenv("SFSS_ENVIRONMENT", "development") == "production":
-                return False
-        expected = self.fallback_credentials.get(username)
-        return bool(expected and secrets.compare_digest(expected, password))
-
-    def login(self, username: str, password: str, zone: str = "development", *, audit=None) -> str:
-        fallback_used = False
-        try:
-            self._bind(username, password)
-        except AuthenticationError:
-            # The designated break-glass administrator may sign in locally when
-            # the directory cannot authenticate it (outage, misconfiguration,
-            # or the account simply not existing in the directory yet).
-            if not self._verify_fallback(username, password):
-                raise
-            fallback_used = True
-        if not self.sessions: raise AuthenticationError("persistent LDAP session store unavailable")
-        # A bootstrap administrator keeps its platform grant on first login;
-        # the upsert never demotes an already-promoted identity. The fallback
-        # administrator is always a platform administrator by definition.
-        is_bootstrap = int(username in self.bootstrap_admins or fallback_used)
-        audited = dict(audit) if audit is not None else None
-        if fallback_used and audited is not None:
-            details = dict(audited.get("details") or {})
-            details["ldap_fallback"] = True
-            audited["details"] = details
-        return self.sessions.issue(username, zone, audit=audited, pre_statements=((
-            "INSERT INTO users(username,global_admin,principal_type,enabled) VALUES(?,?,'human',1) "
-            "ON CONFLICT(username) DO UPDATE SET global_admin=MAX(users.global_admin,excluded.global_admin)",
-            (username, is_bootstrap)),))
-
-    def logout(self, headers, *, audit=None):
-        value = headers.get("Authorization", "")
-        if value.startswith("Bearer ") and self.sessions:
-            self.sessions.revoke(value[7:], audit=audit)
-            return audit is not None
-        return False
 
 
 def local_tokens(dev_users: str) -> Dict[str, str]:

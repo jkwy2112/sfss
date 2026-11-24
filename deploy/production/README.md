@@ -1,5 +1,7 @@
 # SFSS 生产部署套件（两系统拆分）
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 本目录提供在实际四区网络中部署 SFSS 的脚本与操作说明。生产按 [deploy/README.md](../README.md) 的两系统拆分执行，**每台蓝区主机只运行一个单用途系统**：
 
 | 系统 | 数据流 | 蓝区主机名 | 数据目录 | 套接字 |

@@ -3,16 +3,12 @@
 #
 # 用法:
 #   scripts/dev_split.sh start       [端口in] [端口out]  # 本地账号模式(默认 8081/8082)
-#   scripts/dev_split.sh start-ldap  [端口in] [端口out]  # LDAP 登录模式(默认 8081/8082)
 #   scripts/dev_split.sh stop | status | restart         # restart 沿用上次模式
 #
 # 系统 1(inbound): 绿区上传 -> 扫描 -> 红区本人下载      http://127.0.0.1:${IN_PORT}/green
 # 系统 2(outbound): 红区上传 -> 审批 -> 绿区本人下载      http://127.0.0.1:${OUT_PORT}/red
 #
 # 本地模式: admin/admin123, alice/alice123; 首次启动自动启用外发策略并创建审批员 bob/bob12345。
-# LDAP 模式: 登录走 LDAP bind(默认 uid={username},ou=People,dc=eryajf,dc=net),首次启动自动
-#           启用外发策略、授予 SFSS_BOOTSTRAP_ADMINS 审批员。
-#           需要 Python 环境安装 ldap3: uv pip install --python .venv/bin/python ldap3==2.9.1
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,13 +16,6 @@ RUN_DIR="${SFSS_DEV_RUN_DIR:-/tmp/sfss-dev}"
 IN_PORT="${2:-8081}"
 OUT_PORT="${3:-8082}"
 
-# ---- LDAP 目录参数(可用环境变量覆盖) ----
-LDAP_URI="${SFSS_DEV_LDAP_URI:-ldap://localhost:389}"
-LDAP_BASE_DN="${SFSS_DEV_LDAP_BASE_DN:-dc=eryajf,dc=net}"
-LDAP_USER_TEMPLATE="${SFSS_DEV_LDAP_USER_TEMPLATE:-}"
-if [[ -z "$LDAP_USER_TEMPLATE" ]]; then LDAP_USER_TEMPLATE='uid={username},ou=People,{base_dn}'; fi
-LDAP_ADMIN_USER="${SFSS_DEV_LDAP_ADMIN_USER:-testuser}"
-LDAP_ADMIN_PASSWORD="${SFSS_DEV_LDAP_ADMIN_PASSWORD:-123456}"
 
 inbound_running() { [[ -f "$RUN_DIR/inbound.pid" ]] && kill -0 "$(cat "$RUN_DIR/inbound.pid")" 2>/dev/null; }
 outbound_running() { [[ -f "$RUN_DIR/outbound.pid" ]] && kill -0 "$(cat "$RUN_DIR/outbound.pid")" 2>/dev/null; }
@@ -34,12 +23,7 @@ outbound_running() { [[ -f "$RUN_DIR/outbound.pid" ]] && kill -0 "$(cat "$RUN_DI
 api() { curl -sS -m 10 "$@"; }
 
 python_bin() {
-  # LDAP 模式依赖 ldap3;优先使用仓库 venv(已安装 ldap3),否则回退系统 python3。
-  if [[ "$MODE" == "ldap" && -x "$REPO/.venv/bin/python" ]] && "$REPO/.venv/bin/python" -c "import ldap3" 2>/dev/null; then
-    echo "$REPO/.venv/bin/python"
-  else
-    echo "${PYTHON:-python3}"
-  fi
+  echo "${PYTHON:-python3}"
 }
 
 start_one() {
@@ -72,30 +56,6 @@ do_start() {
   if inbound_running && outbound_running; then
     echo "已在运行: inbound( $(cat "$RUN_DIR/inbound.pid") ) outbound( $(cat "$RUN_DIR/outbound.pid") )"; exit 0
   fi
-  if [[ "$mode" == "ldap" ]]; then
-    if ! "$(python_bin)" -c "import ldap3" 2>/dev/null; then
-      echo "错误: LDAP 模式需要 ldap3,请执行: uv pip install --python .venv/bin/python ldap3==2.9.1"; exit 1
-    fi
-    start_one inbound "$IN_PORT" "$RUN_DIR/in" "$RUN_DIR/in.log" \
-      env SFSS_AUTH_BACKEND=ldap SFSS_LDAP_URI="$LDAP_URI" SFSS_LDAP_BASE_DN="$LDAP_BASE_DN" \
-          SFSS_LDAP_USER_TEMPLATE="$LDAP_USER_TEMPLATE" SFSS_BOOTSTRAP_ADMINS="$LDAP_ADMIN_USER" \
-          SFSS_LDAP_FALLBACK_ADMIN=admin SFSS_LOCAL_CREDENTIALS=admin:123456
-    echo "[inbound]  pid $(cat "$RUN_DIR/inbound.pid")  http://127.0.0.1:${IN_PORT}/green  (LDAP 登录)"
-    start_one outbound "$OUT_PORT" "$RUN_DIR/out" "$RUN_DIR/out.log" \
-      env SFSS_AUTH_BACKEND=ldap SFSS_LDAP_URI="$LDAP_URI" SFSS_LDAP_BASE_DN="$LDAP_BASE_DN" \
-          SFSS_LDAP_USER_TEMPLATE="$LDAP_USER_TEMPLATE" SFSS_BOOTSTRAP_ADMINS="$LDAP_ADMIN_USER" \
-          SFSS_LDAP_FALLBACK_ADMIN=admin SFSS_LOCAL_CREDENTIALS=admin:123456
-    echo "[outbound] pid $(cat "$RUN_DIR/outbound.pid")  http://127.0.0.1:${OUT_PORT}/red  (LDAP 登录)"
-    bootstrap_ldap
-    echo
-    echo "入口(LDAP 用户直接登录,如 $LDAP_ADMIN_USER):"
-    echo "  绿区上传(个人空间)   http://127.0.0.1:${IN_PORT}/green"
-    echo "  红区下载(本人文件)   http://127.0.0.1:${IN_PORT}/red"
-    echo "  红区外发上传         http://127.0.0.1:${OUT_PORT}/red"
-    echo "  绿区下载已放行外发   http://127.0.0.1:${OUT_PORT}/green"
-    echo "  管理后台             http://127.0.0.1:${IN_PORT}/admin  http://127.0.0.1:${OUT_PORT}/admin"
-    echo "  (LDAP 管理员: $LDAP_ADMIN_USER / 本地兜底管理员: admin/123456 — LDAP 故障时仍可登录管理台)"
-  else
     start_one inbound "$IN_PORT" "$RUN_DIR/in" "$RUN_DIR/in.log" env
     echo "[inbound]  pid $(cat "$RUN_DIR/inbound.pid")  http://127.0.0.1:${IN_PORT}/green   (admin/admin123)"
     start_one outbound "$OUT_PORT" "$RUN_DIR/out" "$RUN_DIR/out.log" env
@@ -108,7 +68,6 @@ do_start() {
     echo "  红区外发上传         http://127.0.0.1:${OUT_PORT}/red    (alice/alice123)"
     echo "  绿区下载已放行外发   http://127.0.0.1:${OUT_PORT}/green  (上传者本人)"
     echo "  管理后台(两系统独立) http://127.0.0.1:${IN_PORT}/admin  http://127.0.0.1:${OUT_PORT}/admin"
-  fi
   echo "停止: scripts/dev_split.sh stop"
 }
 
@@ -134,25 +93,6 @@ bootstrap_local() {
     -d '{"approver":true}' > /dev/null
 }
 
-bootstrap_ldap() {
-  # bootstrap 管理员登录(触发 global_admin 授权)
-  local token
-  token=$(login_token "$OUT_PORT" "$LDAP_ADMIN_USER" "$LDAP_ADMIN_PASSWORD" admin)
-  if [[ -z "$token" ]]; then
-    echo "[outbound] 警告:LDAP 管理员 $LDAP_ADMIN_USER 登录失败,跳过自动初始化"; return 0
-  fi
-  if ! api "http://127.0.0.1:${OUT_PORT}/v1/admin/outbound-policy" -H "Authorization: Bearer $token" 2>/dev/null | grep -q '"enabled": *1'; then
-    api -X PUT "http://127.0.0.1:${OUT_PORT}/v1/admin/outbound-policy" \
-      -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
-      -d '{"enabled":true,"approval_provider":"local","allowed_classifications":["GDS","FPGA_BITFILE","GENERAL"],"approval_timeout_hours":24,"download_ttl_hours":24}' > /dev/null
-  fi
-  echo "[outbound] 已启用本地外发策略"
-  api -X PUT "http://127.0.0.1:${OUT_PORT}/v1/admin/users/$LDAP_ADMIN_USER/approver" \
-    -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
-    -d '{"approver":true}' > /dev/null
-  echo "[outbound] 已授予 $LDAP_ADMIN_USER 审批员身份"
-  echo "[双系统] 本地兜底管理员 admin/123456 已启用(LDAP 故障时仍可登录管理台)"
-}
 
 do_stop() {
   local stopped=0
@@ -184,11 +124,9 @@ do_status() {
 MODE="local"
 case "${1:-}" in
   start)      MODE=local; do_start local ;;
-  start-ldap) MODE=ldap; do_start ldap ;;
   stop)       do_stop ;;
   status)     do_status || exit 1 ;;
   restart)
-    [[ -f "$RUN_DIR/mode" ]] && MODE="$(cat "$RUN_DIR/mode")"
-    do_stop; sleep 1; do_start "$MODE" ;;
-  *) echo "用法: $0 {start|start-ldap|stop|status|restart} [inbound端口] [outbound端口]"; exit 1 ;;
+    do_stop; sleep 1; do_start local ;;      # 仅本地账号模式
+  *) echo "用法: $0 {start|stop|status|restart} [inbound端口] [outbound端口]"; exit 1 ;;
 esac

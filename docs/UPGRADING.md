@@ -2,6 +2,15 @@
 
 本页适用于个人空间模型（数据库 schema v3/v4）的单节点实例。入站和出站系统必须分别操作，不能共用数据库、凭据或恢复目标。
 
+## schema v12 → v13（移除 LDAP 认证后端）
+
+v13 移除 SFSS 自带的 LDAP 认证：生产环境只接受 `SFSS_AUTH_BACKEND=oidc`（Keycloak SSO），`ldap` 不再是合法取值；目录集成由 Keycloak 自己的 LDAP 联合完成。`ldap3`/`pyasn1` 依赖随之移除。
+
+- 迁移幂等重建 `auth_sessions`，把 `auth_backend` 的 CHECK 收敛为 `local`/`oidc`/`legacy`；LDAP 后端的会话已无法认证，迁移时直接删除，其它会话保留。
+- 升级后配置指纹必然变化（`Settings` 不再含 LDAP 字段），流程与 v12 相同：备份 → `sfss-admin migrate` → 重封指纹 → 启动。
+- 环境配置中的 `SFSS_LDAP_*`、`SFSS_LDAP_CA_*` 不再读取，应删除；部署包不再要求 LDAPS 应答，也不再把 `ldap-ca.pem` 挂进核心。
+- 回退同样只能使用升级前的备份。
+
 ## schema v11 → v12（移除内置 LDAP 目录同步）
 
 v12 移除 SFSS 内置的 LDAP 目录同步：用户与审批员身份由 Keycloak 等外部身份源负责（Keycloak 可自行联合 LDAP）。管理台的「目录同步」页与 `/v1/admin/ldap-sync*` 接口一并移除；`SFSS_AUTH_BACKEND=ldap` 的 LDAP **认证**后端不受影响。

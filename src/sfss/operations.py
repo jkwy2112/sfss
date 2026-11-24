@@ -14,13 +14,8 @@ import shutil
 import tarfile
 import tempfile
 import time
-import importlib.util
-import importlib.metadata
-import socket
 import sqlite3
-import ssl
 import stat
-from urllib.parse import urlparse
 
 from .config import Settings
 from .db import Store
@@ -396,29 +391,6 @@ def verify_audit_export(source: Path, expected_sha256: str = "",
             "audit_head":head, "sha256":actual_sha256}
 
 
-def _ldap_dependency(settings: Settings):
-    if settings.auth_backend != "ldap":
-        return {"status":"not_required"}
-    if importlib.util.find_spec("ldap3") is None:
-        return {"status":"error", "detail":"ldap3 package is unavailable"}
-    try:
-        versions = {name:importlib.metadata.version(name) for name in ("ldap3", "pyasn1")}
-    except importlib.metadata.PackageNotFoundError as exc:
-        return {"status":"error", "detail":f"LDAP dependency metadata is unavailable: {exc.name}"}
-    parsed = urlparse(settings.ldap_uri)
-    if parsed.scheme != "ldaps" or not parsed.hostname:
-        return {"status":"error", "detail":"LDAPS endpoint is invalid"}
-    try:
-        context = ssl.create_default_context(cafile=settings.ldap_ca_file)
-        with socket.create_connection((parsed.hostname, parsed.port or 636), timeout=5) as raw:
-            with context.wrap_socket(raw, server_hostname=parsed.hostname) as tls:
-                certificate = tls.getpeercert()
-        return {"status":"ok", "endpoint":f"{parsed.hostname}:{parsed.port or 636}", "versions":versions,
-                "certificate_present":bool(certificate)}
-    except Exception as exc:
-        return {"status":"error", "detail":f"LDAPS TLS check failed: {type(exc).__name__}"}
-
-
 def preflight(settings: Settings, require_production: bool = True):
     checks = {}; failures = []
 
@@ -464,21 +436,6 @@ def preflight(settings: Settings, require_production: bool = True):
             })
             bootstrap = {value.strip() for value in settings.bootstrap_admins.split(",") if value.strip()}
             identity_errors = []
-            if settings.environment == "production" and settings.auth_backend == "ldap":
-                if store.one("SELECT username FROM local_accounts LIMIT 1"):
-                    identity_errors.append("local password records exist")
-                unexpected = [row["username"] for row in store.all(
-                    "SELECT username FROM users WHERE global_admin=1 AND enabled=1 AND principal_type='human'")
-                    if row["username"] not in bootstrap]
-                if unexpected: identity_errors.append("enabled platform administrators are outside bootstrap allowlist")
-                mismatched = store.one(
-                    "SELECT COUNT(*) AS value FROM auth_sessions WHERE revoked=0 AND auth_backend!=?",
-                    (settings.auth_backend,))["value"]
-                if mismatched: identity_errors.append("active sessions from another authentication backend exist")
-                unbound = store.one(
-                    "SELECT COUNT(*) AS value FROM auth_sessions WHERE revoked=0 "
-                    "AND zone NOT IN ('green','red','admin')")["value"]
-                if unbound: identity_errors.append("active human sessions are not bound to a production entrance")
             if settings.environment == "production" and store.one(
                 "SELECT id FROM service_tokens WHERE revoked=0 AND expires_at>? "
                 "AND (expires_at<=created_at OR expires_at-created_at>?) LIMIT 1",
@@ -537,7 +494,6 @@ def preflight(settings: Settings, require_production: bool = True):
         except Exception as exc:
             record("persisted_state", {"status":"error", "detail":f"persisted state check failed: {type(exc).__name__}: {exc}"})
 
-        record("ldap", _ldap_dependency(settings))
     finally:
         lock.close()
 

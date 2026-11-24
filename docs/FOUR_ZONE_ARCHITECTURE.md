@@ -1,5 +1,7 @@
 # SFSS four-zone production-candidate architecture
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 This is the deployment baseline for the stated network: green users have Internet access but no red route; yellow users have no general Internet access and can reach the red graphical environment; blue is the exchange zone; red holds core data and has no Internet route. It is a production-candidate design, not evidence that the target firewalls, PKI, or hosts are correctly deployed.
 
 ## Component placement

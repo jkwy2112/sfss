@@ -1,5 +1,7 @@
 # SFSS 统一部署包（P1：单核心 + 每区域网关容器）
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 实现 [架构评估](../../docs/SINGLE_CORE_ZONE_GATEWAY_REFACTOR_EVALUATION.md) 的 P1：单核心容器 + 每隔离区网卡绑定一个网关容器 + 网关互隔离 + 配置模板化。**区域是数据，不是代码**——本目录没有任何区域名常量，一切由区域清单生成。
 
 ## 区域清单（唯一事实来源）

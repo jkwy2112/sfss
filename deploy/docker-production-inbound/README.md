@@ -1,5 +1,7 @@
 # 单机入站生产模式 Docker 部署包
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 本包运行独立入站系统：绿区上传 → 隔离 → ClamAV/YARA → 放行 → 同一身份红区下载。SFSS 使用 `production + inbound + ldap`，保留配置指纹、精确运行时版本、可信网关、秘密文件、私有数据目录等生产门禁。
 
 单台机器上的 Docker 网络用于模拟区域入口。实际绿/蓝/红分区、目标 AD、PKI、负载与恢复 SLO 仍按 [生产验收清单](../../docs/PRODUCTION_ACCEPTANCE.md) 验证。SQLite/本地存储仍是单节点候选架构。

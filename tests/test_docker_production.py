@@ -37,8 +37,8 @@ class ProductionDeploymentTests(unittest.TestCase):
                 self.assertFalse(sentinel.exists())
 
     def test_literal_quotes_and_dn_are_preserved(self):
-        self.answers.write_text("#comment\nX='literal space'\nSFSS_LDAP_BASE_DN=dc=example,dc=internal\nEMPTY=\n")
-        self.assertEqual(DEPLOY.parse_env(self.answers), {"X":"literal space", "SFSS_LDAP_BASE_DN":"dc=example,dc=internal", "EMPTY":""})
+        self.answers.write_text("#comment\nX='literal space'\nSFSS_SSO_ISSUER_URL=https://sso.example.internal/realms/sfss\nEMPTY=\n")
+        self.assertEqual(DEPLOY.parse_env(self.answers), {"X":"literal space", "SFSS_SSO_ISSUER_URL":"https://sso.example.internal/realms/sfss", "EMPTY":""})
 
     def test_secret_tree_cannot_overlap_state_or_source(self):
         for value in (str(self.root / "state" / "secrets"), str(ROOT / "runtime-secrets")):

@@ -11,7 +11,7 @@ Passing repository tests makes this build a production **candidate**, not a prod
 
 ## Identity and administrative plane
 
-- Validate real AD/LDAPS CA, bind format, disabled users, password expiry, lockout, group lifecycle, MFA/conditional-access path, and emergency bootstrap-admin removal.
+- Validate the real Keycloak issuer, client configuration, redirect URIs, disabled users, password expiry, lockout, group lifecycle, MFA/conditional-access path, and emergency bootstrap-admin removal.
 - Prove local accounts, Basic auth, development tokens, and local approval cannot start in production.
 - Prove a session issued through each green/red/admin gateway works only at that entrance; verify login JSON never contains the production human token and the browser receives a host-only `__Host-` cookie with `Secure`, `HttpOnly`, `SameSite=Strict`, and `Path=/`. Demonstrate cookie mutation rejection without the CSRF header, cross-entrance replay rejection, 15-minute-or-shorter idle expiry, 1-hour-or-shorter absolute expiry, concurrent-session eviction, logout/clearing, account-disable propagation, token-free administrator session inventory, per-user revocation, audited maintenance cleanup, and strongly confirmed emergency global revocation (including the caller). Record the maximum disable-to-denial delay accepted by the security owner.
 - Review every platform admin, platform approver, personal-space owner, service identity, token scope, expiry, and rotation owner against least privilege. Prove issuance above 30 days is rejected, startup/preflight catch a historical overlong active token, and rotation overlap/revocation works at every zone gateway.

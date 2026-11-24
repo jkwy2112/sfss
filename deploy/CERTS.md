@@ -1,5 +1,7 @@
 # SFSS 证书配置清单(你来签发,按此放置)
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 所有路径均为脚本/nginx 配置中**写死的引用位置**。签发后把文件放到对应机器的对应路径、设 `0600`(key)/`0644`(证书),然后重跑或 reload 即可。
 
 ## 需要你签发的证书总表

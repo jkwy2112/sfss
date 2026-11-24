@@ -20,7 +20,7 @@ class DeploymentTemplateTest(unittest.TestCase):
         for name in ("SFSS_RELEASE_ID", "SFSS_EXPECTED_PYTHON_VERSION",
                      "SFSS_EXPECTED_CONFIG_SHA256", "SFSS_MANIFEST_HMAC_KEY_FILE",
                      "SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY_FILE",
-                     "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY_FILE", "SFSS_LDAP_CA_SHA256",
+                     "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY_FILE",
                      "SFSS_APPROVAL_RELAY_CA_SHA256",
                      "SFSS_APPROVAL_RELAY_CLIENT_CERT_SHA256"):
             self.assertIn(name + "=", env)
@@ -39,18 +39,16 @@ class DeploymentTemplateTest(unittest.TestCase):
         requirements = (ROOT / "requirements-production.txt").read_text(encoding="utf-8")
         self.assertIn("--only-binary=:all:", requirements)
         self.assertIn("--require-hashes", requirements)
-        self.assertIn("ldap3==2.9.1", requirements)
-        self.assertIn("pyasn1==0.6.4", requirements)
+        self.assertNotIn("ldap3", requirements)       # LDAP 认证已移除，依赖随之移除
         # S3 后端（sfss[s3]）评审后的闭包：boto3 + botocore/s3transfer/jmespath/
         # python-dateutil/six/urllib3。新增依赖必须走依赖评审并整闭包哈希锁定。
         for pin in ("boto3==1.35.90", "botocore==1.35.99", "s3transfer==0.10.4",
                     "jmespath==1.1.0", "python-dateutil==2.9.0.post0",
                     "six==1.17.0", "urllib3==2.8.0"):
             self.assertIn(pin, requirements)
-        self.assertEqual(9, requirements.count("--hash=sha256:"))
+        self.assertEqual(7, requirements.count("--hash=sha256:"))
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('ldap3==2.9.1', project)
-        self.assertIn('pyasn1==0.6.4', project)
+        self.assertNotIn('ldap', project)
 
     def test_clamav_candidate_is_pinned_bounded_and_fail_closed_on_limits(self):
         compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
@@ -254,7 +252,7 @@ class DeploymentTemplateTest(unittest.TestCase):
                      "SFSS_APPROVAL_RELAY_CA_SHA256", "SFSS_ALLOW_LOCAL_APPROVAL=false"):
             self.assertIn(name, outbound)
             self.assertNotIn(name, inbound)
-        for name in ("SFSS_LDAP_CA_SHA256", "SFSS_YARA_RULES_SHA256", "SFSS_SCANNERS=clamav,yara",
+        for name in ("SFSS_YARA_RULES_SHA256", "SFSS_SCANNERS=clamav,yara",
                      "SFSS_REQUIRE_TRUSTED_PROXY=true"):
             for env in (inbound, outbound):
                 self.assertIn(name, env)

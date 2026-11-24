@@ -1,5 +1,7 @@
 # 入站生产部署参数
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 此文档与 `answers.env.example`、`manage.py` 和 `compose.yaml` 的当前实现对应。参数文件是 literal `KEY=value`，由管理工具解析而不是作为 shell 执行；不要放入密码、私钥或含 `$`、引号、反引号的值。将副本放在仓库外并限制为 `0600`。必填项必须按实际环境替换示例值；可选项省略时使用表中默认值。
 
 ## 参数说明

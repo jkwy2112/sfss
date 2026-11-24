@@ -1,5 +1,7 @@
 # SFSS four-zone deployment candidate
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 This directory is a hardened deployment **template**, not a production security certification. Replace every example address, certificate path, LDAP DN, and account with values approved for the target network.
 
 Use [the four-zone architecture and firewall matrix](../docs/FOUR_ZONE_ARCHITECTURE.md) as the network-review baseline and [security traceability](../docs/SECURITY_TRACEABILITY.md) to distinguish repository controls from evidence that must be collected in the target environment.

@@ -4,7 +4,7 @@ This table separates repository evidence from target-environment evidence. “Im
 
 | Requirement | Repository control | Automated evidence | External evidence still required |
 |---|---|---|---|
-| LDAP/AD with local development mode | `LDAPAuthenticator`, LDAPS production validation; production HttpOnly `__Host-` human-session cookie and CSRF guard; `LocalAuthenticator` rejected in production | LDAP URI/template/basic-auth, cookie/CSRF, credential-generation race and production-mode tests | real AD bind, disable, expiry, lockout, group lifecycle, MFA |
+| Keycloak SSO (OIDC) with local development mode | `OIDCClient` authorization-code + PKCE through `/v1/auth/sso/*`; production HttpOnly `__Host-` human-session cookie and CSRF guard; `LocalAuthenticator` rejected in production | SSO issuer, client and redirect URIs| real AD bind, disable, expiry, lockout, group lifecycle, MFA |
 | Personal-space least privilege | personal ownership, platform administration/approval and zone-bound service scopes | ownership, account revocation, approver, service-scope tests | named access review and joiner/mover/leaver evidence |
 | Green-only upload/download view | gateway allowlist plus core zone/role visibility | portal, metadata visibility, wrong-zone tests | deployed gateway bypass test |
 | Red-only buffer/download and outbound upload view | red gateway routes plus core zone/role enforcement | inbound download/outbound upload and zone tests | red graphical path and firewall evidence |

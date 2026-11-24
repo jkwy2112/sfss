@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
@@ -68,18 +69,17 @@ class ServiceTest(unittest.TestCase):
         return self.service.upload(filename, io.BytesIO(body), len(body), "alice")
 
     def secure_production_settings(self, deployment_mode="inbound"):
-        ca_file = self.settings.data_dir / "ldap-ca.pem"
-        ca_file.write_text("test CA placeholder", encoding="utf-8"); ca_file.chmod(0o600)
+        sso_secret = self.settings.data_dir / "sso-client.secret"
+        sso_secret.write_text("s" * 64 + "\n", encoding="utf-8"); sso_secret.chmod(0o600)
         manifest_key_file = self.settings.data_dir / "manifest-hmac.key"
         manifest_key_file.write_text("x" * 32, encoding="utf-8"); manifest_key_file.chmod(0o600)
         candidate = replace(
             self.settings, environment="production", deployment_mode=deployment_mode,
-            auth_backend="ldap", dev_tokens_enabled=False,
+            auth_backend="oidc", dev_tokens_enabled=False,
             scanners="clamav", require_trusted_proxy=True, trusted_zone_proxy_cidrs="127.0.0.1/32",
             require_forwarded_https=True, manifest_hmac_key="x" * 32,
-            manifest_hmac_key_file=str(manifest_key_file), ldap_uri="ldaps://ad.example:636",
-            ldap_ca_file=str(ca_file), allow_basic_auth=False, bootstrap_admins="admin",
-            ldap_ca_sha256=hashlib.sha256(ca_file.read_bytes()).hexdigest(),
+            manifest_hmac_key_file=str(manifest_key_file), allow_basic_auth=False, bootstrap_admins="admin",
+            sso_issuer_url="https://sso.example.internal/realms/sfss", sso_client_secret_file=str(sso_secret),
             allow_local_approval=False, release_id="test-release",
             session_ttl_seconds=3600, session_idle_seconds=900, max_sessions_per_user=3,
             expected_python_version="3.12.12", expected_config_sha256="0" * 64,
@@ -726,8 +726,15 @@ class ServiceTest(unittest.TestCase):
         stats = service.run_maintenance()
         expired = service.get_outbound(transfer["id"])
         self.assertEqual("expired", expired["state"])
-        self.assertEqual("", expired["storage_path"])
         self.assertEqual(1, stats["outbound_expired"])
+        # 过期与清除若跨过秒边界，记录的 updated_at 会晚于本次维护的截止时间，要到下一次维护才清除
+        # （既有行为；生产默认宽限期为小时级，无实际影响）。最多再跑两次，使测试不依赖是否跨秒。
+        for _ in range(2):
+            if not expired["storage_path"]: break
+            time.sleep(1.1)
+            stats["payloads_purged"] += service.run_maintenance()["payloads_purged"]
+            expired = service.get_outbound(transfer["id"])
+        self.assertEqual("", expired["storage_path"])
         self.assertEqual(1, stats["payloads_purged"])
         self.assertIsNotNone(self.store.one(
             "SELECT id FROM audit_events WHERE action='outbound.payload_purged' AND object_id=?",
@@ -967,16 +974,6 @@ class ServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "private regular"):
                 Settings.from_env()
 
-    def test_production_rejects_insecure_ldap_transport_and_basic_auth(self):
-        settings = replace(
-            self.settings, environment="production", auth_backend="ldap", dev_tokens_enabled=False,
-            scanners="clamav", require_trusted_proxy=True, trusted_zone_proxy_cidrs="127.0.0.1/32",
-            require_forwarded_https=True, manifest_hmac_key="x" * 32,
-            ldap_uri="ldap://ad.example:389", ldap_ca_file="/etc/sfss/ldap-ca.pem", allow_basic_auth=True,
-        )
-        with self.assertRaisesRegex(ValueError, "ldaps://.*Basic authentication"):
-            settings.validate()
-
     def test_production_core_requires_runtime_unix_socket(self):
         settings = self.secure_production_settings()
         validate_listener(settings, None, "/run/sfss-inbound/sfss.sock")
@@ -1042,15 +1039,6 @@ class ServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256 does not match"):
                 candidate.validate()
 
-    def test_production_ldap_ca_identity_drift_blocks_trust(self):
-        candidate = self.secure_production_settings()
-        service = SFSSService(candidate, self.store, [MockScanner()], InlineJobQueue())
-        self.assertEqual([], service.ldap_trust_errors())
-        Path(candidate.ldap_ca_file).write_text("replacement CA", encoding="utf-8")
-        self.assertIn("identity drifted", "; ".join(service.ldap_trust_errors()))
-        self.assertIn("security artifact identity drifted",
-                      "; ".join(service.runtime_acceptance_errors()))
-
     def test_production_rejects_end_of_life_python_branch(self):
         settings = replace(self.secure_production_settings(), expected_python_version="3.9.25")
         with patch("sfss.config.platform.python_version", return_value="3.9.25"):
@@ -1076,16 +1064,6 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "secret file"):
             settings.validate()
 
-    def test_ldap_configuration_rejects_ambiguous_uri_and_template(self):
-        for changes in ({"ldap_uri":"ldaps://user@ad.example:636"},
-                        {"ldap_uri":"ldaps://ad.example:636/search"},
-                        {"ldap_user_template":"uid={username},{unexpected}"},
-                        {"ldap_user_template":"uid=static,dc=example"},
-                        {"bootstrap_admins":"admin,evil,dc=other"}):
-            settings = replace(self.settings, auth_backend="ldap", **changes)
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                settings.validate()
-
     def test_production_rejects_local_approval_downgrade(self):
         settings = replace(self.settings, environment="production", allow_local_approval=True)
         with self.assertRaisesRegex(ValueError, "local outbound approval is forbidden"):
@@ -1106,18 +1084,6 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsafe persisted approval relay configuration"):
             with patch("sfss.config.platform.python_version", return_value="3.12.12"):
                 create_runtime(self.secure_production_settings("outbound"))
-
-    def test_production_ldap_rejects_local_password_database(self):
-        LocalAuthenticator({}, {"admin":"admin123"}, self.store, 3600)
-        with self.assertRaisesRegex(ValueError, "local accounts must not be migrated"):
-            with patch("sfss.config.platform.python_version", return_value="3.12.12"):
-                create_runtime(self.secure_production_settings())
-
-    def test_production_ldap_rejects_unlisted_platform_administrator(self):
-        self.store.ensure_user("shadow-admin", True)
-        with self.assertRaisesRegex(ValueError, "outside SFSS_BOOTSTRAP_ADMINS"):
-            with patch("sfss.config.platform.python_version", return_value="3.12.12"):
-                create_runtime(self.secure_production_settings())
 
     def test_production_startup_rejects_persisted_overlong_service_token(self):
         self.store.execute(

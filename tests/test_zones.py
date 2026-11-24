@@ -71,10 +71,47 @@ class ZoneRegistryTest(unittest.TestCase):
         """)
         connection.commit(); connection.close()
         store = Store(path)
-        self.assertEqual(12, store.schema_version())
+        self.assertEqual(13, store.schema_version())
         store.execute("INSERT INTO auth_sessions(token_hash,username,auth_backend,zone,created_at,expires_at,last_seen_at,revoked)"
                       " VALUES('h','u1','oidc','green',0,9999999999,0,0)")
         self.assertEqual("oidc", store.one("SELECT auth_backend FROM auth_sessions WHERE token_hash='h'")["auth_backend"])
+
+    def test_v13_sessions_drop_ldap_backend_and_reject_it(self):
+        """v12 → v13：移除 LDAP 认证后端——其会话被删除，SSO 会话保留，CHECK 不再接受 ldap。"""
+        import tempfile
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "v12.db"
+        connection = sqlite3.connect(path)
+        connection.executescript("""
+            CREATE TABLE schema_metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+            INSERT INTO schema_metadata VALUES(1, 12, 0);
+            CREATE TABLE users (username TEXT PRIMARY KEY, global_admin INTEGER NOT NULL DEFAULT 0,
+              approver INTEGER NOT NULL DEFAULT 0, principal_type TEXT NOT NULL DEFAULT 'human', enabled INTEGER NOT NULL DEFAULT 1);
+            INSERT INTO users VALUES('u1',0,0,'human',1);
+            CREATE TABLE auth_sessions (
+              token_hash TEXT PRIMARY KEY,
+              username TEXT NOT NULL REFERENCES users(username),
+              auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','oidc','legacy')),
+              zone TEXT NOT NULL DEFAULT 'legacy',
+              created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+              last_seen_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO auth_sessions VALUES('old','u1','ldap','green',0,9999999999,0,0);
+            INSERT INTO auth_sessions VALUES('sso','u1','oidc','green',0,9999999999,0,0);
+        """)
+        connection.commit(); connection.close()
+        store = Store(path)
+        self.assertEqual(13, store.schema_version())
+        self.assertEqual(["sso"], [row["token_hash"] for row in store.all("SELECT token_hash FROM auth_sessions")])
+        self.assertIn("auth_sessions_expiry_idx",                  # 重建后过期索引仍在（另有一项是 TEXT 主键的自动索引）
+                      {row["name"] for row in store.all("PRAGMA index_list(auth_sessions)")})
+        raw = sqlite3.connect(path)
+        with self.assertRaises(sqlite3.IntegrityError):
+            raw.execute("INSERT INTO auth_sessions(token_hash,username,auth_backend,zone,created_at,expires_at,last_seen_at,revoked)"
+                        " VALUES('x','u1','ldap','green',0,9999999999,0,0)")
+        raw.close()
+        self.assertEqual(13, Store(path).schema_version())                          # 幂等
 
     def test_v9_scan_jobs_check_rebuild_accepts_cancelled(self):
         import tempfile
@@ -104,7 +141,7 @@ class ZoneRegistryTest(unittest.TestCase):
         connection.commit(); connection.close()
 
         store = Store(path)
-        self.assertEqual(12, store.schema_version())
+        self.assertEqual(13, store.schema_version())
         store.execute("UPDATE scan_jobs SET state='cancelled' WHERE object_id='legacy-1'")
         self.assertEqual("cancelled", store.one(
             "SELECT state FROM scan_jobs WHERE object_id='legacy-1'")["state"])
@@ -213,7 +250,7 @@ class SchemaV4ZoneMigrationTest(unittest.TestCase):
             connection.commit(); connection.close()
 
             store = Store(path)
-            self.assertEqual(12, store.schema_version())
+            self.assertEqual(13, store.schema_version())
             session = store.one("SELECT zone FROM auth_sessions WHERE token_hash='h1'")
             self.assertEqual("green", session["zone"])
             token = store.one("SELECT zone FROM service_tokens WHERE id='t1'")

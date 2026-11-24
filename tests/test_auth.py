@@ -6,7 +6,7 @@ from unittest.mock import patch
 from email.message import Message
 from pathlib import Path
 
-from sfss.auth import AuthenticationError, LDAPAuthenticator, LocalAuthenticator, ServiceTokens
+from sfss.auth import AuthenticationError, LocalAuthenticator, PersistentSessions, ServiceTokens
 from sfss.db import Store
 
 
@@ -40,9 +40,9 @@ class AuthTest(unittest.TestCase):
     def test_session_cannot_cross_authentication_backends(self):
         local = LocalAuthenticator({}, {"admin":"admin123"}, self.store, 3600)
         token = local.login("admin", "admin123")
-        ldap = LDAPAuthenticator("ldaps://ad.example:636", "dc=example,dc=com", store=self.store,
-                                 ca_file="/etc/ssl/cert.pem", allow_basic=False)
-        with self.assertRaises(AuthenticationError): ldap.authenticate(self.headers(token))
+        other = LocalAuthenticator({}, {}, self.store, 3600)
+        other.sessions = PersistentSessions(self.store, 3600, 600, 3, "oidc")     # 另一种认证后端（SSO）
+        with self.assertRaises(AuthenticationError): other.authenticate(self.headers(token))
         self.assertIsNone(self.store.one("SELECT token_hash FROM auth_sessions WHERE revoked=0"))
 
     def test_password_reset_revokes_existing_sessions(self):
@@ -150,82 +150,6 @@ class AuthTest(unittest.TestCase):
         self.store.execute("UPDATE users SET enabled=1 WHERE username='agent'")
         self.assertEqual(0, self.store.one(
             "SELECT COUNT(*) AS value FROM service_tokens")["value"])
-
-    def test_ldap_basic_auth_can_be_disabled_for_bearer_only_requests(self):
-        auth = LDAPAuthenticator("ldaps://ad.example:636", "dc=example,dc=com", store=self.store,
-                                 ca_file="/etc/ssl/cert.pem", allow_basic=False)
-        headers = Message(); headers["Authorization"] = "Basic YWRtaW46c2VjcmV0"
-        with self.assertRaisesRegex(AuthenticationError, "bearer session"):
-            auth.authenticate(headers)
-
-    def test_ldap_bind_identifier_rejects_template_injection_characters(self):
-        auth = LDAPAuthenticator("ldaps://ad.example:636", "dc=example,dc=com")
-        for username in ("admin,dc=evil", "admin=evil", "DOMAIN\\admin", "admin\nuser", "用户"):
-            with self.subTest(username=username), self.assertRaisesRegex(AuthenticationError, "invalid username"):
-                auth._bind(username, "password")
-
-    def test_ldap_login_grants_bootstrap_admin_without_demoting_others(self):
-        auth = LDAPAuthenticator("ldap://ad.example:389", "dc=example,dc=com",
-                                 "uid={username},ou=People,{base_dn}", store=self.store,
-                                 bootstrap_admins="diradmin, other-admin")
-        with patch.object(LDAPAuthenticator, "_bind"):
-            auth.login("diradmin", "pw", "admin")
-            auth.login("ordinary", "pw", "green")
-        self.assertEqual(1, self.store.one(
-            "SELECT global_admin FROM users WHERE username='diradmin'")["global_admin"])
-        self.assertEqual(0, self.store.one(
-            "SELECT global_admin FROM users WHERE username='ordinary'")["global_admin"])
-        # A later manual promotion must survive bootstrap logins.
-        self.store.execute("UPDATE users SET global_admin=1 WHERE username='ordinary'")
-        with patch.object(LDAPAuthenticator, "_bind"):
-            auth.login("ordinary", "pw", "green")
-        self.assertEqual(1, self.store.one(
-            "SELECT global_admin FROM users WHERE username='ordinary'")["global_admin"])
-
-    def test_ldap_fallback_admin_signs_in_when_directory_fails(self):
-        auth = LDAPAuthenticator("ldap://ad.example:389", "dc=example,dc=com",
-                                 "uid={username},ou=People,{base_dn}", store=self.store,
-                                 fallback_admin="admin",
-                                 fallback_credentials={"admin": "admin123"})
-        # Directory rejects everyone (bind raises).
-        with patch.object(LDAPAuthenticator, "_bind",
-                          side_effect=AuthenticationError("LDAP authentication failed")):
-            token = auth.login("admin", "admin123", "admin")
-            self.assertTrue(token)
-            with self.assertRaises(AuthenticationError):
-                auth.login("admin", "wrong-password", "admin")
-            with self.assertRaises(AuthenticationError):
-                auth.login("someone-else", "admin123", "green")
-        self.assertEqual(1, self.store.one(
-            "SELECT global_admin FROM users WHERE username='admin'")["global_admin"])
-        session = auth.authenticate(_headers_with_bearer(token, "admin"))
-        self.assertEqual("admin", session.username)
-
-    def test_ldap_fallback_requires_configuration_and_durable_account_in_production(self):
-        auth = LDAPAuthenticator("ldap://ad.example:389", "dc=example,dc=com",
-                                 "uid={username},ou=People,{base_dn}", store=self.store)
-        with patch.object(LDAPAuthenticator, "_bind",
-                          side_effect=AuthenticationError("LDAP authentication failed")):
-            with self.assertRaises(AuthenticationError):
-                auth.login("admin", "anything", "admin")
-        # A durable local account is honored even without configured credentials.
-        LocalAuthenticator({}, {"admin": "durable-pass-1"}, self.store).set_password(
-            "admin", "durable-pass-1")
-        configured = LDAPAuthenticator("ldap://ad.example:389", "dc=example,dc=com",
-                                       "uid={username},ou=People,{base_dn}", store=self.store,
-                                       fallback_admin="admin")
-        with patch.object(LDAPAuthenticator, "_bind",
-                          side_effect=AuthenticationError("LDAP authentication failed")):
-            self.assertTrue(configured.login("admin", "durable-pass-1", "admin"))
-            with self.assertRaises(AuthenticationError):
-                configured.login("admin", "admin123", "admin")
-
-
-def _headers_with_bearer(token: str, zone: str):
-    from email.message import Message
-    message = Message(); message["Authorization"] = f"Bearer {token}"
-    message["X-SFSS-Gateway-Role"] = zone
-    return message
 
     def test_service_token_is_hashed_scoped_and_revocable(self):
         self.store.execute("INSERT INTO users(username,principal_type,enabled) VALUES('red-agent','service',1)")

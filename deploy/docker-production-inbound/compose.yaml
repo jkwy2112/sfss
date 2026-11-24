@@ -41,11 +41,6 @@ services:
         read_only: true
         bind: {create_host_path: false}
       - type: bind
-        source: ${HOST_STATE_DIR}/config/ldap-ca.pem
-        target: /etc/sfss/pki/ldap-ca.pem
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
         source: ${HOST_STATE_DIR}/config/production.yar
         target: /etc/sfss/rules/production.yar
         read_only: true
@@ -61,7 +56,6 @@ services:
         read_only: true
         bind: {create_host_path: false}
     networks: [scanner, identity, s3]
-    extra_hosts: ["${LDAP_HOSTNAME:-unused.invalid}=${LDAP_ADDRESS:-127.0.0.1}"]
     depends_on:
       clamav: {condition: service_healthy}
       updater: {condition: service_healthy}

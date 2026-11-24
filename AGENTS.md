@@ -25,7 +25,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 
 ## 测试
 
-- 全量约 707 项，**skip ~239 是常态**（ClamAV/LDAP/V2/S3 等可选依赖未安装），只看 FAILED。
+- 全量约 707 项，**skip ~239 是常态**（ClamAV/V2/S3 等可选依赖未安装），只看 FAILED。
 - `db.py` 的 `SCHEMA_VERSION` 改动后，`tests/test_zones.py` 里 `assertEqual(N, store.schema_version())` 要同步加一。
 - 测试各自建临时 data dir，互不干扰，但**不要**在跑测试时占用 8080 或共享 data dir。
 

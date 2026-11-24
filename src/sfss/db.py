@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 12
+    SCHEMA_VERSION = 13
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -137,7 +137,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS auth_sessions (
               token_hash TEXT PRIMARY KEY,
               username TEXT NOT NULL REFERENCES users(username),
-              auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','legacy')),
+              auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','oidc','legacy')),
               zone TEXT NOT NULL DEFAULT 'legacy',
               created_at INTEGER NOT NULL,
               expires_at INTEGER NOT NULL,
@@ -352,23 +352,28 @@ class Store:
             if stale_ldap_keys:
                 db.execute("DELETE FROM system_config WHERE key LIKE 'ldap_sync_%'")
                 retired_ldap_sync = {**(retired_ldap_sync or {}), "config_keys": stale_ldap_keys}
-            # v10 → v11：auth_sessions 的 auth_backend CHECK 加入 oidc（表重建，幂等）
+            # v12 → v13：移除 LDAP 认证后端，auth_sessions.auth_backend 的 CHECK 去掉 ldap
+            # （v11 曾加入 oidc）。表重建，幂等；仍停留在 v10 形状的旧库一并收敛。
+            # LDAP 后端的会话已无法通过认证，先删除再迁移；重建后补回过期索引。
             auth_sess_sql = db.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_sessions'").fetchone()
-            if auth_sess_sql and "'oidc'" not in auth_sess_sql[0]:
-                db.execute("ALTER TABLE auth_sessions RENAME TO auth_sessions_v10")
+            if auth_sess_sql and ("'ldap'" in auth_sess_sql[0] or "'oidc'" not in auth_sess_sql[0]):
+                if "auth_backend" in {row[1] for row in db.execute("PRAGMA table_info(auth_sessions)")}:
+                    db.execute("DELETE FROM auth_sessions WHERE auth_backend='ldap'")
+                db.execute("ALTER TABLE auth_sessions RENAME TO auth_sessions_v12")
                 db.execute("""CREATE TABLE auth_sessions (
                   token_hash TEXT PRIMARY KEY,
                   username TEXT NOT NULL REFERENCES users(username),
-                  auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','oidc','legacy')),
+                  auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','oidc','legacy')),
                   zone TEXT NOT NULL DEFAULT 'legacy',
                   created_at INTEGER NOT NULL,
                   expires_at INTEGER NOT NULL,
                   last_seen_at INTEGER NOT NULL,
                   revoked INTEGER NOT NULL DEFAULT 0
                 )""")
-                db.execute("INSERT INTO auth_sessions SELECT * FROM auth_sessions_v10")
-                db.execute("DROP TABLE auth_sessions_v10")
+                db.execute("INSERT INTO auth_sessions SELECT * FROM auth_sessions_v12")
+                db.execute("DROP TABLE auth_sessions_v12")
+                db.execute("CREATE INDEX IF NOT EXISTS auth_sessions_expiry_idx ON auth_sessions(expires_at,revoked)")
             session_columns = {row[1] for row in db.execute("PRAGMA table_info(auth_sessions)")}
             if "auth_backend" not in session_columns:
                 db.execute("ALTER TABLE auth_sessions ADD COLUMN auth_backend TEXT NOT NULL DEFAULT 'legacy'")
@@ -448,7 +453,7 @@ class Store:
             _rebuild_without_zone_check("auth_sessions", """
                     token_hash TEXT PRIMARY KEY,
                     username TEXT NOT NULL REFERENCES users(username),
-                    auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','ldap','legacy')),
+                    auth_backend TEXT NOT NULL DEFAULT 'legacy' CHECK(auth_backend IN ('local','oidc','legacy')),
                     zone TEXT NOT NULL DEFAULT 'legacy',
                     created_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL,

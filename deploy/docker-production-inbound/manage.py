@@ -245,14 +245,6 @@ def configuration(values):
         if key in values and values[key] != expected:
             raise ValueError(f"{key} is derived from the reviewed subnet")
         values[key] = expected
-    endpoint = values.get("LDAP_ENDPOINT_IP", "")
-    hostname = urlparse(values.get("SFSS_LDAP_URI", "")).hostname
-    if endpoint:
-        endpoint = str(ipaddress.ip_address(endpoint))
-        if not hostname or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", hostname):
-            raise ValueError("LDAP endpoint mapping requires a valid LDAP hostname")
-    values["LDAP_HOSTNAME"] = hostname if endpoint else "unused.invalid"
-    values["LDAP_ADDRESS"] = endpoint or "127.0.0.1"
     return state, secrets
 
 
@@ -346,7 +338,6 @@ class Deployment:
                          (str(self.state / "updater-socket"), "/run/sfss-updater", True),
                          (str(self.config / "clamd.conf"), "/etc/sfss/clamd.conf", True),
                          (str(self.secrets), "/run/credentials/sfss-inbound", True),
-                         (str(self.config / "ldap-ca.pem"), "/etc/sfss/pki/ldap-ca.pem", True),
                          (str(self.config / "production.yar"), "/etc/sfss/rules/production.yar", True)},
                 "blue": {(str(self.config / "blue.conf"), "/etc/nginx/nginx.conf", True),
                          (str(self.state / "tls/blue"), "/etc/sfss/tls", True),
@@ -665,26 +656,18 @@ for name in ('server.pem','server-key.pem'):
         return {"status":"ok", "operation":f"lock-{prefix.lower()}", "image":lock[f"{prefix}_IMAGE"]}
 
     def render(self, lock):
-        required = ("SFSS_RELEASE_ID", "SFSS_LDAP_URI", "SFSS_LDAP_BASE_DN", "SFSS_BOOTSTRAP_ADMINS",
-                    "SFSS_ADMIN_SOURCE_CIDRS", "SFSS_LDAP_CA_FILE", "SFSS_YARA_RULES")
+        required = ("SFSS_RELEASE_ID", "SFSS_BOOTSTRAP_ADMINS", "SFSS_ADMIN_SOURCE_CIDRS", "SFSS_YARA_RULES")
         for name in required:
             if not self.values.get(name) or re.search(r"CHANGE-ME|REPLACE_WITH", self.values[name]):
                 raise ValueError(f"real deployment value is required: {name}")
         allowed_cidrs = [str(ipaddress.ip_network(value.strip())) for value in self.values["SFSS_ADMIN_SOURCE_CIDRS"].split(",")]
         if any(ipaddress.ip_network(value).prefixlen == 0 for value in allowed_cidrs):
             raise ValueError("management source allowlist must not include all IPv4 or IPv6 sources")
-        if not self.values["SFSS_LDAP_URI"].startswith("ldaps://"):
-            raise ValueError("production requires LDAPS")
-        try:
-            ipaddress.ip_address(urlparse(self.values["SFSS_LDAP_URI"]).hostname)
-        except ValueError:
-            pass
-        else:
-            raise ValueError("LDAP URI must use the certificate DNS name; use LDAP_ENDPOINT_IP for a static address")
         source = parse_env(REPO / "deploy" / "sfss-inbound.env.example")
-        backend = self.values.get("SFSS_AUTH_BACKEND", "ldap")
-        if backend not in {"ldap", "oidc"}:
-            raise ValueError("SFSS_AUTH_BACKEND must be ldap or oidc")
+        backend = self.values.get("SFSS_AUTH_BACKEND", "")
+        if backend != "oidc":
+            # LDAP 认证已移除：生产登录统一经 Keycloak SSO
+            raise ValueError("SFSS_AUTH_BACKEND must be oidc (Keycloak SSO); LDAP authentication was removed")
         fixed = {"SFSS_ENVIRONMENT":"production", "SFSS_DEPLOYMENT_MODE":"inbound",
                  "SFSS_AUTH_BACKEND":backend,
                  "SFSS_DEV_TOKENS_ENABLED":"false", "SFSS_LOCAL_CREDENTIALS":"", "SFSS_ALLOW_LOCAL_APPROVAL":"false",
@@ -702,14 +685,10 @@ for name in ('server.pem','server-key.pem'):
             for key in ("SFSS_S3_ENDPOINT_URL", "SFSS_S3_ACCESS_KEY_FILE", "SFSS_S3_SECRET_FILE"):
                 if not source.get(key):
                     raise ValueError(f"S3 storage backend requires {key}")
-        ca = regular(self.values["SFSS_LDAP_CA_FILE"])
         yara = regular(self.values["SFSS_YARA_RULES"])
-        shutil.copyfile(ca, self.config / "ldap-ca.pem")
         shutil.copyfile(yara, self.config / "production.yar")
-        os.chmod(self.config / "ldap-ca.pem", 0o444)
         os.chmod(self.config / "production.yar", 0o444)
         source.update({"SFSS_EXPECTED_PYTHON_VERSION":lock["python"], "SFSS_EXPECTED_CONFIG_SHA256":"0"*64,
-                       "SFSS_LDAP_CA_FILE":"/etc/sfss/pki/ldap-ca.pem", "SFSS_LDAP_CA_SHA256":sha(ca),
                        "SFSS_YARA_RULES":"/etc/sfss/rules/production.yar", "SFSS_YARA_RULES_SHA256":sha(yara),
                        "SFSS_ADMIN_SOURCE_CIDRS":",".join(allowed_cidrs)})
         # Raw secret values and approval-relay settings have no place in inbound deployment answers.
@@ -1064,7 +1043,7 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
         return result
 
     def configuration_inventory(self):
-        paths = [self.config / name for name in ("core.env", "ldap-ca.pem", "production.yar", "blue.conf", "green.conf", "red.conf", "admin.conf",
+        paths = [self.config / name for name in ("core.env", "production.yar", "blue.conf", "green.conf", "red.conf", "admin.conf",
                  "sfss-in-green-proxy.inc", "sfss-in-red-proxy.inc", "sfss-in-admin-proxy.inc", "clamd.conf", "updater-freshclam.conf")]
         if self.landing_enabled():
             paths.append(self.config / "landing.conf")

@@ -1,5 +1,7 @@
 # 单机入站 Docker 验收记录
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 本部署包用于 `green upload -> isolation -> ClamAV/YARA -> released -> red download`，应用使用 `production` 与 `inbound` 模式。单台 Docker 主机模拟三个入口；目标绿/蓝/红网络的物理隔离、实际 AD、PKI 和负载验收仍需另行执行。
 
 ## 交付范围

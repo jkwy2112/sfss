@@ -1,5 +1,7 @@
 # SFSS v2 PostgreSQL schema (design draft)
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 `001_multi_zone.sql` creates the initial, independent `sfss_v2` schema. It does
 not alter or migrate the current SQLite database, and there is no v2 HTTP,
 worker runtime deployed. The optional HTTP factory and repositories can be

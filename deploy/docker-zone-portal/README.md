@@ -1,5 +1,7 @@
 # SFSS 区域统一门户测试环境（方案 B）
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 在**不改任何应用代码**的前提下，让每区用户从一个入口使用两个方向：
 
 ```

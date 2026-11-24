@@ -600,8 +600,6 @@ def make_handler(service: SFSSService, authenticator):
                 return
             # Keep only authentication, observability, configuration rollback,
             # and credential/session containment available during drift.
-            if path == ["v1", "auth", "login"] and service.ldap_trust_errors():
-                raise ServiceError(503, "LDAP trust artifact is not in the accepted state")
             if path in (["v1", "auth", "login"], ["v1", "auth", "logout"], ["v1", "me"]):
                 return
             if method == "GET" and path[:2] == ["v1", "admin"]:
@@ -2047,17 +2045,6 @@ def create_runtime(settings: Settings):
     if settings.environment == "production" and fingerprint != settings.expected_config_sha256:
         raise ValueError(f"production configuration fingerprint mismatch; observed {fingerprint}")
     bootstrap_admins = {name.strip() for name in settings.bootstrap_admins.split(",") if name.strip()}
-    if settings.environment == "production" and settings.auth_backend == "ldap":
-        fallback = settings.ldap_fallback_admin
-        stray_local_accounts = [row["username"] for row in store.all(
-            "SELECT username FROM local_accounts") if row["username"] != fallback]
-        if stray_local_accounts:
-            raise ValueError("unsafe production identity database: local accounts must not be migrated into LDAP production")
-        unexpected_admins = [row["username"] for row in store.all(
-            "SELECT username FROM users WHERE global_admin=1 AND enabled=1 AND principal_type='human'")
-            if row["username"] not in bootstrap_admins and row["username"] != fallback]
-        if unexpected_admins:
-            raise ValueError("unsafe production identity database: platform administrators are outside SFSS_BOOTSTRAP_ADMINS")
     revoked = store.one(
         "SELECT COUNT(*) AS value FROM auth_sessions WHERE revoked=0 AND auth_backend!=?",
         (settings.auth_backend,))["value"]

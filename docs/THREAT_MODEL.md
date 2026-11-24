@@ -4,7 +4,7 @@
 
 - Red-zone design data and approved outbound artifacts.
 - File integrity, classification, scanner results, approval decisions, and personal-space authorization.
-- LDAP credentials, bearer sessions, gateway certificates, and manifest-signing secrets.
+- Keycloak client secrets, bearer sessions, gateway certificates, and manifest-signing secrets.
 - Append-only audit history and the mapping between user, object, and transfer.
 
 ## Principal threats
@@ -15,7 +15,7 @@
 4. A partial, corrupted, replayed, or modified large file is treated as complete.
 5. A red-zone object is released before clean scanning and approval, or after policy/TTL revocation.
 6. A database, queue, or process restart loses security state and accidentally releases an object.
-7. A transfer gateway, scanner, LDAP service, or approval provider is unavailable or returns an unknown result.
+7. A transfer gateway, scanner, identity provider (Keycloak), or approval provider is unavailable or returns an unknown result.
 8. Secrets or sensitive names appear in logs, command lines, URLs, browser storage, or backups.
 9. A malicious archive or file exploits ClamAV/YARA/classifier resources and causes denial of service.
 10. An administrator or host-level attacker tampers with mutable local audit or payload storage.
@@ -35,9 +35,8 @@
 - Detailed readiness fails closed for scanner exceptions, exhausted storage reserve, stale/failed maintenance, and missing required approval-relay configuration; scanner metric collection remains available with an explicit down value when a health adapter raises.
 - Production configuration/secret drift is enforced beyond readiness: the data plane, callbacks, background scanning, and approved-file promotion stop. Only bounded observability plus management rollback and credential/session containment remain available; drifted scans quarantine and approved outbound files stay non-downloadable.
 - Persistent human sessions stored only as hashes; production delivers them only in host-only `Secure`, `HttpOnly`, `SameSite=Strict` cookies and requires a non-simple CSRF header for cookie-authenticated mutations, while service credentials remain Bearers. Logout, account disable, password reset, absolute expiry, idle expiry, and the concurrent-session cap revoke access. Session insertion itself selects only a currently enabled human principal; local mode additionally binds the insertion predicate to the exact verified password hash generation, closing disable/reset-after-verification races. Service-token insertion itself requires a currently enabled service principal and permissions valid for its zone and deployment mode. Session issuance/eviction/revocation, password and identity lifecycle changes, service-token lifecycle (including maintenance expiry), and global policy writes commit atomically with their chained audit event. Invalid sessions remain as revoked forensic records until audited maintenance purge.
-- Human sessions are bound to their issuing authentication backend and certificate-derived green/red/admin entrance. Cross-entrance replay is rejected without destroying the original session. Production LDAP startup revokes local, legacy, development, and unbound sessions and rejects local password records or platform-admin identities outside the explicit bootstrap allowlist.
+- Human sessions are bound to their issuing authentication backend and certificate-derived green/red/admin entrance. Cross-entrance replay is rejected without destroying the original session. Production startup requires `SFSS_AUTH_BACKEND=oidc`, revokes legacy, development, unbound, and other-backend sessions, and rejects local password records or platform-admin identities outside the explicit bootstrap allowlist.
 - The management plane exposes token-free active-session metadata plus audited per-user and strongly confirmed global emergency revocation. Global revocation intentionally revokes the caller; machine/service credentials are managed separately to prevent accidental scope confusion.
-- LDAP login identifiers are bounded to a conservative account/UPN grammar before bind-template expansion; host-only LDAP URIs and restricted template fields prevent user-controlled DN/template structure. The LDAP CA and approval-relay CA/client certificate are SHA-256 locked and runtime identity-bound; LDAP CA drift disables even recovery-plane login so passwords are not sent under changed trust. Failed-login state is time-pruned and globally bounded in addition to gateway rate limiting.
 - Transfer agents use separate non-interactive principals. Their one-time-displayed tokens are hash-only at rest and bound to one service identity, one zone, and explicit directions; ownership checks remain conjunctive, and identity disable revokes associated tokens. Agent source, state, partial, key, and final-output handling rejects links and detects file-identity changes; uploads commit a precomputed whole-file digest in addition to every part digest.
 - Service-token issuance has a configurable absolute lifetime bound; production permits at most 30 days and rejects active legacy tokens whose original issued lifetime exceeds policy at startup/preflight.
 - SQLite-persisted scan jobs with active de-duplication, renewable owner-bound leases, immediate restart reclamation, bounded retries, and fail-closed dead-letter quarantine.

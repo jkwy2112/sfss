@@ -205,7 +205,6 @@ class OperationsTest(unittest.TestCase):
         self.assertFalse(development["production_candidate"])
         self.assertEqual("ok", development["checks"]["data"]["status"])
         self.assertEqual("ok", development["checks"]["scanners"]["status"])
-        self.assertEqual("not_required", development["checks"]["ldap"]["status"])
         strict = preflight(self.service.settings)
         self.assertEqual("degraded", strict["status"])
         self.assertIn("configuration", strict["failed_checks"])
@@ -231,7 +230,7 @@ class OperationsTest(unittest.TestCase):
         """)
         connection.commit(); connection.close()
         result = migrate_data(legacy)
-        self.assertEqual((11, 12), (result["schema_version_before"], result["schema_version_after"]))
+        self.assertEqual((11, 13), (result["schema_version_before"], result["schema_version_after"]))
         store = Store(database, read_only=True)
         self.assertNotIn("ldap_sync_state", {row["name"] for row in store.all("SELECT name FROM sqlite_master WHERE type='table'")})
         self.assertNotIn("ldap_synced", {row["name"] for row in store.all("PRAGMA table_info(users)")})
@@ -241,7 +240,7 @@ class OperationsTest(unittest.TestCase):
         event = store.one("SELECT details FROM audit_events WHERE action='ldap_sync.retired'")
         self.assertEqual({"state_rows": 1, "legacy_credentials": 1, "synced_users": 1, "config_keys": 1}, json.loads(event["details"]))
         self.assertNotIn("legacy-credential-sentinel", json.dumps(dict(store.all("SELECT * FROM audit_events")[0])))
-        self.assertEqual(12, migrate_data(legacy)["schema_version_before"])       # 幂等：可重复执行
+        self.assertEqual(13, migrate_data(legacy)["schema_version_before"])       # 幂等：可重复执行
         self.assertEqual(1, Store(database, read_only=True).one(
             "SELECT COUNT(*) AS n FROM audit_events WHERE action='ldap_sync.retired'")["n"])
 
@@ -253,7 +252,7 @@ class OperationsTest(unittest.TestCase):
             with self.assertRaises(OperationError): migrate_data(self.root)
         finally:
             lock.close()
-        self.assertEqual(12, Store(self.root / "sfss.db", read_only=True).schema_version())   # 被拒绝时不改动
+        self.assertEqual(13, Store(self.root / "sfss.db", read_only=True).schema_version())   # 被拒绝时不改动
 
     def test_preflight_refuses_a_running_data_directory(self):
         lock = acquire_runtime_lock(self.root)

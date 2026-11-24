@@ -18,7 +18,7 @@ from .db import MutationConflictError, Store
 from .jobs import JobQueue
 from .payload_store import StorageError, StorageIntegrityError, build_payload_store
 from .scanners import Scanner
-from .types import (CustomTypeError, custom_signatures, detect_content,
+from .types import (custom_signatures, detect_content,
                      extension_conflicts, parse_custom_types)
 from .classifiers import OutboundClassifier
 from .approvals import LocalApprovalProvider, WeComApprovalProvider
@@ -79,8 +79,7 @@ class SFSSService:
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             directory.chmod(0o700)
         if settings.environment == "production":
-            configured = ({"ldap-ca":settings.ldap_ca_file}
-                          if settings.auth_backend == "ldap" else {})
+            configured = {}
             if settings.approval_relay_ca_sha256:
                 configured["approval-relay-ca"] = settings.approval_relay_ca_file
             if settings.approval_relay_client_cert_sha256:
@@ -110,8 +109,7 @@ class SFSSService:
     def security_artifact_errors(self):
         if self.settings.environment != "production": return []
         errors = []
-        current = ({"ldap-ca":self.settings.ldap_ca_file}
-                   if self.settings.auth_backend == "ldap" else {})
+        current = {}
         if self.settings.approval_relay_ca_sha256:
             current["approval-relay-ca"] = self.settings.approval_relay_ca_file
         if self.settings.approval_relay_client_cert_sha256:
@@ -127,13 +125,6 @@ class SFSSService:
         if observed != self._accepted_security_artifacts:
             errors.append("accepted security artifact identity drifted")
         return errors
-
-    def ldap_trust_errors(self):
-        if self.settings.environment != "production" or self.settings.auth_backend != "ldap": return []
-        expected = self._accepted_security_artifacts.get("ldap-ca")
-        try: current = (str(Path(self.settings.ldap_ca_file)), self._artifact_identity(self.settings.ldap_ca_file))
-        except OSError: return ["accepted LDAP CA artifact is unavailable or unsafe"]
-        return [] if current == expected else ["accepted LDAP CA artifact identity drifted"]
 
     def runtime_acceptance_errors(self):
         """Return production runtime drift that must stop data-plane progress."""

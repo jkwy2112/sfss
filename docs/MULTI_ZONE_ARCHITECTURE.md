@@ -1,5 +1,7 @@
 # SFSS 多区域架构设计基线
 
+> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+
 状态：目标设计，完整平台尚未实现；本文不代表依赖已安装、部署已验证或迁移已完成。API/实体/事务边界见 [MULTI_ZONE_API_CONTRACT.md](MULTI_ZONE_API_CONTRACT.md)。`src/sfss/zone_policy.py` 已提供独立授权规则原语，尚未接入现有 HTTP、数据库和 Worker，不能据此认为现有系统支持多区域。
 
 ## 目标与边界

@@ -4,6 +4,8 @@
 # survives. SFSS_EXPECTED_CONFIG_SHA256 is intentionally left as a placeholder
 # until initialize/config-fingerprint runs, so it is excluded here.
 set -euo pipefail
+echo "错误: LDAP 认证已移除（登录统一经 Keycloak SSO）。本脚本仍按 LDAPS 引导部署，已失效；待改造为 SSO 引导后方可使用。" >&2
+exit 1
 cd "$(dirname "$0")/../.."
 
 OUT=$(mktemp)
