@@ -58,3 +58,112 @@ nav.currentZone='red';
 assert.deepEqual(pages.filter(nav.pageVisible),['transfer-download']);
 nav.state.rolePermissions={admin_pages:['*'],can_transfer:0};
 assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']);
+
+// 逗号运算符陷阱守卫：for(const x of ("a","b")) 只会迭代最后一个字符串（逐字符），
+// 曾经两次造成运行时 SyntaxError（loadPage 的页面判断、内容类型抽屉的表单重置）。
+{
+  const offenders = [...code.matchAll(/for\s*\(\s*(?:const|let|var)\s+\w+\s+of\s*\(\s*["'`][^\n]*?\s*,\s*["'`]/g)];
+  assert.deepEqual(offenders.map(m => m[0]), [], 'for-of 头部不允许括号包裹的逗号表达式（请用数组）');
+  // 条件里的 `a==="x","y"` 同类陷阱
+  const cond = [...code.matchAll(/if\s*\(\s*[^(){};]*?===\s*["'`][^"']*["'`]\s*,\s*["'`][^(){};]*?\)\s*\{/g)];
+  assert.deepEqual(cond.map(m => m[0]), [], 'if 条件里不允许逗号表达式拼接的字符串字面量');
+  console.log('Static guard: no comma-operator traps in for-of/if headers OK');
+}
+
+// 内容类型白名单：仅平台管理员可见可用。在假 DOM 里执行真实的 loadContentTypes 与抽屉处理器
+// （上一版的两处界面缺陷——抽屉带 hidden 表现为“页面变灰”、for-of 逗号陷阱——Python 测试全绿，
+// 到真实浏览器才暴露，所以这里按行为断言而不只做正则）。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const makeEl = () => ({hidden:false, value:'', textContent:'', children:[],
+    replaceChildren(){this.children=[];}, append(...items){this.children.push(...items);}, focus(){}});
+  const els = new Map();
+  const get = id => { if(!els.has(id)) els.set(id, makeEl()); return els.get(id); };
+  const calls=[], toasts=[], opened=[], closed=[], handlers={};
+  const plain = value => JSON.parse(JSON.stringify(value));   // vm 是另一个 realm，先归一化再比较
+  let confirmed=false, reply, putReply, failure=null;
+  const ctx = {$:get, state:{globalAdmin:1}, document:{createElement:()=>makeEl()},
+    api:async (path,options={})=>{ const method=options.method||'GET';
+      calls.push({path,method,json:options.json}); if(failure) throw failure; return method==='GET'?reply:putReply; },
+    toast:message=>toasts.push(message), confirm:()=>confirmed,
+    openDrawer:id=>opened.push(id), closeDrawer:id=>closed.push(id)};
+  get('#content-type-add-btn').addEventListener=(type,fn)=>{handlers.add=fn;};
+  get('#content-type-save').addEventListener=(type,fn)=>{handlers.save=fn;};
+  const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
+  vm.createContext(ctx);
+  vm.runInContext(['function cell(', 'function actionButton('].map(line).join('\n') + '\n' +
+    code.slice(code.indexOf('async function loadContentTypes(){'), code.indexOf('async function loadStorageMgmt(){')), ctx);
+  const fill = values => { for(const [id,value] of Object.entries(values)) get(id).value=value; };
+  const form = {'#ctype-label':'PKCS#12 密钥库','#ctype-media-type':'  Application/X-PKCS12 ',
+                '#ctype-magic-hex':'30 82 0f','#ctype-extension':'.P12'};
+  const builtin = ['application/pdf','application/zip','application/gzip','image/png','image/jpeg','application/x-elf']
+    .map(media_type=>({media_type,extension:'',label:media_type}));
+  const der = {media_type:'application/x-x509-ca-cert',extension:'.crt',magic_hex:'3082',label:'DER X.509 证书'};
+
+  // 非平台管理员（后端布尔是 SQLite 的 0，也兼容 false）：整块隐藏、不发请求、抽屉打不开
+  for(const flag of [0, false]){
+    ctx.state.globalAdmin=flag; calls.length=0; opened.length=0;
+    await ctx.loadContentTypes(); handlers.add(); await handlers.save();
+    assert.equal(get('#content-type-panel').hidden, true, `global_admin=${flag}: panel hidden`);
+    assert.equal(calls.length, 0, `global_admin=${flag}: no whitelist request`);
+    assert.equal(opened.length, 0, `global_admin=${flag}: drawer must not open`);
+  }
+  assert.ok(toasts.includes('仅平台管理员可添加自定义类型'));
+
+  // 平台管理员（SQLite 的 1）：内置 + 自定义全部列出；仅自定义行带删除
+  ctx.state.globalAdmin=1; reply={builtin,custom:[der]}; calls.length=0;
+  await ctx.loadContentTypes();
+  let rows=get('#content-type-rows').children;
+  assert.equal(get('#content-type-panel').hidden, false);
+  assert.deepEqual(calls.map(c=>[c.path,c.method]), [['/v1/admin/content-types','GET']]);
+  assert.equal(rows.length, 7);
+  rows.slice(0,6).forEach(row=>{ assert.equal(row.children[4].textContent,'内置'); assert.equal(row.children[5].textContent,'—'); });
+  assert.equal(rows[6].children[4].textContent,'自定义');
+
+  // 删除：未确认不发请求；确认后只移除该条并刷新
+  putReply={restart_required:false};
+  calls.length=0; confirmed=false; toasts.length=0;
+  await rows[6].children[5].children[0].onclick();
+  assert.equal(calls.length, 0, 'delete requires confirmation');
+  confirmed=true;
+  await rows[6].children[5].children[0].onclick();
+  assert.deepEqual(calls.map(c=>c.method), ['PUT','GET']);
+  assert.deepEqual(plain(calls[0].json), {custom_types:[]});
+  assert.equal(toasts.at(-1), '已删除');
+
+  // 新增：打开抽屉时清空表单；保存时归一化大小写/空白并保留已有条目；生产模式提示重封指纹
+  fill(form); calls.length=0; opened.length=0; closed.length=0; toasts.length=0;
+  reply={builtin,custom:[der]}; putReply={restart_required:true};
+  handlers.add();
+  assert.deepEqual(opened, ['content-type-form']);
+  assert.equal(get('#ctype-media-type').value, '', 'opening the drawer resets the form');
+  fill(form);
+  await handlers.save();
+  assert.equal(calls[0].method, 'PUT');
+  assert.deepEqual(plain(calls[0].json), {custom_types:[der,
+    {media_type:'application/x-pkcs12',extension:'.p12',magic_hex:'30820f',label:'PKCS#12 密钥库'}]});
+  assert.match(toasts.at(-1), /重封指纹/);
+  assert.deepEqual(closed, ['content-type-form']);
+
+  // 必填校验不发请求；后端拒绝（如冒充内置类型）时提示服务端原因且抽屉保持打开供修正
+  fill({...form,'#ctype-label':''}); calls.length=0;
+  await handlers.save();
+  assert.equal(calls.length, 0); assert.equal(toasts.at(-1), '说明、媒体类型、魔数为必填');
+  const rejected=new Error('media_type application/pdf 已由内置类型覆盖，不可重复定义');
+  failure=rejected;
+  fill({...form,'#ctype-media-type':'application/pdf','#ctype-magic-hex':'2550'}); closed.length=0; calls.length=0;
+  await handlers.save();
+  failure=null;
+  assert.equal(calls.length, 1);
+  assert.equal(toasts.at(-1), rejected.message);
+  assert.equal(closed.length, 0, 'drawer stays open after a rejected save');
+
+  // 结构守卫：抽屉不带 hidden（带 hidden 时叠着遮罩却永远不显示）；白名单区块含“添加”按钮整体包在 panel 内
+  const drawers=[...html.matchAll(/<[a-z]+[^>]*class="xt-drawer"[^>]*>/g)].map(m=>m[0]);
+  assert.ok(drawers.length>=7);
+  drawers.forEach(tag=>assert.doesNotMatch(tag, /\bhidden\b/, 'drawer must not carry the hidden attribute'));
+  assert.match(drawers.find(tag=>tag.includes('id="content-type-form"')), /^<aside /);
+  const panelStart=html.indexOf('id="content-type-panel"'), button=html.indexOf('id="content-type-add-btn"');
+  assert.ok(panelStart>0 && panelStart<button && button<html.indexOf('class="table-note"', panelStart));
+  console.log('Content type allowlist UI: platform-admin only, drawer add/save/delete, structure guards OK');
+})().catch(error => { console.error(error); process.exitCode=1; });

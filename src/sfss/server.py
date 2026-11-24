@@ -592,7 +592,9 @@ def make_handler(service: SFSSService, authenticator):
                 return
             if method == "GET" and path[:2] == ["v1", "admin"]:
                 return
-            if method == "PUT" and path == ["v1", "admin", "config"]:
+            # 配置回滚通道：漂移期间仍允许管理员修正传输配置与内容类型白名单，
+            # 否则一次误配就会让系统关闭且无法通过界面纠正。读取类 GET /v1/admin 已在上方放行。
+            if method == "PUT" and path in (["v1", "admin", "config"], ["v1", "admin", "content-types"]):
                 return
             if (method == "POST" and
                     (path == ["v1", "admin", "sessions", "revoke-all"] or

@@ -296,6 +296,42 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self.service.custom_content_types()
 
+    def test_custom_types_never_override_builtin_types_and_ignore_storage_order(self):
+        """内置类型是底线：自定义魔数不能改变内置类型的判定；条目之间长魔数优先，与存储顺序无关。"""
+        der = {"media_type": "application/x-x509-ca-cert", "extension": ".crt", "magic_hex": "3082", "label": "DER"}
+        p12 = {"media_type": "application/x-pkcs12", "extension": ".p12", "magic_hex": "30820f", "label": "PKCS#12"}
+        short = {"media_type": "application/x-percent-p", "extension": "", "magic_hex": "2550", "label": "宽泛魔数"}
+        pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+        self.service.set_custom_content_types([short], "admin")
+        detected, extra = self.service._detect(pdf)
+        self.assertEqual("application/pdf", detected.media_type)               # 内置优先
+        self.assertFalse(extension_conflicts("report.pdf", detected, extra))    # 正常 PDF 不会被判为类型冲突
+        self.assertEqual("application/x-percent-p", self.service._detect(b"%P\x00\x01")[0].media_type)  # 内置覆盖不到的仍被识别
+        self.assertEqual("released", self.service.get_object(self.upload("report.pdf", pdf)["id"])["state"])
+        keystore = bytes.fromhex("30820f0002010330820d")
+        certificate = bytes.fromhex("30820331") + b"\x30\x82\x02\x19\xa0\x03\x02\x01\x02"
+        for entries in ([der, p12], [p12, der]):
+            with self.subTest(order=[e["label"] for e in entries]):
+                self.service.set_custom_content_types(entries, "admin")
+                detected, extra = self.service._detect(keystore)
+                self.assertEqual("application/x-pkcs12", detected.media_type)    # 长魔数 30820f 优先于 3082
+                self.assertFalse(extension_conflicts("keystore.p12", detected, extra))
+                self.assertEqual("application/x-x509-ca-cert", self.service._detect(certificate)[0].media_type)
+
+    def test_custom_extension_binding_rejects_other_formats_sharing_the_extension(self):
+        """绑定扩展名即该扩展名“声明”为此类型：同扩展名的其他格式判为冲突；留空则只按魔数识别。"""
+        pem = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        der = bytes.fromhex("30820331") + b"\x30\x82\x02\x19\xa0\x03\x02\x01\x02"
+        base = {"media_type": "application/x-x509-ca-cert", "magic_hex": "3082", "label": "DER"}
+        self.service.set_custom_content_types([{**base, "extension": ".crt"}], "admin")
+        detected, extra = self.service._detect(pem)
+        self.assertTrue(extension_conflicts("server.crt", detected, extra))     # PEM 文本的 .crt → 冲突
+        self.assertFalse(extension_conflicts("server.pem", detected, extra))
+        self.service.set_custom_content_types([{**base, "extension": ""}], "admin")
+        detected, extra = self.service._detect(pem)
+        self.assertFalse(extension_conflicts("server.crt", detected, extra))    # 留空 → PEM .crt 不再冲突
+        self.assertEqual("application/x-x509-ca-cert", self.service._detect(der)[0].media_type)  # DER 仍按魔数识别
+
     def test_scan_progress_visible_during_scan_is_replaced_by_final_verdicts(self):
         seen = []
         store = self.store

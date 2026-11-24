@@ -995,54 +995,56 @@ $("#wecom-form")?.addEventListener("submit",async e=>{e.preventDefault();
     toast("工作流已添加");closeDrawer("wecom-form");await loadWecomMgmt();}catch(e){toast(e.message);}});
 
 // ---- 存储管理（F5 前端） ----
-// ---- 内容类型白名单（管理台追加自定义类型）----
+// ---- 内容类型白名单（仅平台管理员可见/可用；后端 /v1/admin/content-types 同样校验）----
 async function loadContentTypes(){
+  const panel=$("#content-type-panel"); if(!panel) return;
+  // 普通用户及非平台管理员的受限管理角色：整块不可见，也不发请求
+  if(!state.globalAdmin){ panel.hidden=true; return; }
+  panel.hidden=false;
   try{
     const data=await api("/v1/admin/content-types");
-    const rows=$("#content-type-rows"); if(!rows) return;
-    rows.replaceChildren();
-    const all=[
-      ...data.builtin.map(t=>({...t,builtin:true})),
-      ...data.custom.map(t=>({...t,builtin:false})),
-    ];
-    if(!all.length){rows.append(emptyRow(6,"暂无类型"));}
+    state.contentTypes=data;
+    const rows=$("#content-type-rows"); rows.replaceChildren();
+    const all=[...data.builtin.map(t=>({...t,builtin:true})), ...data.custom.map(t=>({...t,builtin:false}))];
     all.forEach(t=>{
       const tr=document.createElement("tr");
-      const del=document.createElement("td");
+      const action=document.createElement("td");
       if(!t.builtin){
-        del.append(actionButton("删除",async()=>{
-          if(!confirm(`删除自定义类型 ${t.label}（${t.media_type}）？`))return;
-          const current=data.custom.filter(c=>c.media_type!==t.media_type);
+        action.append(actionButton("删除",async()=>{
+          if(!confirm(`删除自定义类型「${t.label}」（${t.media_type}）？之后该类型文件将重新被隔离。`))return;
           try{
+            const current=(state.contentTypes?.custom||[]).filter(c=>c.media_type!==t.media_type);
             const result=await api("/v1/admin/content-types",{method:"PUT",json:{custom_types:current}});
-            toast(result.restart_required?"已删除；生产模式需重封指纹并重启后生效":"已删除");await loadContentTypes();
+            toast(result.restart_required?"已删除；生产模式需重封指纹并重启后生效":"已删除");
+            await loadContentTypes();
           }catch(e){toast(e.message);}
         },true));
-      }else del.textContent="—";
+      } else action.textContent="—";
       tr.append(cell(t.media_type),cell(t.extension||"—"),
-        cell(t.builtin?"（内置）":t.magic_hex),cell(t.label),
-        cell(t.builtin?"内置":"自定义",t.builtin?"":"status-enabled"),del);
+        cell(t.builtin?"（内置签名）":t.magic_hex,"hash"),cell(t.label),
+        cell(t.builtin?"内置":"自定义",t.builtin?"status-enabled":"status-disabled"),action);
       rows.append(tr);
     });
-  }catch(err){/* 非管理员或无权限时静默 */}
+  }catch(err){toast(err.message);}
 }
 $("#content-type-add-btn")?.addEventListener("click",()=>{
-  editing.contentType=null; openDrawer("content-type-form");
+  if(!state.globalAdmin){toast("仅平台管理员可添加自定义类型");return;}
+  for(const id of ["#ctype-label","#ctype-media-type","#ctype-magic-hex","#ctype-extension"])$(id).value="";
+  openDrawer("content-type-form"); $("#ctype-label").focus();
 });
-$("#content-type-form")?.addEventListener("submit",async e=>{
-  e.preventDefault();
+$("#content-type-save")?.addEventListener("click",async()=>{
+  if(!state.globalAdmin){toast("仅平台管理员可添加自定义类型");closeDrawer("content-type-form");return;}
   const mediaType=$("#ctype-media-type").value.trim().toLowerCase();
+  const magicHex=$("#ctype-magic-hex").value.replace(/\s+/g,"").toLowerCase();
   const extension=$("#ctype-extension").value.trim().toLowerCase();
-  const magicHex=$("#ctype-magic-hex").value.trim().replace(/\s+/g,"").toLowerCase();
   const label=$("#ctype-label").value.trim();
-  if(!mediaType||!magicHex||!label){toast("媒体类型、魔数、说明必填");return;}
+  if(!mediaType||!magicHex||!label){toast("说明、媒体类型、魔数为必填");return;}
   try{
-    const current=await api("/v1/admin/content-types");
-    const custom=current.custom.filter(c=>c.media_type!==mediaType);
-    custom.push({media_type:mediaType,extension,magic_hex:magicHex,label});
-    const result=await api("/v1/admin/content-types",{method:"PUT",json:{custom_types:custom}});
+    const current=(state.contentTypes?.custom||[]).filter(c=>c.media_type!==mediaType);
+    current.push({media_type:mediaType,extension,magic_hex:magicHex,label});
+    const result=await api("/v1/admin/content-types",{method:"PUT",json:{custom_types:current}});
     toast(result.restart_required?"已保存；生产模式需重封指纹并重启后生效":"自定义类型已保存");
-    closeDrawer("content-type-form");await loadContentTypes();
+    closeDrawer("content-type-form"); await loadContentTypes();
   }catch(err){toast(err.message);}
 });
 

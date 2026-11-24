@@ -1188,6 +1188,16 @@ class HttpTest(unittest.TestCase):
                 "Authorization":f"Bearer {admin}"})[0])
             self.assertEqual(200, self.request("GET", "/v1/admin/sessions", headers={
                 "Authorization":f"Bearer {admin}"})[0])
+            # 漂移期间的白名单修正通道：管理员可纠正（否则误配后无法通过界面恢复），普通用户仍 403
+            body = json.dumps({"custom_types": [{"media_type": "application/x-fix", "magic_hex": "abcd",
+                                                 "extension": ".fix", "label": "修正"}]}).encode()
+            self.assertEqual(200, self.request("PUT", "/v1/admin/content-types", body, {
+                "Authorization": f"Bearer {admin}", "Content-Type": "application/json",
+                "Content-Length": str(len(body))})[0])
+            self.assertEqual("application/x-fix", self.service.custom_content_types()[0]["media_type"])
+            self.assertEqual(403, self.request("PUT", "/v1/admin/content-types", body, {
+                "Authorization": "Bearer a", "Content-Type": "application/json",
+                "Content-Length": str(len(body))})[0])
         finally:
             self.service.settings = original
 
@@ -1321,6 +1331,7 @@ class ContentTypesAuthorizationTest(unittest.TestCase):
         for bad in (
             [{"media_type": "application/pdf", "magic_hex": "25504446", "label": "冒充内置"}],
             [{"media_type": "application/x", "magic_hex": "zz", "label": "坏魔数"}],
+            [{"media_type": "application/x-dead", "magic_hex": "255044462d", "label": "以内置签名开头，永远不生效"}],
             [{"media_type": "application/x", "magic_hex": "ab", "label": ""}],
             [{"media_type": "application/x", "magic_hex": "ab" * 33, "label": "魔数过长"}],
             [{"media_type": "not a mime", "magic_hex": "ab", "label": "x"}],

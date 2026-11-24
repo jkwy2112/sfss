@@ -42,8 +42,11 @@ def parse_custom_types(raw: str) -> List[dict]:
     """解析并校验管理员追加的自定义内容类型。
 
     格式（JSON 数组，元素 {magic_hex, media_type, extension, label}）：
-      [{"magic_hex":"3082","media_type":"application/x-x509-ca-cert","extension":".crt","label":"DER 证书"}]
-    magic_hex 为文件头魔数的十六进制（2-32 字节），由 detect_content 在内置签名之后匹配。
+      [{"magic_hex":"3082","media_type":"application/x-x509-ca-cert","extension":"","label":"DER 证书"}]
+    extension 一般留空：填写后该扩展名即“声明”为此类型，同扩展名的其他格式会被判为类型冲突
+    （如把 .crt 绑定到 DER 证书后，PEM 文本格式的 .crt 会被隔离）。
+    magic_hex 为文件头魔数的十六进制（1-32 字节）。detect_content 始终先匹配内置签名，
+    自定义类型只能识别内置类型覆盖不到的内容；条目之间长魔数优先，与存储顺序无关。
     """
     if not raw or not raw.strip():
         return []
@@ -61,6 +64,10 @@ def parse_custom_types(raw: str) -> List[dict]:
         magic_hex = str(entry.get("magic_hex", "")).strip().lower().replace(" ", "")
         if not re.fullmatch(r"(?:[0-9a-f]{2}){1,32}", magic_hex):
             raise CustomTypeError(f"magic_hex 须为 1-32 字节的十六进制: {magic_hex!r}")
+        # 以内置签名开头的魔数永远轮不到匹配（内置优先），属于无效条目，保存时即拒绝
+        if any(bytes.fromhex(magic_hex).startswith(builtin) for builtin, _, _ in SIGNATURES):
+            raise CustomTypeError(
+                f"magic_hex {magic_hex!r} 以内置签名开头：内置类型始终优先匹配，该条目永远不会生效")
         media_type = str(entry.get("media_type", "")).strip().lower()
         if not MEDIA_TYPE_RE.fullmatch(media_type):
             raise CustomTypeError(f"media_type 格式无效: {media_type!r}")
@@ -90,7 +97,15 @@ def custom_signatures(entries: List[dict]) -> List[Tuple[bytes, str, str]]:
 
 
 def detect_content(prefix: bytes, extra_signatures=()) -> DetectedType:
-    for signature, media_type, extension in tuple(extra_signatures) + SIGNATURES:
+    """内置签名 → 自定义类型 → 纯文本 → 未知。
+
+    内置签名是安全底线，永远先匹配：管理员追加的类型无法改变内置类型的判定
+    （否则一个短魔数就能让真实 PDF 被标成别的类型并判为扩展名冲突）。
+    自定义条目按魔数长度降序匹配，更具体的条目优先，结果与清单的存储顺序无关
+    （否则 3082 会抢在 30820f 之前命中）。
+    """
+    signatures = SIGNATURES + tuple(sorted(extra_signatures, key=lambda item: len(item[0]), reverse=True))
+    for signature, media_type, extension in signatures:
         if prefix.startswith(signature):
             return DetectedType(media_type, extension, True)
     if prefix and b"\x00" not in prefix:
