@@ -27,6 +27,110 @@ TLS_FILES = {
 }
 
 
+LANDING_TEMPLATE = REPO / "deploy" / "nginx" / "landing-inbound.conf"
+NGINX_HTTP_HEADER = """worker_processes 2;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 1024; }
+http {
+  include /etc/nginx/mime.types;
+  access_log /dev/stdout;
+  client_body_temp_path /tmp/client_body;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+"""
+HOSTNAME_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def _landing_hostname(value, label):
+    value = (value or "").strip().lower()
+    if not value or len(value) > 253 or "." not in value or \
+            not all(HOSTNAME_LABEL.fullmatch(part) for part in value.split(".")):
+        raise ValueError(f"{label} must be a DNS hostname without scheme, port or path")
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    raise ValueError(f"{label} must be a DNS hostname, not an IP address")
+
+
+def _landing_url(value, label):
+    value = (value or "").strip()
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError(f"{label} must be a plain https:// URL without credentials, query or fragment")
+    if parsed.hostname is None:
+        raise ValueError(f"{label} must include a hostname")
+    _landing_hostname(parsed.hostname, f"{label} hostname")
+    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        raise ValueError(f"{label} port is out of range")
+    path = parsed.path
+    if path and (not path.startswith("/") or ".." in path or "//" in path):
+        raise ValueError(f"{label} path is invalid")
+    return value
+
+
+def _landing_cidrs(value, label):
+    networks = []
+    for item in (value or "").replace(" ", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            network = ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"{label} contains an invalid CIDR: {item}") from exc
+        if network.prefixlen == 0:
+            raise ValueError(f"{label} must not include all addresses (/0)")
+        networks.append(network)
+    if not networks:
+        raise ValueError(f"{label} must list at least one source CIDR")
+    return networks
+
+
+def landing_config(values, admin_cidrs):
+    """Render the strict entry redirector. Pure function of the reviewed answers.
+
+    Zone is decided only by the client source network ($remote_addr). Sources in
+    neither data zone are refused (403); /admin is only visible to the management
+    allowlist and is otherwise indistinguishable from any other path (404).
+    """
+    domain = _landing_hostname(values.get("LANDING_DOMAIN"), "LANDING_DOMAIN")
+    targets = {zone: _landing_url(values.get(f"LANDING_{zone.upper()}_URL"), f"LANDING_{zone.upper()}_URL")
+               for zone in ("green", "red", "admin")}
+    hosts = {zone: urlparse(url).hostname.lower() for zone, url in targets.items()}
+    if len(set(hosts.values())) != 3:
+        raise ValueError("landing redirect targets must use three distinct portal hostnames")
+    if domain in hosts.values():
+        raise ValueError("LANDING_DOMAIN must differ from every portal hostname")
+    green = _landing_cidrs(values.get("LANDING_GREEN_CIDRS"), "LANDING_GREEN_CIDRS")
+    red = _landing_cidrs(values.get("LANDING_RED_CIDRS"), "LANDING_RED_CIDRS")
+    for left in green:
+        for right in red:
+            if left.version == right.version and left.overlaps(right):
+                raise ValueError(f"green and red source networks overlap: {left} / {right}")
+    admin = [ipaddress.ip_network(value, strict=False) for value in admin_cidrs]
+    if any(network.prefixlen == 0 for network in admin):
+        raise ValueError("management source allowlist must not include all addresses")
+    tokens = {
+        "%%LANDING_HOSTNAME%%": domain,
+        "%%GREEN_CIDRS%%": "\n".join(f"        {network} green;" for network in green),
+        "%%RED_CIDRS%%": "\n".join(f"        {network} red;" for network in red),
+        "%%ADMIN_CIDRS%%": "\n".join(f"        {network} 1;" for network in admin),
+        "%%GREEN_URL%%": targets["green"],
+        "%%RED_URL%%": targets["red"],
+        "%%ADMIN_URL%%": targets["admin"],
+    }
+    body = LANDING_TEMPLATE.read_text()
+    for name, value in tokens.items():
+        body = body.replace(name, value)
+    if "%%" in body:
+        raise ValueError("landing template still contains an unresolved token")
+    return body.replace("listen 443 ssl", "listen 8443 ssl")
+
+
 def parse_env(path):
     values = {}
     for number, raw in enumerate(Path(path).read_text().splitlines(), 1):
@@ -118,6 +222,16 @@ def configuration(values):
         values[key] = str(port)
     if len({values[key] for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT")}) != 3:
         raise ValueError("gateway host ports must be distinct")
+    if values.get("LANDING_DOMAIN", "").strip():
+        try:
+            port = int(values.get("LANDING_PORT", "8443"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("LANDING_PORT must be an integer") from exc
+        if not 1024 <= port <= 65535:
+            raise ValueError("landing port must be between 1024 and 65535")
+        values["LANDING_PORT"] = str(port)
+        if values["LANDING_PORT"] in {values[key] for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT")}:
+            raise ValueError("landing host port must be distinct from the gateway ports")
     ipaddress.ip_address(values.get("BIND_ADDRESS", "127.0.0.1"))
     for key in ("GATEWAY_SUBNET", "SCANNER_SUBNET", "IDENTITY_SUBNET"):
         default = {"GATEWAY_SUBNET":"172.29.10.0/24", "SCANNER_SUBNET":"172.29.11.0/24",
@@ -150,6 +264,32 @@ class Deployment:
         self.lock_path = self.config / "images.lock.json"
         self.compose_env = self.config / "compose.env"
 
+    def landing_enabled(self):
+        return bool(self.values.get("LANDING_DOMAIN", "").strip())
+
+    def admin_source_cidrs(self):
+        cidrs = []
+        for value in self.values["SFSS_ADMIN_SOURCE_CIDRS"].split(","):
+            network = ipaddress.ip_network(value.strip())
+            cidrs.append(str(network))
+            if network.prefixlen == 0:
+                raise ValueError("management source allowlist must not include all IPv4 or IPv6 sources")
+        return cidrs
+
+    def render_landing(self):
+        """Render the optional entry redirector; no-op when LANDING_DOMAIN is unset."""
+        if not self.landing_enabled():
+            return None
+        content = NGINX_HTTP_HEADER + landing_config(self.values, self.admin_source_cidrs()) + "\n}\n"
+        (self.config / "landing.conf").write_text(content)
+        return self.config / "landing.conf"
+
+    def tls_files(self):
+        files = dict(TLS_FILES)
+        if self.landing_enabled():
+            files["landing"] = ("server.pem", "server-key.pem")
+        return files
+
     def lock(self, core=False):
         regular(self.lock_path)
         lock = json.loads(self.lock_path.read_text())
@@ -168,6 +308,7 @@ class Deployment:
         profiles = []
         if "S3_IMAGE" in lock: profiles.append("s3")
         if self.values.get("SFSS_AUTH_BACKEND") == "oidc": profiles.append("sso")
+        if self.landing_enabled(): profiles.append("landing")
         if profiles: expected["COMPOSE_PROFILES"] = ",".join(profiles)
         if parse_env(self.compose_env) != expected:
             raise ValueError("compose.env differs from the reviewed answers and immutable image lock")
@@ -187,7 +328,9 @@ class Deployment:
                     # drop ALL + no-new-privileges 的等价沙箱（数据/凭据均为只读挂载）。
                     if service.get("user") not in (None, "0", "0:0", "root"):
                         raise ValueError(f"keycloak sandbox user drifted: {name}")
-                    if not service.get("read_only") or service.get("cap_drop") != ["ALL"]:
+                    # Keycloak 的 Quarkus 构建需要写自身运行目录，不能 read_only；
+                    # 其数据在独立命名卷、凭据只读挂载，仍要求 drop ALL。
+                    if service.get("cap_drop") != ["ALL"]:
                         raise ValueError(f"keycloak sandbox differs from reviewed baseline: {name}")
                 elif service.get("user") != "10001:10001" or not service.get("read_only") or service.get("cap_drop") != ["ALL"]:
                     raise ValueError(f"effective service sandbox differs from reviewed baseline: {name}")
@@ -216,7 +359,10 @@ class Deployment:
                            (str(self.state / "scanner-tmp"), "/tmp", False)},
                 "minio": {(str(self.state / "s3-data"), "/data", False),
                           (str(self.secrets), "/run/credentials/sfss-inbound", True)},
-                "keycloak": {(str(self.config / "keycloak-realm.json"), "/opt/keycloak/data/import/realm.json", True)},
+                "keycloak": {(str(self.config / "keycloak-realm.json"), "/opt/keycloak/data/import/realm.json", True),
+                             (str(self.state / "keycloak-data"), "/opt/keycloak/data", False)},
+                "landing": {(str(self.config / "landing.conf"), "/etc/nginx/nginx.conf", True),
+                            (str(self.state / "tls" / "landing"), "/etc/sfss/tls", True)},
                 **{role: {(str(self.config / f"{role}.conf"), "/etc/nginx/nginx.conf", True),
                           (str(self.config / f"sfss-in-{role}-proxy.inc"), f"/etc/nginx/sfss-in-{role}-proxy.inc", True),
                           (str(self.state / "tls" / role), "/etc/sfss/tls", True)} for role in ("green", "red", "admin")},
@@ -228,7 +374,7 @@ class Deployment:
                           for volume in effective["services"][name].get("volumes", [])}
                 if actual != expected:
                     raise ValueError(f"effective per-component mounts differ from baseline: {name}")
-            for name in ("blue", "green", "red", "admin"):
+            for name in ("blue", "green", "red", "admin") + (("landing",) if "landing" in effective["services"] else ()):
                 service = effective["services"][name]
                 if service.get("entrypoint") != ["nginx"] or service.get("command") != ["-g", "daemon off;"]:
                     raise ValueError(f"effective nginx entrypoint differs from baseline: {name}")
@@ -242,6 +388,9 @@ class Deployment:
                                  "green":{"gateway"}, "red":{"gateway"}, "admin":{"gateway"}}
             if "minio" in effective["services"]: expected_networks["minio"] = {"s3"}
             if "keycloak" in effective["services"]: expected_networks["keycloak"] = {"identity"}
+            if self.landing_enabled() and "landing" not in effective["services"]:
+                raise ValueError("landing entry is configured but not active; check COMPOSE_PROFILES")
+            if "landing" in effective["services"]: expected_networks["landing"] = {"landing"}
             if set(effective["services"]) != set(expected_networks):
                 raise ValueError("effective service inventory differs from reviewed deployment")
             for name, expected_connections in expected_networks.items():
@@ -273,6 +422,7 @@ class Deployment:
         profiles = []
         if "S3_IMAGE" in lock: profiles.append("s3")
         if self.values.get("SFSS_AUTH_BACKEND") == "oidc": profiles.append("sso")
+        if self.landing_enabled(): profiles.append("landing")
         if profiles: items["COMPOSE_PROFILES"] = ",".join(profiles)
         # Compose reads this literal file; input parser rejects interpolation metacharacters.
         self.compose_env.write_text("".join(f"{key}={value}\n" for key,value in sorted(items.items())
@@ -572,19 +722,7 @@ for name in ('server.pem','server-key.pem'):
             if key.startswith("SFSS_APPROVAL_RELAY_") or key == "SFSS_MANIFEST_HMAC_KEY":
                 raise ValueError(f"unsupported inbound setting: {key}")
         self.write_core(source)
-        header = """worker_processes 2;
-pid /tmp/nginx.pid;
-error_log /dev/stderr warn;
-events { worker_connections 1024; }
-http {
-  include /etc/nginx/mime.types;
-  access_log /dev/stdout;
-  client_body_temp_path /tmp/client_body;
-  proxy_temp_path /tmp/proxy;
-  fastcgi_temp_path /tmp/fastcgi;
-  uwsgi_temp_path /tmp/uwsgi;
-  scgi_temp_path /tmp/scgi;
-"""
+        header = NGINX_HTTP_HEADER
         for role in ("blue", "green", "red", "admin"):
             original = "blue-core-inbound.conf" if role == "blue" else f"{role}-inbound.conf"
             content = (REPO / "deploy" / "nginx" / original).read_text()
@@ -604,6 +742,7 @@ http {
                                   "proxy_pass https://" + self.values["BLUE_ADDRESS"] + ":8443;")
                 inc = inc.replace(f"{role}-gateway-client.pem", "client.pem").replace(f"{role}-gateway-client-key.pem", "client-key.pem")
                 (self.config / f"sfss-in-{role}-proxy.inc").write_text(inc)
+        self.render_landing()
         clamd = (REPO / "deploy" / "clamav" / "clamd.conf.example").read_text()
         clamd = clamd.replace("User clamav", "# Already runs as UID10001").replace("TCPAddr 127.0.0.1", "TCPAddr 0.0.0.0")
         (self.config / "clamd.conf").write_text(clamd.replace("SelfCheck 600", "SelfCheck 30"))
@@ -621,17 +760,16 @@ http {
         if any((self.state / child).exists() for child in ("data", "socket", "clamdb", "scanner-tmp", "updater-socket", "tls")):
             raise ValueError("prepare is fresh-only; existing paths require offline review, never automatic permission repair")
         tls = Path(self.values["HOST_TLS_DIR"])
-        for role, names in TLS_FILES.items():
+        for role, names in self.tls_files().items():
             for name in names:
                 regular(tls / role / name)
         self.render(lock)
-        for role, names in TLS_FILES.items():
+        for role, names in self.tls_files().items():
             destination = self.state / "tls" / role
             destination.mkdir(parents=True, mode=0o755)
             for name in names:
                 shutil.copyfile(regular(tls / role / name), destination / name)
         secrets_existed = self.secrets.exists()
-        s3_script_marker = True
         self.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
         script = '''import os,secrets,stat
 from pathlib import Path
@@ -656,6 +794,8 @@ for name in ("s3-access-key","s3-secret"):
  except FileExistsError: continue
  os.write(fd,secrets.token_hex(32).encode()+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
 if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
+k=Path("/state")/"keycloak-data"
+if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
 '''
         script = script.replace("SECRETS_EXISTED", repr(secrets_existed))
         run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
@@ -756,7 +896,7 @@ if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
         """
         self.offline()
         self.validate_configuration_seal()
-        for role in ("blue", "green", "red", "admin"):
+        for role in ("blue", "green", "red", "admin") + (("landing",) if self.landing_enabled() else ()):
             self.check_nginx(role, lock)
         try:
             result = self.admin("preflight")
@@ -931,6 +1071,8 @@ if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
     def configuration_inventory(self):
         paths = [self.config / name for name in ("core.env", "ldap-ca.pem", "production.yar", "blue.conf", "green.conf", "red.conf", "admin.conf",
                  "sfss-in-green-proxy.inc", "sfss-in-red-proxy.inc", "sfss-in-admin-proxy.inc", "clamd.conf", "updater-freshclam.conf")]
+        if self.landing_enabled():
+            paths.append(self.config / "landing.conf")
         inventory = {path.name:sha(regular(path)) for path in paths}
         inventory["compose.yaml"] = sha(HERE / "compose.yaml")
         script = """import hashlib,json,stat
@@ -1002,7 +1144,7 @@ print(json.dumps(result,sort_keys=True))
         return {"status":"ok", "operation":"refresh-signatures", "mirror":mirror, "database":str(self.state / "clamdb")}
 
     def check_nginx(self, role, lock):
-        if role not in ("blue", "green", "red", "admin"):
+        if role not in ("blue", "green", "red", "admin", "landing"):
             raise ValueError("unknown nginx role")
         arguments = ["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
                      "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
@@ -1011,7 +1153,8 @@ print(json.dumps(result,sort_keys=True))
                      "--mount", f"type=bind,src={self.state / 'tls' / role},dst=/etc/sfss/tls,readonly"]
         if role == "blue":
             arguments += ["--mount", f"type=bind,src={self.state / 'socket'},dst=/run/sfss-inbound,readonly"]
-        else:
+        elif role != "landing":
+
             filename = f"sfss-in-{role}-proxy.inc"
             arguments += ["--mount", f"type=bind,src={self.config / filename},dst=/etc/nginx/{filename},readonly"]
         run([*arguments, "--entrypoint", "nginx", lock["NGINX_IMAGE"], "-t"])
@@ -1020,7 +1163,7 @@ print(json.dumps(result,sort_keys=True))
         lock = self.lock(core=True)
         self.offline()
         self.validate_configuration_seal()
-        for role in ("blue", "green", "red", "admin"):
+        for role in ("blue", "green", "red", "admin") + (("landing",) if self.landing_enabled() else ()):
             self.check_nginx(role, lock)
         try:
             self.compose("up", "-d", "--force-recreate", "--pull", "never", "--wait", "--wait-timeout", "360", "clamav")

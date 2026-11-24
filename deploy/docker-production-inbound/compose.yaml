@@ -113,6 +113,25 @@ services:
     networks: [gateway]
     ports: ["${BIND_ADDRESS:-127.0.0.1}:${ADMIN_PORT:-8445}:8443"]
     depends_on: [blue]
+  # 入口分发（可选）：profiles=["landing"]，LANDING_DOMAIN 设定后启用。
+  # 只按来源网段 302 到所属区域门户：无后端、不设 Cookie、不代理 /v1。
+  # 独立网络 + 独立 hardened 沙箱；被攻破也只能把人导向某个门户。
+  landing:
+    <<: *nginx
+    profiles: ["landing"]
+    volumes:
+      - type: bind
+        source: ${HOST_STATE_DIR}/config/landing.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/tls/landing
+        target: /etc/sfss/tls
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [landing]
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:${LANDING_PORT:-8443}:8443"]
   updater:
     <<: *hardened
     image: ${UPDATER_IMAGE:?run build}
@@ -201,7 +220,10 @@ services:
         target: /opt/keycloak/data/import/realm.json
         read_only: true
         bind: {create_host_path: false}
-      - keycloak-data:/opt/keycloak/data
+      - type: bind
+        source: ${HOST_STATE_DIR}/keycloak-data
+        target: /opt/keycloak/data
+        bind: {create_host_path: false}
     networks: [identity]
     mem_limit: 1g
     cpus: 1.0
@@ -264,6 +286,4 @@ networks:
   updates: {}
   s3:
     internal: true
-
-volumes:
-  keycloak-data:
+  landing: {}

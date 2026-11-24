@@ -329,3 +329,126 @@ class ProductionDeploymentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LandingConfigTests(unittest.TestCase):
+    """入口分发（严格模式）：只按来源网段跳转，渲染产物可被静态审计。"""
+
+    def setUp(self):
+        self.values = {
+            "LANDING_DOMAIN": "sfss.cddk.cn",
+            "LANDING_GREEN_URL": "https://public.sfss.cddk.cn:40385/green",
+            "LANDING_RED_URL": "https://ic.sfss.cddk.cn:41235/red",
+            "LANDING_ADMIN_URL": "https://admin.sfss.cddk.cn:44179/admin",
+            "LANDING_GREEN_CIDRS": "10.1.0.0/24, 10.1.4.0/22",
+            "LANDING_RED_CIDRS": "10.2.0.0/24",
+        }
+        self.admin_cidrs = ["10.20.10.0/24", "127.0.0.1/32"]
+
+    def render(self):
+        return DEPLOY.landing_config(self.values, self.admin_cidrs)
+
+    def test_render_maps_source_network_to_portal_and_refuses_everything_else(self):
+        config = self.render()
+        self.assertIn("server_name sfss.cddk.cn;", config)
+        for line in ("10.1.0.0/24 green;", "10.1.4.0/22 green;", "10.2.0.0/24 red;",
+                     "10.20.10.0/24 1;", "127.0.0.1/32 1;"):
+            self.assertIn(line, config)
+        self.assertIn("return 302 https://public.sfss.cddk.cn:40385/green;", config)
+        self.assertIn("return 302 https://ic.sfss.cddk.cn:41235/red;", config)
+        self.assertIn("return 302 https://admin.sfss.cddk.cn:44179/admin;", config)
+        root = config[config.index("location = / {"):config.index("location = /admin {")]
+        self.assertIn('return 403', root)            # 来源不明：拒绝，没有选择页
+        admin = config[config.index("location = /admin {"):config.rindex("location / {")]
+        self.assertIn('return 404', admin)           # 非管理网段：与任意路径同样 404
+        self.assertNotIn("%%", config)
+
+    def test_entry_has_no_backend_no_content_and_rejects_foreign_sni(self):
+        rendered = self.render()
+        directives = [line.strip() for line in rendered.splitlines()
+                      if line.strip() and not line.strip().startswith("#")]
+        # 结构守卫：注释之外的第一条指令必须是块头。占位符若在注释里被展开成多行，
+        # 会把后续内容“撑”到注释之外，变成 http 级的裸指令（nginx -t 才能发现的那种错误）。
+        self.assertTrue(directives[0].startswith("geo "), directives[0])
+        # 每一条来源网段映射都必须落在对应的 geo 块内部
+        zone_block = rendered[rendered.index("geo $sfss_landing_zone {"):]
+        zone_block = zone_block[:zone_block.index("\n    }")]
+        admin_block = rendered[rendered.index("geo $sfss_landing_admin {"):]
+        admin_block = admin_block[:admin_block.index("\n    }")]
+        for line in directives:
+            if " green;" in line or " red;" in line:
+                self.assertIn(line, zone_block)
+            if line.endswith(" 1;") and "/" in line.split()[0]:
+                self.assertIn(line, admin_block)
+        config = "\n".join(directives)
+        for forbidden in ("proxy_pass", "include ", " root ", "/v1", "auth_request", "X-Forwarded-For", "real_ip_header"):
+            self.assertNotIn(forbidden, config, forbidden)
+        self.assertIn("ssl_reject_handshake on;", config)
+        self.assertEqual(2, config.count("listen 8443 ssl"))
+        self.assertNotIn("listen 443", config)
+        # 方法门在 server 级（rewrite 阶段先于 location 执行），非 GET/HEAD 一律 405
+        self.assertLess(config.index("sfss_landing_method_allowed = 0"), config.index("location = / {"))
+        for header in ("Strict-Transport-Security", "X-Content-Type-Options", "Referrer-Policy",
+                       "Content-Security-Policy \"default-src 'none'", "Cache-Control \"no-store\""):
+            self.assertIn(header, config)
+        self.assertIn("client_max_body_size 1k;", config)
+
+    def test_rejects_unsafe_or_ambiguous_configuration(self):
+        cases = {
+            "LANDING_GREEN_URL": ("http://public.sfss.cddk.cn/green", "https"),
+            "LANDING_RED_URL": ("https://ic.sfss.cddk.cn/red?next=/admin", "plain https"),
+            "LANDING_ADMIN_URL": ("https://admin.sfss.cddk.cn/admin#x", "plain https"),
+            "LANDING_DOMAIN": ("sfss.cddk.cn", None),
+        }
+        for key, (value, message) in cases.items():
+            if message is None:
+                continue
+            with self.subTest(key=key, value=value):
+                original = self.values[key]
+                self.values[key] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    self.render()
+                self.values[key] = original
+        # 门户主机名不得与入口相同 / 不得两两相同
+        self.values["LANDING_GREEN_URL"] = "https://sfss.cddk.cn/green"
+        with self.assertRaisesRegex(ValueError, "must differ"):
+            self.render()
+        self.values["LANDING_GREEN_URL"] = "https://ic.sfss.cddk.cn/green"
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            self.render()
+        self.values["LANDING_GREEN_URL"] = "https://public.sfss.cddk.cn/green"
+
+    def test_rejects_source_network_mistakes(self):
+        for key, value, message in (
+            ("LANDING_GREEN_CIDRS", "10.2.0.0/22", "overlap"),   # 包住整个红区网段
+            ("LANDING_RED_CIDRS", "10.1.4.0/23", "overlap"),     # 与绿区 10.1.4.0/22 交叉
+            ("LANDING_GREEN_CIDRS", "0.0.0.0/0", "all addresses"),
+            ("LANDING_GREEN_CIDRS", "", "at least one"),
+            ("LANDING_GREEN_CIDRS", "10.1.0.0/99", "invalid CIDR"),
+        ):
+            with self.subTest(key=key, value=value):
+                original = self.values[key]
+                self.values[key] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    self.render()
+                self.values[key] = original
+        with self.assertRaisesRegex(ValueError, "all addresses"):
+            DEPLOY.landing_config(self.values, ["0.0.0.0/0"])
+        for bad in ("127.0.0.1", "https://sfss.cddk.cn", "sfss..cn", "-bad.sfss.cddk.cn"):
+            with self.subTest(domain=bad), self.assertRaises(ValueError):
+                DEPLOY.landing_config({**self.values, "LANDING_DOMAIN": bad}, self.admin_cidrs)
+
+    def test_deployment_only_carries_landing_when_configured(self):
+        base = {"HOST_STATE_DIR": "/tmp/sfss-landing-test/state", "HOST_SECRETS_DIR": "/tmp/sfss-landing-test/secrets",
+                "HOST_TLS_DIR": "/tmp/sfss-landing-test/pki"}
+        def deployment(extra):
+            answers = Path(tempfile.mkdtemp()) / "answers.env"
+            answers.write_text("".join(f"{key}={value}\n" for key, value in {**base, **extra}.items()))
+            return DEPLOY.Deployment(answers)
+        self.assertNotIn("landing", deployment({}).tls_files())
+        self.assertFalse(deployment({}).landing_enabled())
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            deployment({"LANDING_DOMAIN": "sfss.cddk.cn", "LANDING_PORT": "8443", "GREEN_PORT": "8443"})
+        enabled = deployment({"LANDING_DOMAIN": "sfss.cddk.cn", "LANDING_PORT": "9443", "GREEN_PORT": "8443"})
+        self.assertTrue(enabled.landing_enabled())
+        self.assertIn("landing", enabled.tls_files())
