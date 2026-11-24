@@ -125,6 +125,16 @@ class SSORouteTest(unittest.TestCase):
         handler.end_headers = MethodType(lambda this: None, handler)
         return handler, captured
 
+    def _get(self, path):
+        """以绿区网关身份发起一次 GET，返回 (状态码, 响应头字典)。"""
+        handler, captured = self._handler()
+        for key, value in {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "green-in.sfss.example.internal",
+                           "X-SFSS-Zone": "green", "X-SFSS-Gateway-Role": "green"}.items():
+            handler.headers[key] = value
+        handler.path = path
+        handler.handle_method("GET")
+        return captured["status"], dict(captured["headers"])
+
     def test_sso_login_redirects_and_callback_issues_bound_session(self):
         handler, captured = self._handler()
         handler.headers["X-Forwarded-Proto"] = "https"
@@ -163,6 +173,37 @@ class SSORouteTest(unittest.TestCase):
         # token 交换的 redirect_uri 与 state 登记一致
         self.assertEqual(self.exchange_form["redirect_uri"],
                          ["https://green-in.sfss.example.internal/v1/auth/sso/callback"])
+
+    def test_login_page_probe_reports_availability_without_state_or_audit(self):
+        """登录页每次加载都会探测 SSO 是否可用：探测不得登记待完成登录，也不得写审计。"""
+        from sfss import server
+        server._SSO_STATES.clear(); self.addCleanup(server._SSO_STATES.clear)
+        before = self.store.one("SELECT COUNT(*) AS n FROM audit_events")["n"]
+        status, headers = self._get("/v1/auth/sso/login?probe=1")
+        self.assertEqual(200, status)
+        self.assertNotIn("Location", headers)
+        self.assertEqual({}, server._SSO_STATES)
+        self.assertEqual(before, self.store.one("SELECT COUNT(*) AS n FROM audit_events")["n"])
+        # 不带 probe 的访问才是真正发起 SSO：登记 state、返回授权跳转、记审计
+        status, headers = self._get("/v1/auth/sso/login")
+        self.assertEqual(302, status)
+        self.assertIn("/protocol/openid-connect/auth", headers["Location"])
+        self.assertEqual(1, len(server._SSO_STATES))
+        self.assertEqual(before + 1, self.store.one("SELECT COUNT(*) AS n FROM audit_events")["n"])
+
+    def test_pending_sso_logins_expire_and_are_bounded(self):
+        """待完成的登录过期即清、总量有上限，任何未登录客户端都不能让这张表只增不减。"""
+        import time
+        from sfss import server
+        server._SSO_STATES.clear(); self.addCleanup(server._SSO_STATES.clear)
+        now = int(time.time())
+        server._SSO_STATES["expired"] = {"zone": "green", "expires": now - 1}
+        status, _ = self._get("/v1/auth/sso/login?probe=1")
+        self.assertEqual((200, {}), (status, server._SSO_STATES))        # 过期项在下一次访问时被清除
+        server._SSO_STATES.update({f"s{i}": {"zone": "green", "expires": now + 600}
+                                   for i in range(server._SSO_STATES_MAX)})
+        status, _ = self._get("/v1/auth/sso/login")
+        self.assertEqual(503, status)                                      # 未过期的待完成登录达到上限时拒绝新发起
 
     def test_callback_rejects_unknown_state(self):
         handler, captured = self._handler()

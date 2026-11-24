@@ -170,11 +170,11 @@ async function downloadFile(path,record,zone){
 function showLogin(){ $("#login-view").hidden=false; $("#app-view").hidden=true; clearLoginForm(); }
 function clearLoginForm(){ const form=$("#login-form"); if(form){ $("#username").value=""; $("#password").value=""; $("#login-error").hidden=true; } }
 document.addEventListener("DOMContentLoaded",()=>{ const u=$("#username"); if(u){ u.setAttribute("autocomplete","off"); } });
-// SSO 可用性探测：未登录时 GET /v1/auth/sso/login —— oidc 部署返回 302（fetch 跟随后到 Keycloak 页面），
-// 未启用返回 404。此处仅以 404 区分“未启用”，其余一律展示按钮（跳转后由 Keycloak 把关）。
+// SSO 可用性探测：未登录时 GET /v1/auth/sso/login?probe=1 —— 带 probe 时服务端只回答“是否启用”
+// （oidc 部署 200，未启用 404），不登记待完成登录、不写审计。不带 probe 的访问才是真正发起 SSO。
 document.addEventListener("DOMContentLoaded",async()=>{
   const link=$("#sso-login"); if(!link) return;
-  try{ const r=await fetch("/v1/auth/sso/login",{redirect:"manual"}); link.hidden=(r.status===404);
+  try{ const r=await fetch("/v1/auth/sso/login?probe=1",{redirect:"manual"}); link.hidden=(r.status===404);
   }catch{ link.hidden=false; }
 });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }

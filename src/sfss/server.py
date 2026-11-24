@@ -126,6 +126,9 @@ def ip_in_cidrs(address: str, configured: str) -> bool:
 
 
 _SSO_STATES = {}
+# 待完成的 SSO 登录（已发出授权请求、尚未回调）的上限。每次发起登记一项，回调或过期时移除；
+# 没有上限的话，任何未登录的客户端都能让这张表只增不减。
+_SSO_STATES_MAX = 4096
 
 
 def public_object(obj):
@@ -424,6 +427,15 @@ def make_handler(service: SFSSService, authenticator):
                 zone = human_session_zone(self.headers)
                 if zone not in authenticator.sessions.allowed_zones:
                     raise ServiceError(403, "SSO login is not allowed from this entrance")
+                now = int(time.time())
+                # 待完成的登录只保留 10 分钟：每次发起前清掉过期项
+                for stale in [key for key, entry in _SSO_STATES.items() if entry["expires"] < now]:
+                    _SSO_STATES.pop(stale, None)
+                # 登录页的可用性探测（fetch，不跟随跳转）：只回答是否启用，不登记待完成登录、不记审计
+                if (parse_qs(urlparse(self.path).query).get("probe") or [""])[0] == "1":
+                    return self.respond(200, {"sso": True})
+                if len(_SSO_STATES) >= _SSO_STATES_MAX:
+                    raise ServiceError(503, "too many pending SSO logins; retry later")
                 state = secrets.token_urlsafe(24)
                 nonce = secrets.token_urlsafe(16)
                 verifier = secrets.token_urlsafe(48)
@@ -431,7 +443,7 @@ def make_handler(service: SFSSService, authenticator):
                 host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")
                 redirect_uri = f"{proto}://{host}/v1/auth/sso/callback"
                 _SSO_STATES[state] = {"zone": zone, "nonce": nonce, "verifier": verifier,
-                                      "redirect_uri": redirect_uri, "expires": int(time.time()) + 600}
+                                      "redirect_uri": redirect_uri, "expires": now + 600}
                 url = authenticator.sso_client.authorization_url(redirect_uri, state, nonce, verifier)
                 self.audit("system", "session.login", "redirect", details={"sso": True, "zone": zone})
                 return self.respond(302, None, {"Location": url, "Cache-Control": "no-store"})
