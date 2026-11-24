@@ -274,8 +274,6 @@ def run(inbound_path: Path, outbound_path: Path, target_path: Path,
             merged_counts[table] = copy_whole_table(target, "ib", table)
         for table in OUTBOUND_ONLY_TABLES:
             merged_counts[table] = copy_whole_table(target, "ob", table)
-        merged_counts["ldap_sync_state"] = merge_rows_with_conflicts(
-            target, "ib", "ob", "ldap_sync_state", ("id",), "ldap_sync_state")
         inbound_events, _ = append_audit_shifted(target, "ib", 0)
         outbound_events, _ = append_audit_shifted(target, "ob", int(inbound_max_audit_id))
         merged_counts["audit_events"] = inbound_events + outbound_events

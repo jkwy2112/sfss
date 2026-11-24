@@ -229,7 +229,7 @@ ss -tln | grep 9443
    用引导管理员 LDAP 账号真实登录。
    **预检只验证 LDAPS TLS 握手不验证口令，真实 bind 登录必须人工完成一次。**
 2. 绿区登录 `https://green-in.example.com/green`、红区登录
-   `https://red-in.example.com/red` 各验证一个普通 LDAP 用户；按需配置 ldap_sync 定时导入。
+   `https://red-in.example.com/red` 各验证一个普通 LDAP 用户。
 3. 自动化摆渡（可选）：管理台为 green 发送方（`green`/`inbound_upload`）与
    red 接收方（`red`/`inbound_download`）创建服务身份并签发最窄 token（≤30天）；
    Agent 端配置 `SFSS_AGENT_PRODUCTION=true`、`SFSS_AGENT_TOKEN_FILE`（0600）、CA/客户端证书。

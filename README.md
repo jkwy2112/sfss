@@ -260,4 +260,4 @@ The local multipart implementation assembles filesystem chunks once before scann
 
 ## Upgrade and remediation
 
-See [UPGRADING.md](docs/UPGRADING.md) for schema v3 rollout, restore, and rollback. Old project-model databases require a separately reviewed migration and cannot be converted by reinitializing. [REMEDIATION_PLAN.md](docs/REMEDIATION_PLAN.md) records the implementation/QA scope and later scanner/HA milestones. LDAP synchronization uses a private external credential file; see [LDAP_SYNC_CREDENTIALS.md](docs/LDAP_SYNC_CREDENTIALS.md).
+See [UPGRADING.md](docs/UPGRADING.md) for schema v3 rollout, restore, and rollback. Old project-model databases require a separately reviewed migration and cannot be converted by reinitializing. [REMEDIATION_PLAN.md](docs/REMEDIATION_PLAN.md) records the implementation/QA scope and later scanner/HA milestones.

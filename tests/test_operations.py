@@ -8,8 +8,8 @@ from sfss.config import Settings
 from sfss.db import Store
 from sfss.jobs import InlineJobQueue
 from sfss.operations import (OperationError, acquire_runtime_lock, backup, config_fingerprint,
-                             export_audit, initialize_data, preflight, release_manifest, restore,
-                             verify_audit_export, verify_data)
+                             export_audit, initialize_data, migrate_data, preflight, release_manifest,
+                             restore, verify_audit_export, verify_data)
 from sfss.scanners import MockScanner
 from sfss.service import SFSSService
 
@@ -210,15 +210,50 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual("degraded", strict["status"])
         self.assertIn("configuration", strict["failed_checks"])
 
-    def test_preflight_blocks_legacy_ldap_secret_without_disclosing_it(self):
-        sentinel = "legacy-credential-sentinel"
-        self.service.store.execute(
-            "INSERT INTO ldap_sync_state(id,bind_secret) VALUES(1,?)", (sentinel,))
-        result = preflight(self.service.settings, require_production=False)
-        self.assertEqual("error", result["checks"]["identity_policy"]["status"])
-        serialized = json.dumps(result)
-        self.assertIn("legacy LDAP bind secret", serialized)
-        self.assertNotIn(sentinel, serialized)
+    def test_offline_migrate_retires_ldap_sync_without_touching_users_or_leaking_secrets(self):
+        """v11 → v12：清除 LDAP 同步的表/列/配置键并留审计；同步导入的用户原样保留。"""
+        import sqlite3
+        legacy = Path(self.temp.name) / "legacy"; legacy.mkdir()
+        database = legacy / "sfss.db"
+        connection = sqlite3.connect(database)
+        connection.executescript("""
+            CREATE TABLE schema_metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+            INSERT INTO schema_metadata VALUES(1, 11, 0);
+            CREATE TABLE users (username TEXT PRIMARY KEY, global_admin INTEGER NOT NULL DEFAULT 0,
+              approver INTEGER NOT NULL DEFAULT 0, principal_type TEXT NOT NULL DEFAULT 'human',
+              enabled INTEGER NOT NULL DEFAULT 1, ldap_synced INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO users VALUES('synced-user',0,1,'human',1,1);
+            CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL);
+            INSERT INTO system_config VALUES('ldap_sync_uri','ldaps://ad.example:636',0,'admin');
+            CREATE TABLE ldap_sync_state (id INTEGER PRIMARY KEY CHECK(id=1), last_run_at INTEGER NOT NULL DEFAULT 0,
+              last_status TEXT NOT NULL DEFAULT '', last_summary TEXT NOT NULL DEFAULT '', bind_secret TEXT NOT NULL DEFAULT '');
+            INSERT INTO ldap_sync_state VALUES(1,0,'ok','{}','legacy-credential-sentinel');
+        """)
+        connection.commit(); connection.close()
+        result = migrate_data(legacy)
+        self.assertEqual((11, 12), (result["schema_version_before"], result["schema_version_after"]))
+        store = Store(database, read_only=True)
+        self.assertNotIn("ldap_sync_state", {row["name"] for row in store.all("SELECT name FROM sqlite_master WHERE type='table'")})
+        self.assertNotIn("ldap_synced", {row["name"] for row in store.all("PRAGMA table_info(users)")})
+        self.assertEqual(0, store.one("SELECT COUNT(*) AS n FROM system_config WHERE key LIKE 'ldap_sync_%'")["n"])
+        synced_user = store.one("SELECT enabled,approver FROM users WHERE username='synced-user'")
+        self.assertEqual((1, 1), (synced_user["enabled"], synced_user["approver"]))
+        event = store.one("SELECT details FROM audit_events WHERE action='ldap_sync.retired'")
+        self.assertEqual({"state_rows": 1, "legacy_credentials": 1, "synced_users": 1, "config_keys": 1}, json.loads(event["details"]))
+        self.assertNotIn("legacy-credential-sentinel", json.dumps(dict(store.all("SELECT * FROM audit_events")[0])))
+        self.assertEqual(12, migrate_data(legacy)["schema_version_before"])       # 幂等：可重复执行
+        self.assertEqual(1, Store(database, read_only=True).one(
+            "SELECT COUNT(*) AS n FROM audit_events WHERE action='ldap_sync.retired'")["n"])
+
+    def test_migrate_refuses_uninitialized_or_in_use_data_directory(self):
+        with self.assertRaises(OperationError): migrate_data(Path(self.temp.name) / "missing")
+        self.assertFalse((Path(self.temp.name) / "missing").exists())               # 未初始化时不创建目录
+        lock = acquire_runtime_lock(self.root)
+        try:
+            with self.assertRaises(OperationError): migrate_data(self.root)
+        finally:
+            lock.close()
+        self.assertEqual(12, Store(self.root / "sfss.db", read_only=True).schema_version())   # 被拒绝时不改动
 
     def test_preflight_refuses_a_running_data_directory(self):
         lock = acquire_runtime_lock(self.root)

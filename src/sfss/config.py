@@ -35,83 +35,6 @@ def read_private_secret(path_value: str, label: str) -> str:
     return secret
 
 
-def read_private_credential(path_value: str, label: str, *, data_dir: Path,
-                            max_bytes: int = 1024) -> str:
-    """Read a short password outside SFSS data via no-follow path components."""
-    path = Path(path_value)
-    if not path.is_absolute(): raise ValueError(f"{label} file path must be absolute")
-    data_lexical = Path(os.path.abspath(data_dir))
-    data_resolved = Path(data_dir).resolve(strict=False)
-    lexical_path = Path(os.path.abspath(path))
-    try: resolved_path = lexical_path.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"{label} file path is unavailable or unsafe") from exc
-    if any(_path_within(root, candidate)
-           for root in (data_lexical, data_resolved)
-           for candidate in (lexical_path, resolved_path)):
-        raise ValueError(f"{label} file must be outside the SFSS data directory")
-
-    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = -1
-    try:
-        descriptor = os.open("/", directory_flags)
-        for component in lexical_path.parts[1:-1]:
-            next_descriptor = os.open(component, directory_flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = next_descriptor
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        file_descriptor = os.open(lexical_path.name, flags, dir_fd=descriptor)
-    except OSError as exc:
-        raise ValueError(f"{label} file is unavailable or unsafe") from exc
-    finally:
-        if descriptor >= 0: os.close(descriptor)
-    try:
-        metadata = os.fstat(file_descriptor)
-        mode = stat.S_IMODE(metadata.st_mode)
-        if (not stat.S_ISREG(metadata.st_mode) or mode not in {0o400, 0o600} or
-                metadata.st_uid != os.geteuid() or
-                not 1 <= metadata.st_size <= max_bytes):
-            raise ValueError(
-                f"{label} file must be owned by the service user, mode 0400 or 0600, "
-                f"and at most {max_bytes} bytes")
-        raw = os.read(file_descriptor, max_bytes + 1)
-        after = os.fstat(file_descriptor)
-        if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns,
-                metadata.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size,
-                                         after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError(f"{label} file changed while reading")
-    finally:
-        os.close(file_descriptor)
-    if len(raw) > max_bytes: raise ValueError(f"{label} file is too large")
-    try: value = raw.decode("utf-8").rstrip("\r\n")
-    except UnicodeDecodeError as exc: raise ValueError(f"{label} file is not UTF-8") from exc
-    if not value or len(value) > max_bytes or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ValueError(f"{label} file content is empty or invalid")
-    return value
-
-
-def _path_within(root: Path, path: Path) -> bool:
-    try: return os.path.commonpath((str(root), str(path))) == str(root)
-    except ValueError: return False
-
-
-def validate_ldap_sync_credential_location(path_value: str, data_dir: Path) -> None:
-    """Reject lexical and resolved credential paths under the backed-up data root."""
-    if not path_value: return
-    path = Path(path_value)
-    if not path.is_absolute(): raise ValueError("LDAP sync bind password file path must be absolute")
-    data_lexical = Path(os.path.abspath(data_dir))
-    data_resolved = Path(data_dir).resolve(strict=False)
-    credential_lexical = Path(os.path.abspath(path))
-    try: credential_resolved = credential_lexical.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError("LDAP sync bind password file path is unavailable or unsafe") from exc
-    if any(_path_within(root, candidate)
-           for root in (data_lexical, data_resolved)
-           for candidate in (credential_lexical, credential_resolved)):
-        raise ValueError("LDAP sync bind password file must be outside the SFSS data directory")
-
-
 def secret_from_environment(name: str, label: str):
     raw = os.getenv(name, ""); path = os.getenv(name + "_FILE", "")
     if raw and path: raise ValueError(f"configure exactly one of {name} or {name}_FILE")
@@ -206,8 +129,6 @@ class Settings:
     ldap_fallback_admin: str = ""
     ldap_ca_file: str = ""
     ldap_ca_sha256: str = ""
-    ldap_sync_bind_password_file: str = ""
-    ldap_sync_bind_password_sha256: str = ""
     allow_basic_auth: bool = True
     max_active_uploads_per_user: int = 4
     max_staged_bytes_per_user: int = 4 * 1024 * 1024 * 1024
@@ -245,11 +166,6 @@ class Settings:
             "SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY", "approval relay submission HMAC")
         relay_callback_key, relay_callback_key_file = secret_from_environment(
             "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY", "approval relay callback HMAC")
-        ldap_sync_password_file = os.getenv("SFSS_LDAP_SYNC_BIND_PASSWORD_FILE", "").strip()
-        validate_ldap_sync_credential_location(ldap_sync_password_file, data_dir)
-        ldap_sync_password = (read_private_credential(ldap_sync_password_file, "LDAP sync bind password",
-                                                      data_dir=data_dir)
-                              if ldap_sync_password_file else "")
         return cls(
             data_dir=data_dir,
             deployment_mode=os.getenv("SFSS_DEPLOYMENT_MODE", "combined").lower().strip(),
@@ -307,9 +223,6 @@ class Settings:
             ldap_fallback_admin=os.getenv("SFSS_LDAP_FALLBACK_ADMIN", "").strip(),
             ldap_ca_file=os.getenv("SFSS_LDAP_CA_FILE", ""),
             ldap_ca_sha256=os.getenv("SFSS_LDAP_CA_SHA256", "").lower().strip(),
-            ldap_sync_bind_password_file=ldap_sync_password_file,
-            ldap_sync_bind_password_sha256=hashlib.sha256(
-                ldap_sync_password.encode("utf-8")).hexdigest() if ldap_sync_password else "",
             allow_basic_auth=os.getenv("SFSS_ALLOW_BASIC_AUTH", "true").lower() in {"1", "true", "yes"},
             max_active_uploads_per_user=int(os.getenv("SFSS_MAX_ACTIVE_UPLOADS_PER_USER", "4")),
             max_staged_bytes_per_user=int(os.getenv("SFSS_MAX_STAGED_BYTES_PER_USER", str(4 * 1024 * 1024 * 1024))),
@@ -408,14 +321,6 @@ class Settings:
                 if read_private_secret(self.manifest_hmac_key_file, "manifest HMAC") != self.manifest_hmac_key:
                     errors.append("manifest HMAC secret binding does not match")
             except ValueError as exc: errors.append(str(exc))
-        if self.ldap_sync_bind_password_file:
-            try:
-                current = read_private_credential(self.ldap_sync_bind_password_file, "LDAP sync bind password",
-                                                  data_dir=self.data_dir)
-                digest = hashlib.sha256(current.encode("utf-8")).hexdigest()
-                if not hmac.compare_digest(digest, self.ldap_sync_bind_password_sha256):
-                    errors.append("LDAP sync bind password file changed since startup")
-            except ValueError as exc: errors.append(str(exc))
         return errors
 
     def configuration_fingerprint(self, persisted=()) -> str:
@@ -430,10 +335,6 @@ class Settings:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def validate(self):
-        validate_ldap_sync_credential_location(self.ldap_sync_bind_password_file, self.data_dir)
-        if self.ldap_sync_bind_password_file:
-            read_private_credential(self.ldap_sync_bind_password_file,
-                                    "LDAP sync bind password", data_dir=self.data_dir)
         if self.environment not in {"development", "test", "production"}:
             raise ValueError("SFSS_ENVIRONMENT must be development, test, or production")
         if self.deployment_mode not in {"inbound", "outbound", "combined", "bidirectional"}:

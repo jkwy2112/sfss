@@ -18,7 +18,6 @@
 | `SFSS_BOOTSTRAP_ADMINS` | 必填 | 首次初始化时引导的平台管理员标识；替换占位符并限制在授权人员。 |
 | `SFSS_LDAP_CA_FILE` | 必填 | 宿主机上的可信 LDAP CA 文件路径。prepare 复制并校验其摘要，核心使用生成后的只读 CA 文件。 |
 | `SFSS_YARA_RULES` | 必填 | 经审查的 YARA 规则文件路径；prepare 将其纳入生成配置和指纹。 |
-| `SFSS_LDAP_SYNC_BIND_PASSWORD_FILE` | 可选；空（未配置同步凭据） | LDAP 同步专用密码文件。若配置，必须恰为 `HOST_SECRETS_DIR/ldap-sync-bind-password`，由 UID/GID `10001:10001` 持有、模式 `0400`；不得放在数据目录。同步启用及目录规则还需在应用中配置。 |
 | `SFSS_ADMIN_SOURCE_CIDRS` | 必填 | 允许访问管理入口的来源 CIDR，逗号分隔；不得使用全网段 `/0`。Nginx 和核心均执行来源限制。 |
 | `SFSS_MIN_FREE_BYTES` | 可选；部署基础模板默认 100 GiB | 磁盘最低可用空间门槛（字节）。答案文件可覆盖基础模板值；按最大文件、并发、扫描临时空间、保留和备份容量估算。 |
 | `BIND_ADDRESS` | 可选；`127.0.0.1` | 宿主机发布端口绑定的单个 IP。远程服务需选择受控宿主机地址，并配置防火墙；它不是容器网卡或网关专属绑定设置。 |
@@ -46,7 +45,7 @@
 
 - 为 `blue-in-sfss.internal` 配置蓝区服务端证书 SAN；门户服务端证书 SAN 必须匹配各自实际入口 DNS 名。绿、红、管理网关客户端证书 CN 分别为 `sfss-green-gateway`、`sfss-red-gateway`、`sfss-admin-gateway`。检查证书链、有效期、CRL 和私钥匹配；蓝区 CA/CRL 与各网关材料放入上述角色目录。
 - DNS 应使绿、红、管理的不同主机名指向批准入口。若 LDAPS 的 DNS 暂不可用，可设置 `LDAP_ENDPOINT_IP`，但 URI 仍保留与 AD 证书相符的 DNS 主机名。部署方负责 DNS、终端 CA 信任、证书签发与轮换；工具不会签发证书或改 DNS。
-- 提供 LDAPS CA、真实 Base DN、用户模板和首批管理员；验证从部署网络可连接目标 AD，并用真实 AD/PKI 做验收。可选同步密码仅通过受限秘密文件提供。
+- 提供 LDAPS CA、真实 Base DN、用户模板和首批管理员；验证从部署网络可连接目标 AD，并用真实 AD/PKI 做验收。
 - YARA 文件及规则来源须经安全审查。部署固定使用 ClamAV 与 YARA；ClamAV 病毒库需监控更新、加载状态和更新失败。扫描超时、最大文件和临时空间要结合数据规模验证。扫描失败不能被视为放行。
 
 ## 上线前检查

@@ -711,12 +711,7 @@ for name in ('server.pem','server-key.pem'):
         source.update({"SFSS_EXPECTED_PYTHON_VERSION":lock["python"], "SFSS_EXPECTED_CONFIG_SHA256":"0"*64,
                        "SFSS_LDAP_CA_FILE":"/etc/sfss/pki/ldap-ca.pem", "SFSS_LDAP_CA_SHA256":sha(ca),
                        "SFSS_YARA_RULES":"/etc/sfss/rules/production.yar", "SFSS_YARA_RULES_SHA256":sha(yara),
-                       "SFSS_ADMIN_SOURCE_CIDRS":",".join(allowed_cidrs), "SFSS_LDAP_SYNC_BIND_PASSWORD_FILE":""})
-        sync = self.values.get("SFSS_LDAP_SYNC_BIND_PASSWORD_FILE", "")
-        if sync:
-            if Path(sync) != self.secrets / "ldap-sync-bind-password":
-                raise ValueError("optional LDAP sync credential must be HOST_SECRETS_DIR/ldap-sync-bind-password")
-            source["SFSS_LDAP_SYNC_BIND_PASSWORD_FILE"] = "/run/credentials/sfss-inbound/ldap-sync-bind-password"
+                       "SFSS_ADMIN_SOURCE_CIDRS":",".join(allowed_cidrs)})
         # Raw secret values and approval-relay settings have no place in inbound deployment answers.
         for key in source:
             if key.startswith("SFSS_APPROVAL_RELAY_") or key == "SFSS_MANIFEST_HMAC_KEY":

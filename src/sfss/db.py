@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 11
+    SCHEMA_VERSION = 12
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -58,6 +58,7 @@ class Store:
                     f"database schema version {found} does not match supported version {self.SCHEMA_VERSION}")
 
     def initialize(self):
+        retired_ldap_sync = None
         with self.connect() as db:
             existing_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "schema_metadata" in existing_tables:
@@ -82,8 +83,7 @@ class Store:
               username TEXT PRIMARY KEY, global_admin INTEGER NOT NULL DEFAULT 0,
               approver INTEGER NOT NULL DEFAULT 0,
               principal_type TEXT NOT NULL DEFAULT 'human' CHECK(principal_type IN ('human','service')),
-              enabled INTEGER NOT NULL DEFAULT 1,
-              ldap_synced INTEGER NOT NULL DEFAULT 0
+              enabled INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS objects (
               id TEXT PRIMARY KEY,
@@ -173,13 +173,6 @@ class Store:
               actor TEXT NOT NULL,
               received_at INTEGER NOT NULL,
               outcome TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ldap_sync_state (
-              id INTEGER PRIMARY KEY CHECK(id=1),
-              last_run_at INTEGER NOT NULL DEFAULT 0,
-              last_status TEXT NOT NULL DEFAULT '',
-              last_summary TEXT NOT NULL DEFAULT '',
-              bind_secret TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS outbound_policy (
               id INTEGER PRIMARY KEY CHECK(id=1),
@@ -341,8 +334,24 @@ class Store:
                 db.execute("ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
             if "approver" not in user_columns:
                 db.execute("ALTER TABLE users ADD COLUMN approver INTEGER NOT NULL DEFAULT 0")
-            if "ldap_synced" not in user_columns:
-                db.execute("ALTER TABLE users ADD COLUMN ldap_synced INTEGER NOT NULL DEFAULT 0")
+            # v11 → v12：移除内置 LDAP 目录同步（用户与审批员身份改由 Keycloak 等外部 IdP 负责）。
+            # 幂等清理旧库残留：状态表（含旧版 bind_secret）、users.ldap_synced 标记、ldap_sync_* 配置键。
+            # 这里只统计数量，不读取、不输出任何凭据；initialize() 提交后写一条审计。
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ldap_sync_state'").fetchone():
+                retired_ldap_sync = {"state_rows": db.execute("SELECT COUNT(*) FROM ldap_sync_state").fetchone()[0],
+                                     "legacy_credentials": db.execute(
+                                         "SELECT COUNT(*) FROM ldap_sync_state WHERE bind_secret!=''").fetchone()[0]}
+                db.execute("DROP TABLE ldap_sync_state")
+            if "ldap_synced" in {row[1] for row in db.execute("PRAGMA table_info(users)")}:
+                if sqlite3.sqlite_version_info < (3, 35, 0):
+                    raise RuntimeError("removing the retired LDAP sync column requires SQLite 3.35 or newer")
+                retired_ldap_sync = {**(retired_ldap_sync or {}), "synced_users": db.execute(
+                    "SELECT COUNT(*) FROM users WHERE ldap_synced=1").fetchone()[0]}
+                db.execute("ALTER TABLE users DROP COLUMN ldap_synced")
+            stale_ldap_keys = db.execute("SELECT COUNT(*) FROM system_config WHERE key LIKE 'ldap_sync_%'").fetchone()[0]
+            if stale_ldap_keys:
+                db.execute("DELETE FROM system_config WHERE key LIKE 'ldap_sync_%'")
+                retired_ldap_sync = {**(retired_ldap_sync or {}), "config_keys": stale_ldap_keys}
             # v10 → v11：auth_sessions 的 auth_backend CHECK 加入 oidc（表重建，幂等）
             auth_sess_sql = db.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_sessions'").fetchone()
@@ -565,6 +574,11 @@ class Store:
             # F9：管理员初始化标记。首次启动 admin_initialized=0，必须通过 CLI 设置密码后才能登录。
             if not self._column_exists(db, "system_config", "admin_initialized"):
                 db.execute("ALTER TABLE system_config ADD COLUMN admin_initialized INTEGER NOT NULL DEFAULT 0")
+        if retired_ldap_sync:
+            # 迁移清除了 LDAP 同步的残留数据（可能含旧凭据）：留审计，只记数量。
+            self.audit(request_id=f"ldap-sync-retired-{int(time.time())}", actor="system",
+                       action="ldap_sync.retired", object_id=None, outcome="success",
+                       source_zone="admin", remote_addr="local", details=retired_ldap_sync)
 
     @staticmethod
     def _column_exists(db, table: str, column: str) -> bool:

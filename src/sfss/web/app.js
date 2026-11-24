@@ -11,7 +11,7 @@ const portal = location.pathname.split("/")[1] || "combined";
 const state = { rolePermissions: { admin_pages: [], can_approve: false, can_transfer: true, capabilities: [] }, token: sessionStorage.getItem("sfss_token") || "", cookieSession: false, user: "", globalAdmin: false, approver: false, deploymentMode: "combined", page: "dashboard", objectCursor: null, outboundCursor: null, objectCount: 0, outboundCount: 0, objectLoading: false, outboundLoading: false, objectRefreshPending: false, outboundRefreshPending: false, sessionGeneration: 0 };
 const statusNames = {pending_scan:"待扫描",scanning:"扫描中",quarantined:"已隔离",released:"已放行",rejected:"已拒绝",expired:"已过期"};
 const outboundStatusNames = {pending_scan:"待扫描",scanning:"扫描中",quarantined:"已隔离",classified:"已分类",pending_approval:"待审批",approved:"已批准",approval_rejected:"审批拒绝",released_to_green:"已放行至绿区",expired:"已过期"};
-const actionNames = {"object.upload":"上传文件","object.list":"查看对象列表","object.download":"下载文件","object.read_metadata":"查看元数据","object.state_changed":"状态变化","outbound.list":"查看外发列表","outbound.upload":"外发上传","outbound.approval.decision":"外发审批","scan.complete":"扫描完成","scan.error":"扫描错误","session.login":"用户登录","session.logout":"用户退出","session.records_purged":"清理失效会话记录","service_token.expired":"服务令牌自动过期","audit.list":"查看审计","admin.overview":"管理总览","admin.config.read":"查看系统配置","admin.session.list":"查看活动会话","admin.session.revoke_user":"撤销用户会话","admin.session.revoke_all":"紧急撤销全部会话","admin.service_identity.create":"创建服务身份","admin.service_token.list":"查看服务令牌","admin.service_token.create":"签发服务令牌","admin.service_token.revoke":"撤销服务令牌","admin.user.create":"创建账号","admin.user.update":"更新账号","admin.user.approver":"变更审批员","admin.ldap_sync.read":"查看LDAP同步配置","admin.ldap_sync.config":"更新LDAP同步配置","admin.ldap_sync.run":"执行LDAP同步","outbound.policy.update":"更新外发策略","platform.network_policy.update":"更新IP策略","request.denied":"请求拒绝","upload.session.create":"创建分片上传","upload.session.read":"查看上传会话","upload.part.complete":"完成上传分片","upload.session.complete":"完成分片上传","upload.session.cancel":"取消分片上传","scan.cancelled":"停止扫描"};
+const actionNames = {"object.upload":"上传文件","object.list":"查看对象列表","object.download":"下载文件","object.read_metadata":"查看元数据","object.state_changed":"状态变化","outbound.list":"查看外发列表","outbound.upload":"外发上传","outbound.approval.decision":"外发审批","scan.complete":"扫描完成","scan.error":"扫描错误","session.login":"用户登录","session.logout":"用户退出","session.records_purged":"清理失效会话记录","service_token.expired":"服务令牌自动过期","audit.list":"查看审计","admin.overview":"管理总览","admin.config.read":"查看系统配置","admin.session.list":"查看活动会话","admin.session.revoke_user":"撤销用户会话","admin.session.revoke_all":"紧急撤销全部会话","admin.service_identity.create":"创建服务身份","admin.service_token.list":"查看服务令牌","admin.service_token.create":"签发服务令牌","admin.service_token.revoke":"撤销服务令牌","admin.user.create":"创建账号","admin.user.update":"更新账号","admin.user.approver":"变更审批员","outbound.policy.update":"更新外发策略","platform.network_policy.update":"更新IP策略","request.denied":"请求拒绝","upload.session.create":"创建分片上传","upload.session.read":"查看上传会话","upload.part.complete":"完成上传分片","upload.session.complete":"完成分片上传","upload.session.cancel":"取消分片上传","scan.cancelled":"停止扫描"};
 
 /* ---- 区域与通道目录（数据驱动，扩展即增区域）----
  * 默认目录与服务端注册表默认值一致；登录后由 /v1/me 的 zones 字段
@@ -70,10 +70,9 @@ const PAGES = {
   "user-mgmt":          { eyebrow:"SYSTEM",     title:"用户管理",         subtitle:"用户增删改查，角色分配" },
   "role-mgmt":          { eyebrow:"SYSTEM",     title:"角色管理",         subtitle:"内置角色 + 自定义角色增删改查" },
   "system-tokens":      { eyebrow:"SYSTEM",     title:"服务令牌",         subtitle:"Agent 自动化传输令牌" },
-  "system-ldap":        { eyebrow:"SYSTEM",     title:"目录同步",         subtitle:"从企业 LDAP/AD 同步" },
   "storage-mgmt":       { eyebrow:"SYSTEM",     title:"存储管理",         subtitle:"S3 载荷存储配置" },
 };
-const ADMIN_PAGES = new Set(["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects","governance-sessions","governance-audit","governance-scanners","system-config","user-mgmt","role-mgmt","system-tokens","system-ldap","storage-mgmt"]);
+const ADMIN_PAGES = new Set(["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects","governance-sessions","governance-audit","governance-scanners","system-config","user-mgmt","role-mgmt","system-tokens","storage-mgmt"]);
 /* 角色数据全部来自后端 /v1/admin/roles，前端不写死任何角色定义 */
 let rolesCache=[];
 function roleById(id){return rolesCache.find(r=>r.id===id)||null}
@@ -468,7 +467,6 @@ async function loadAdmin(){
     let networkPolicy=null;
     try{networkPolicy=await api("/v1/admin/network-policy");$("#inbound-cidrs").value=networkPolicy.inbound_upload_cidrs.join("\n");$("#outbound-cidrs").value=networkPolicy.outbound_upload_cidrs.join("\n");}catch{}
     renderPolicyRules(outboundPolicy,networkPolicy);
-    try{const ldap=await api("/v1/admin/ldap-sync");$("#ldap-sync-enabled").checked=Boolean(ldap.enabled);$("#ldap-sync-uri").value=ldap.uri||"";$("#ldap-sync-base").value=ldap.base_dn||"";$("#ldap-sync-bind-dn").value=ldap.bind_dn||"";$("#ldap-sync-filter").value=ldap.user_filter||"";$("#ldap-sync-attr").value=ldap.username_attribute||"";$("#ldap-sync-group").value=ldap.approver_group_dn||"";$("#ldap-sync-deprovision").checked=Boolean(ldap.deprovision_missing);const credential=$("#ldap-credential-status");credential.textContent=ldap.legacy_credentials_present?"检测到数据库中仍有旧 Bind 密钥；同步会失败关闭，请按离线迁移步骤清理旧密钥。":ldap.bind_password_set?"受控凭据文件可用。":ldap.credential_file_configured?"已配置凭据文件路径，但文件不可用或权限不符合要求。":"尚未配置受控凭据文件。";renderLdapSyncStatus(ldap.last_run);}catch{}
     const summary=$("#state-summary");summary.replaceChildren();Object.entries(statusNames).forEach(([key,label])=>{const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`入站 · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});Object.entries(outboundStatusNames).forEach(([key,label])=>{const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`外发 · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
     const users=$("#admin-user-rows");users.replaceChildren();const roleLabels=roleMap;
 data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
@@ -622,30 +620,6 @@ async function updateUser(username,changes){try{await api(`/v1/admin/users/${enc
 async function updateApprover(username,approver){try{await api(`/v1/admin/users/${encodeURIComponent(username)}/approver`,{method:"PUT",json:{approver}});toast(approver?"已授予平台审批员身份":"已取消平台审批员身份");await loadAdmin();}catch(err){toast(err.message);}}
 $("#outbound-policy-form")?.addEventListener("submit",async event=>{event.preventDefault();const allowed=[...document.querySelectorAll(".outbound-class:checked")].map(input=>input.value);try{await api("/v1/admin/outbound-policy",{method:"PUT",json:{enabled:$("#outbound-enabled").checked,approval_provider:$("#outbound-provider").value,approval_timeout_hours:Number($("#outbound-approval-hours").value),download_ttl_hours:Number($("#outbound-download-hours").value),allowed_classifications:allowed}});toast("外发通道策略已保存");await loadAdmin();}catch(err){toast(err.message);}});
 $("#network-policy-form")?.addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/network-policy",{method:"PUT",json:{inbound_upload_cidrs:cidrLines("#inbound-cidrs"),outbound_upload_cidrs:cidrLines("#outbound-cidrs")}});toast("来源 IP 策略已保存");await loadAdmin();}catch(err){toast(err.message);}});
-function renderLdapSyncStatus(lastRun){
-  const box=$("#ldap-sync-status");
-  if(!lastRun){box.hidden=true;return;}
-  box.hidden=false;
-  const when=new Date(lastRun.at*1000).toLocaleString();
-  if(lastRun.status!=="ok"){$("#ldap-sync-status-text").textContent=`${when} · 失败：${lastRun.summary&&lastRun.summary.error?lastRun.summary.error:"未知错误"}`;return;}
-  const s=lastRun.summary||{};
-  $("#ldap-sync-status-text").textContent=`${when} · 成功：发现 ${s.users_seen||0} 个条目，同步 ${s.users_synced||0} 个用户，授予审批员 ${s.approvers_granted||0} 个，停用 ${s.disabled||0} 个，跳过非法用户名 ${s.skipped_invalid||0} 个，耗时 ${s.duration_ms||0}ms`;
-}
-$("#ldap-sync-form")?.addEventListener("submit",async event=>{event.preventDefault();try{
-  const body={enabled:$("#ldap-sync-enabled").checked,uri:$("#ldap-sync-uri").value.trim(),base_dn:$("#ldap-sync-base").value.trim(),
-    bind_dn:$("#ldap-sync-bind-dn").value.trim(),user_filter:$("#ldap-sync-filter").value.trim(),
-    username_attribute:$("#ldap-sync-attr").value.trim(),approver_group_dn:$("#ldap-sync-group").value.trim(),
-    deprovision_missing:$("#ldap-sync-deprovision").checked};
-  const result=await api("/v1/admin/ldap-sync",{method:"PUT",json:body});
-  toast(result.production_staged?"LDAP 同步配置已保存（生产环境：已触发配置指纹漂移，需按变更流程完成指纹与重启）":"LDAP 同步配置已保存");
-}catch(err){toast(err.message);}});
-$("#ldap-sync-run")?.addEventListener("click",async event=>{event.preventDefault();const button=event.target;button.disabled=true;
-  try{const summary=await api("/v1/admin/ldap-sync/run",{method:"POST"});
-    toast(`同步完成：同步 ${summary.users_synced||0} 个用户，授予审批员 ${summary.approvers_granted||0} 个，停用 ${summary.disabled||0} 个`);
-    try{const ldap=await api("/v1/admin/ldap-sync");renderLdapSyncStatus(ldap.last_run);}catch{}
-  }catch(err){toast(`同步失败：${err.message}`);
-    try{const ldap=await api("/v1/admin/ldap-sync");renderLdapSyncStatus(ldap.last_run);}catch{}
-  }finally{button.disabled=false;}});
 function cidrLines(selector){return $(selector).value.split(/[\n,]/).map(value=>value.trim()).filter(Boolean);}
 async function revokeUserSessions(username){if(!window.confirm(`撤销 ${username} 的全部人工会话？该用户必须重新登录。`))return;try{await api(`/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,{method:"POST",json:{confirmation:username}});if(username===state.user){sessionStorage.removeItem("sfss_token");state.token="";showLogin();return;}toast("该用户的人工会话已全部撤销");await loadAdmin();}catch(err){toast(err.message);}}
 $("#revoke-all-sessions").onclick=async()=>{const phrase=window.prompt("紧急操作会让所有人员立即重新登录。请输入：REVOKE ALL HUMAN SESSIONS");if(phrase!=="REVOKE ALL HUMAN SESSIONS")return;try{await api("/v1/admin/sessions/revoke-all",{method:"POST",json:{confirmation:phrase}});sessionStorage.removeItem("sfss_token");state.token="";showLogin();}catch(err){toast(err.message);}};

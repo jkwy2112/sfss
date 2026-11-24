@@ -35,8 +35,6 @@ from .zone_manager import (ManagerError,
                            zone_inventory, rebuild_registry,
                            update_container, update_policy,
                            update_wecom_workflow, update_zone)
-from .ldap_sync import (LdapSyncError, ldap_sync_document, run_ldap_sync,
-                        save_ldap_sync_config, legacy_ldap_secret_present)
 from .config import Settings, trusted_artifact_sha256
 from .db import Store
 from .jobs import SQLiteJobQueue
@@ -1952,30 +1950,6 @@ def make_handler(service: SFSSService, authenticator):
                 policy["outbound_upload_cidrs"] = json.loads(policy["outbound_upload_cidrs"])
                 return self.respond(200, policy)
 
-            if method == "GET" and path == ["v1", "admin", "ldap-sync"]:
-                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
-                document = ldap_sync_document(service.store, service.settings)
-                self.audit(actor, "admin.ldap_sync.read", "success")
-                return self.respond(200, document)
-
-            if method == "PUT" and path == ["v1", "admin", "ldap-sync"]:
-                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
-                try:
-                    document = save_ldap_sync_config(
-                        service.store, service.settings, self.read_json(), actor,
-                        audit=self.audit_payload(actor, "admin.ldap_sync.config", "success"))
-                except LdapSyncError as exc:
-                    raise ServiceError(400, str(exc)) from exc
-                return self.respond(200, document)
-
-            if method == "POST" and path == ["v1", "admin", "ldap-sync", "run"]:
-                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
-                try:
-                    summary = run_ldap_sync(service.store, service.settings, actor=actor)
-                except LdapSyncError as exc:
-                    raise ServiceError(400, str(exc)) from exc
-                return self.respond(200, summary)
-
             if method == "GET" and path == ["v1", "admin", "audit"]:
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 rows = service.store.all("SELECT * FROM audit_events ORDER BY id DESC LIMIT 500")
@@ -2052,10 +2026,6 @@ def create_runtime(settings: Settings):
     store = Store(settings.data_dir / "sfss.db")
     rebuild_registry(store, settings)
     _validate_deployment_database_scope(settings, store)
-    if settings.environment == "production" and legacy_ldap_secret_present(store):
-        raise ValueError(
-            "legacy LDAP bind secret remains in the database; follow the offline migration "
-            "and audited clearing steps in docs/LDAP_SYNC_CREDENTIALS.md before production startup")
     fingerprint = settings.configuration_fingerprint(
         store.all("SELECT key,value FROM system_config ORDER BY key"))
     if settings.environment == "production" and fingerprint != settings.expected_config_sha256:

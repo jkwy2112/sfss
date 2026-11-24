@@ -17,6 +17,7 @@ import time
 import importlib.util
 import importlib.metadata
 import socket
+import sqlite3
 import ssl
 import stat
 from urllib.parse import urlparse
@@ -25,7 +26,6 @@ from .config import Settings
 from .db import Store
 from .auth import LocalAuthenticator
 from .scanners import build_scanners
-from .ldap_sync import legacy_ldap_secret_present
 from . import __version__
 
 
@@ -130,6 +130,32 @@ def initialize_data(data_dir: Path):
     try:
         store = Store(database)
         return {"status":"ok", "data_dir":str(root), "schema":store.schema_version()}
+    finally:
+        lock.close()
+
+
+def migrate_data(data_dir: Path) -> dict:
+    """Apply pending schema migrations to an offline data directory and report the version change.
+
+    verify/config-fingerprint/preflight open the database read-only and refuse an older schema, so
+    an upgrade runs this first, then reseals the configuration fingerprint, then starts the service.
+    """
+    root = data_dir.resolve(); database = root / "sfss.db"
+    if not database.is_file(): raise OperationError("SFSS data directory is not initialized")
+    lock = acquire_runtime_lock(root)
+    try:
+        before = None
+        probe = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        try:
+            row = probe.execute("SELECT version FROM schema_metadata WHERE id=1").fetchone()
+            before = row[0] if row else None
+        except sqlite3.Error:
+            before = None      # 没有 schema 元数据：由 Store.initialize() 判定
+        finally:
+            probe.close()
+        store = Store(database)
+        return {"status":"ok", "data_dir":str(root), "schema_version_before":before,
+                "schema_version_after":store.schema_version()}
     finally:
         lock.close()
 
@@ -438,8 +464,6 @@ def preflight(settings: Settings, require_production: bool = True):
             })
             bootstrap = {value.strip() for value in settings.bootstrap_admins.split(",") if value.strip()}
             identity_errors = []
-            if legacy_ldap_secret_present(store):
-                identity_errors.append("a legacy LDAP bind secret remains in the database; offline migration and audited clearing are required")
             if settings.environment == "production" and settings.auth_backend == "ldap":
                 if store.one("SELECT username FROM local_accounts LIMIT 1"):
                     identity_errors.append("local password records exist")
@@ -718,6 +742,7 @@ def main():
     admin_init_parser = commands.add_parser("init-admin"); admin_init_parser.add_argument("--data-dir", required=True)
     admin_init_parser.add_argument("--password-file", default="")
     fingerprint_parser = commands.add_parser("config-fingerprint"); fingerprint_parser.add_argument("--data-dir")
+    migrate_parser = commands.add_parser("migrate"); migrate_parser.add_argument("--data-dir", required=True)
     backup_parser = commands.add_parser("backup"); backup_parser.add_argument("--data-dir", required=True); backup_parser.add_argument("--output", required=True)
     export_parser = commands.add_parser("export-audit"); export_parser.add_argument("--data-dir", required=True); export_parser.add_argument("--output", required=True)
     audit_verify_parser = commands.add_parser("verify-audit-export")
@@ -741,6 +766,7 @@ def main():
             lock = acquire_runtime_lock(Path(args.data_dir))
             try: result = init_admin(args.data_dir, args.password_file)
             finally: lock.close()
+        elif args.command == "migrate": result = migrate_data(Path(args.data_dir))
         elif args.command == "config-fingerprint":
             settings = Settings.from_env()
             data_dir = Path(args.data_dir) if args.data_dir else settings.data_dir

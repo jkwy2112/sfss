@@ -2,6 +2,26 @@
 
 本页适用于个人空间模型（数据库 schema v3/v4）的单节点实例。入站和出站系统必须分别操作，不能共用数据库、凭据或恢复目标。
 
+## schema v11 → v12（移除内置 LDAP 目录同步）
+
+v12 移除 SFSS 内置的 LDAP 目录同步：用户与审批员身份由 Keycloak 等外部身份源负责（Keycloak 可自行联合 LDAP）。管理台的「目录同步」页与 `/v1/admin/ldap-sync*` 接口一并移除；`SFSS_AUTH_BACKEND=ldap` 的 LDAP **认证**后端不受影响。
+
+旧 v11 数据库由新版本首次打开时自动就地迁移，可重复执行：
+
+- 删除 `ldap_sync_state` 表（含旧版 `bind_secret` 明文凭据）、`users.ldap_synced` 列和 `system_config` 中的 `ldap_sync_*` 键。同步导入的用户本身保留，状态不变。
+- 清除了任何残留时写入一条 `ldap_sync.retired` 审计事件，只记录数量，不含凭据。
+- 配置指纹必然变化（`Settings` 不再含同步凭据字段；若清除了 `ldap_sync_*` 键，持久化配置也变了），因此生产模式必须重新封存指纹。
+
+操作顺序（入站为例，出站同理）：
+
+1. 按下文「同一 schema v3 内升级」的第 1–3 步冻结写入、校验，并用**当前版本**备份。
+2. 保持服务停止，用新版本执行离线迁移：`sfss-admin migrate --data-dir /srv/sfss-inbound`。它持有数据目录运行锁，服务运行时拒绝执行，并输出版本前后的 schema 号。`verify`、`config-fingerprint`、`preflight` 都是只读的，在迁移完成前无法打开 v11 库。
+3. 从环境配置中删除 `SFSS_LDAP_SYNC_BIND_PASSWORD_FILE`（新版本不再读取）。
+4. 执行 `sfss-admin config-fingerprint --data-dir /srv/sfss-inbound`，经变更流程更新 `SFSS_EXPECTED_CONFIG_SHA256`，执行 `sfss-admin preflight`。
+5. 启动服务，确认 `/ready` 的配置状态为 accepted、管理台不再出现「目录同步」。
+
+迁移后旧版本二进制无法再打开该库（见「回退」）；回退只能使用第 1 步之前的备份。v12 之前的数据库备份可能含 LDAP 同步凭据，旧备份仍按含秘密资产处理。
+
 ## schema v3 → v4（区域注册表）
 
 v4 移除 `auth_sessions.zone` 与 `service_tokens.zone` 的固定区域 `CHECK` 约束（区域合法性改由 `SFSS_ZONES` 注册表在应用层校验）。旧 v3 数据库首次启动时自动就地重建这两张表并保留全部数据；重建前请照常备份。只读工具在完成迁移（用新版本启动一次）之前无法打开 v3 库。
@@ -11,9 +31,9 @@ v4 移除 `auth_sessions.zone` 与 `service_tokens.zone` 的固定区域 `CHECK`
 1. 记录当前代码版本、Python 补丁版本、部署模式、配置指纹、依赖版本及外部审批 relay 契约。冻结写入并停止对应 SFSS 服务；确认不存在其他持有数据目录的进程。
 2. 使用当前版本执行 `sfss-admin verify --data-dir /srv/sfss-inbound`。失败先调查，不能带着已知完整性错误继续升级。
 3. 执行 `sfss-admin backup --data-dir /srv/sfss-inbound --output /secure-staging/inbound-before-upgrade.tar`；输出文件必须不存在。把 SHA-256 和审计链头保存在独立受控渠道，对备份加密并异机保留。
-4. 配置、证书、密钥、LDAP 同步凭据文件与扫描规则独立备份。它们不应依赖数据库备份恢复。数据库旧版本中可能含 LDAP 明文凭据，因此旧备份按含秘密资产处理。
+4. 配置、证书、密钥与扫描规则独立备份。它们不应依赖数据库备份恢复。v12 之前的数据库可能含 LDAP 同步明文凭据，因此旧备份按含秘密资产处理。
 5. 在隔离演练环境使用新版本恢复到一个不存在的新目标：`sfss-admin restore --archive /secure-staging/inbound-before-upgrade.tar --expected-sha256 TRUSTED_DIGEST --target /srv/sfss-inbound-drill`。不得覆盖运行中的数据目录；确认摘要、审计链、文件权限、对象数量和代表性下载。
-6. 验证本次行为变化：WeCom relay 提交采用个人空间字段，不再携带项目字段；LDAP 同步改用外部凭据文件，按 [LDAP 凭据迁移说明](LDAP_SYNC_CREDENTIALS.md) 处理旧值；文件列表客户端理解 `next_cursor`。先部署兼容的 relay，再启用外发提交。
+6. 验证本次行为变化：WeCom relay 提交采用个人空间字段，不再携带项目字段；文件列表客户端理解 `next_cursor`。先部署兼容的 relay，再启用外发提交。
 7. 替换应用构建，加载目标系统环境配置，生成 `sfss-admin config-fingerprint --data-dir /srv/sfss-inbound`，通过变更流程更新 `SFSS_EXPECTED_CONFIG_SHA256`，执行 `sfss-admin preflight`。严格 preflight 必须使用目标生产环境配置。
 8. 启动服务，通过管理网关检查 `/ready`、队列工作线程、扫描依赖和维护状态。演练上传、扫描、本人下载、越权拒绝，以及出站审批完整流程。通过后恢复流量。
 

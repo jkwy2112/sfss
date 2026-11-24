@@ -97,7 +97,6 @@
             <button class="nav-item" data-page="user-mgmt" type="button"><span class="nav-ico">ϖ</span><span class="nav-label">用户管理</span></button>
             <button class="nav-item" data-page="role-mgmt" type="button"><span class="nav-ico">⚿</span><span class="nav-label">角色管理</span></button>
             <button class="nav-item" data-page="system-tokens" type="button"><span class="nav-ico">⚿</span><span class="nav-label">服务令牌</span></button>
-            <button class="nav-item" data-page="system-ldap" type="button"><span class="nav-ico">⇋</span><span class="nav-label">目录同步</span></button>
             <button class="nav-item" data-page="storage-mgmt" type="button"><span class="nav-ico">◫</span><span class="nav-label">存储管理</span></button>
           </div>
         </div>
@@ -486,12 +485,6 @@
         <section id="page-system-tokens" class="page admin-page" hidden>
           <form id="service-token-form" class="card config-form"><div class="config-title"><div><h3>Transfer Agent 服务令牌</h3><p>令牌仅显示一次，绑定服务身份、区域和传输方向，只能签发给已启用的非交互服务身份。生产基线最长 30 天。</p></div><button class="primary" type="submit">签发令牌</button></div><div class="config-fields"><label>用途标签<input id="service-token-label" maxlength="100" placeholder="红区下载代理" required></label><label>服务身份用户名<input id="service-token-user" placeholder="red-agent" required></label><label>绑定区域<select id="service-token-zone"><option value="green">绿区</option><option value="red">红区</option></select></label><label>有效期（小时）<input id="service-token-hours" type="number" min="1" max="720" value="720" required></label><fieldset><legend>允许操作</legend><label class="check-label"><input class="service-token-permission" type="checkbox" value="inbound_upload"> 绿区入站上传</label><label class="check-label"><input class="service-token-permission" type="checkbox" value="inbound_download"> 红区入站下载</label><label class="check-label"><input class="service-token-permission" type="checkbox" value="outbound_upload"> 红区外发上传</label><label class="check-label"><input class="service-token-permission" type="checkbox" value="outbound_download"> 绿区外发下载</label></fieldset></div></form>
           <div class="table-card card admin-section"><div class="table-heading"><h3>已签发服务令牌</h3><span>仅显示标识和范围，不保存明文密钥</span></div><div class="table-wrap"><table><thead><tr><th>标签</th><th>身份</th><th>区域/权限</th><th>到期时间</th><th>最近使用</th><th>状态</th><th>操作</th></tr></thead><tbody id="service-token-rows"></tbody></table></div></div>
-        </section>
-
-        <!-- 目录同步 -->
-        <section id="page-system-ldap" class="page admin-page" hidden>
-          <form id="ldap-sync-form" class="card config-form"><div class="config-title"><div><h3>LDAP 目录同步</h3><p>从企业 LDAP/AD 同步用户目录：导入用户、按组授予审批员、可选停用已离职账号。仅停用由同步导入且目录中已缺失的用户，绝不影响本地账号和平台管理员。生产环境保存会触发配置指纹漂移，需按变更流程处理。</p></div><div class="ldap-sync-actions"><button id="ldap-sync-run" class="secondary" type="button">立即同步</button><button class="primary" type="submit">保存配置</button></div></div><div class="info"><h3>Bind 凭据</h3><p id="ldap-credential-status">检查受控凭据文件状态…</p><p>请在服务部署环境通过 <code>SFSS_LDAP_SYNC_BIND_PASSWORD_FILE</code> 指向仅服务用户可读的凭据文件；管理界面不会接收或显示密码。</p></div><div class="config-fields"><label class="check-label"><input id="ldap-sync-enabled" type="checkbox"> 启用同步</label><label>LDAP URI<input id="ldap-sync-uri" placeholder="ldaps://ad.example.internal:636"></label><label>Base DN<input id="ldap-sync-base" placeholder="dc=example,dc=internal"></label><label>Bind DN<input id="ldap-sync-bind-dn" placeholder="cn=sfss-sync,ou=service,dc=example,dc=internal"></label><label>用户过滤器<input id="ldap-sync-filter" placeholder="(objectClass=person)"></label><label>用户名属性<input id="ldap-sync-attr" placeholder="sAMAccountName 或 uid"></label><label>审批员组 DN（可选）<input id="ldap-sync-group" placeholder="cn=sfss-approvers,ou=groups,dc=example,dc=internal"></label><label class="check-label"><input id="ldap-sync-deprovision" type="checkbox"> 停用目录中已缺失的同步用户</label></div></form>
-          <div id="ldap-sync-status" class="card info admin-section" hidden><h3>最近同步结果</h3><p id="ldap-sync-status-text">尚未执行同步</p></div>
         </section>
       </main>
     </div>

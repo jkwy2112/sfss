@@ -71,7 +71,7 @@ class ZoneRegistryTest(unittest.TestCase):
         """)
         connection.commit(); connection.close()
         store = Store(path)
-        self.assertEqual(11, store.schema_version())
+        self.assertEqual(12, store.schema_version())
         store.execute("INSERT INTO auth_sessions(token_hash,username,auth_backend,zone,created_at,expires_at,last_seen_at,revoked)"
                       " VALUES('h','u1','oidc','green',0,9999999999,0,0)")
         self.assertEqual("oidc", store.one("SELECT auth_backend FROM auth_sessions WHERE token_hash='h'")["auth_backend"])
@@ -104,7 +104,7 @@ class ZoneRegistryTest(unittest.TestCase):
         connection.commit(); connection.close()
 
         store = Store(path)
-        self.assertEqual(11, store.schema_version())
+        self.assertEqual(12, store.schema_version())
         store.execute("UPDATE scan_jobs SET state='cancelled' WHERE object_id='legacy-1'")
         self.assertEqual("cancelled", store.one(
             "SELECT state FROM scan_jobs WHERE object_id='legacy-1'")["state"])
@@ -213,7 +213,7 @@ class SchemaV4ZoneMigrationTest(unittest.TestCase):
             connection.commit(); connection.close()
 
             store = Store(path)
-            self.assertEqual(11, store.schema_version())
+            self.assertEqual(12, store.schema_version())
             session = store.one("SELECT zone FROM auth_sessions WHERE token_hash='h1'")
             self.assertEqual("green", session["zone"])
             token = store.one("SELECT zone FROM service_tokens WHERE id='t1'")

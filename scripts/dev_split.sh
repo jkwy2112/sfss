@@ -11,7 +11,7 @@
 #
 # 本地模式: admin/admin123, alice/alice123; 首次启动自动启用外发策略并创建审批员 bob/bob12345。
 # LDAP 模式: 登录走 LDAP bind(默认 uid={username},ou=People,dc=eryajf,dc=net),首次启动自动
-#           配置目录同步(导入 ou=People 用户)、启用外发策略、授予 SFSS_BOOTSTRAP_ADMINS 审批员。
+#           启用外发策略、授予 SFSS_BOOTSTRAP_ADMINS 审批员。
 #           需要 Python 环境安装 ldap3: uv pip install --python .venv/bin/python ldap3==2.9.1
 set -euo pipefail
 
@@ -25,9 +25,6 @@ LDAP_URI="${SFSS_DEV_LDAP_URI:-ldap://localhost:389}"
 LDAP_BASE_DN="${SFSS_DEV_LDAP_BASE_DN:-dc=eryajf,dc=net}"
 LDAP_USER_TEMPLATE="${SFSS_DEV_LDAP_USER_TEMPLATE:-}"
 if [[ -z "$LDAP_USER_TEMPLATE" ]]; then LDAP_USER_TEMPLATE='uid={username},ou=People,{base_dn}'; fi
-LDAP_SYNC_BASE_DN="${SFSS_DEV_LDAP_SYNC_BASE_DN:-ou=People,${LDAP_BASE_DN}}"
-LDAP_BIND_DN="${SFSS_DEV_LDAP_BIND_DN:-cn=admin,${LDAP_BASE_DN}}"
-LDAP_BIND_PASSWORD="${SFSS_DEV_LDAP_BIND_PASSWORD:-123456}"
 LDAP_ADMIN_USER="${SFSS_DEV_LDAP_ADMIN_USER:-testuser}"
 LDAP_ADMIN_PASSWORD="${SFSS_DEV_LDAP_ADMIN_PASSWORD:-123456}"
 
@@ -144,14 +141,6 @@ bootstrap_ldap() {
   if [[ -z "$token" ]]; then
     echo "[outbound] 警告:LDAP 管理员 $LDAP_ADMIN_USER 登录失败,跳过自动初始化"; return 0
   fi
-  # 目录同步配置(用户名属性取 RDN 属性,People 下默认为 uid)
-  api -X PUT "http://127.0.0.1:${OUT_PORT}/v1/admin/ldap-sync" \
-    -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
-    -d "{\"enabled\":true,\"uri\":\"$LDAP_URI\",\"base_dn\":\"$LDAP_SYNC_BASE_DN\",\"bind_dn\":\"$LDAP_BIND_DN\",\"bind_password\":\"$LDAP_BIND_PASSWORD\",\"username_attribute\":\"uid\",\"deprovision_missing\":false}" > /dev/null
-  local summary
-  summary=$(api -X POST "http://127.0.0.1:${OUT_PORT}/v1/admin/ldap-sync/run" \
-    -H "Authorization: Bearer $token" -H "Content-Length: 0" 2>/dev/null || true)
-  echo "[outbound] LDAP 同步: $(echo "$summary" | head -c 200)"
   if ! api "http://127.0.0.1:${OUT_PORT}/v1/admin/outbound-policy" -H "Authorization: Bearer $token" 2>/dev/null | grep -q '"enabled": *1'; then
     api -X PUT "http://127.0.0.1:${OUT_PORT}/v1/admin/outbound-policy" \
       -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
