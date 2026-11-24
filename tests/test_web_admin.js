@@ -163,7 +163,18 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.ok(drawers.length>=7);
   drawers.forEach(tag=>assert.doesNotMatch(tag, /\bhidden\b/, 'drawer must not carry the hidden attribute'));
   assert.match(drawers.find(tag=>tag.includes('id="content-type-form"')), /^<aside /);
-  const panelStart=html.indexOf('id="content-type-panel"'), button=html.indexOf('id="content-type-add-btn"');
-  assert.ok(panelStart>0 && panelStart<button && button<html.indexOf('class="table-note"', panelStart));
+  // 白名单区块必须在「传输配置」section 内且默认 hidden。它曾被插在 section 之外：
+  // 不属于任何 .page，于是对所有用户常驻显示在内容区（普通用户永远不会触发 loadContentTypes 去隐藏它）。
+  const sectionStart=html.indexOf('<section id="page-system-config"'), sectionEnd=html.indexOf('</section>', sectionStart);
+  const panelStart=html.indexOf('<div id="content-type-panel"');
+  assert.ok(sectionStart>0 && panelStart>sectionStart, 'content type panel must be placed inside #page-system-config');
+  assert.match(html.slice(panelStart, html.indexOf('>', panelStart)+1), /\bhidden\b/, 'content type panel must be hidden by default');
+  let depth=0, panelEnd=-1;
+  for(const m of html.slice(panelStart, sectionEnd).matchAll(/<\/?div\b/g)){
+    depth+=m[0]==='<div'?1:-1; if(depth===0){panelEnd=panelStart+m.index; break;}
+  }
+  assert.ok(panelEnd>panelStart, 'content type panel must be closed inside #page-system-config (not straddle the section end)');
+  const button=html.indexOf('id="content-type-add-btn"');
+  assert.ok(button>panelStart && button<panelEnd, 'add button must live inside the panel');
   console.log('Content type allowlist UI: platform-admin only, drawer add/save/delete, structure guards OK');
 })().catch(error => { console.error(error); process.exitCode=1; });
