@@ -1,6 +1,6 @@
 # 单机入站生产模式 Docker 部署包
 
-> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+> SFSS 通过 Keycloak OIDC 登录，不直接访问 LDAP。企业 LDAP 联邦仍在 Keycloak 内配置。
 
 本包运行独立入站系统：绿区上传 → 隔离 → ClamAV/YARA → 放行 → 同一身份红区下载。SFSS 使用 `production + inbound + ldap`，保留配置指纹、精确运行时版本、可信网关、秘密文件、私有数据目录等生产门禁。
 
@@ -17,7 +17,7 @@
 | red | 本人放行文件下载门户 | 默认 `127.0.0.1:8444` |
 | admin | 来源 CIDR 受限的管理入口 | 默认 `127.0.0.1:8445` |
 
-核心和 Nginx 使用 UID/GID `10001:10001`。每个网关只挂载自己的服务端/客户端证书及蓝区信任材料。核心挂载 LDAP CA、YARA 规则、自己的凭据和数据，使用只读根文件系统；数据和 socket 是显式可写挂载。
+核心和 Nginx 使用 UID/GID `10001:10001`。每个网关只挂载自己的服务端/客户端证书及蓝区信任材料。核心挂载 YARA 规则、自己的凭据和数据，使用只读根文件系统；数据和 socket 是显式可写挂载。
 
 门户使用不同主机名，避免 host-only cookie 在同一主机名不同端口之间冲突：
 
@@ -36,7 +36,7 @@ cd deploy/docker-production-inbound
 ./smoke.sh
 ```
 
-测试生成独立的两天有效测试 PKI、测试 LDAP 账号和专用状态目录，运行真正的 LDAPS bind、ClamAV 和生产 cookie/CSRF 流程。它不会把 SFSS 降为 local/mock 模式，测试 PKI 和目录账号不用于正式配置。
+测试生成两天有效的独立 PKI、临时 Keycloak realm 和专用状态目录，运行真实 OIDC 授权码登录、ClamAV/YARA 和生产 cookie/CSRF 流程。不涉及真实企业目录、现有 Keycloak 数据或病毒库刷新操作。
 
 如需保留容器并在浏览器上传下载：
 
@@ -53,16 +53,15 @@ cd deploy/docker-production-inbound
   --clamav-image docker.m.daocloud.io/clamav/clamav:1.5.4
 ```
 
-这些是本次隔离验证的缓存版本，不能代替正式发布的补丁和镜像来源审查。`--offline-images` 只省略基础镜像拉取；首次构建仍需获取 YARA、LDAP 测试服务和哈希锁定的 Python 依赖。正式镜像源默认使用官方仓库，也可配置批准的内部源。
+这些示例版本不能代替正式发布的镜像审查。`--offline-images` 只省略基础镜像拉取；首次构建仍需访问软件源获取 YARA 等依赖。Keycloak 镜像可用 `--sso-image` 指定经批准的来源。
 
-以脚本输出为准：它会显示实际端口、状态目录、测试 CA 和私密账号文件的位置。浏览器需要导入测试 edge CA，并设置上述独立主机名。测试账号密码保存在私密文件中，不能作为正式凭据。测试结束按输出的清理方式停止该专用项目；普通停止不会删除持久化数据。
+以脚本输出为准：它会显示实际端口、状态目录、测试 CA 和私密账号文件的位置。冒烟登录在隔离网络内执行；宿主机浏览器打开门户时需导入测试 CA 并设置各自的主机名，不能直接访问容器内部的测试 issuer。测试结束按输出清理该专用项目；普通停止不会删除持久化数据。
 
-## 使用真实 LDAPS 和正式 PKI
+## 配置 Keycloak 和正式 PKI
 
 1. 将 `answers.env.example` 复制到仓库外的私密应答文件，权限 `0600`。这是 literal `KEY=value` 文件，管理工具不会把它作为 shell 执行。
-2. 填写真实 LDAPS、Base DN、绑定模板、引导管理员、管理来源 CIDR、发布标识和存储容量。账号采用个人空间语义，同一身份在绿区上传、红区下载。
-   LDAPS URI 使用证书中的 DNS 主机名；若测试环境缺少 DNS，可填写 `LDAP_ENDPOINT_IP` 显式映射该域名，TLS 校验仍保持启用。
-3. 准备 LDAP CA、经过审查的 YARA 规则，以及下表的 TLS 文件。输入文件位于 `HOST_TLS_DIR`；准备工具将所需文件分别复制到组件挂载目录。
+2. 填写 OIDC issuer、客户端 ID、各门户精确 HTTPS 回调地址、引导管理员、管理来源 CIDR、发布标识和存储容量。仅在隔离测试网络中允许明文 issuer；正式环境应提供浏览器和核心都信任的 HTTPS issuer，并关闭 `SFSS_SSO_ALLOW_INSECURE_ENDPOINT`。
+3. 准备经过审查的 YARA 规则，以及下表的 TLS 文件。输入文件位于 `HOST_TLS_DIR`；准备工具将所需文件分别复制到组件挂载目录。
 
 | 输入子目录 | 文件 |
 |---|---|
@@ -75,6 +74,7 @@ cd deploy/docker-production-inbound
 
 ```bash
 ./manage.sh --env /path/to/inbound.answers.env lock-images
+./manage.sh --env /path/to/inbound.answers.env lock-sso
 ./manage.sh --env /path/to/inbound.answers.env prepare
 ./manage.sh --env /path/to/inbound.answers.env build
 ./manage.sh --env /path/to/inbound.answers.env initialize
@@ -84,6 +84,8 @@ cd deploy/docker-production-inbound
 ```
 
 `lock-images` 将输入镜像源解析并记录为不可变摘要，构建后核心也以镜像内容 ID 运行。`initialize` 仅接受新数据库并记录配置指纹；`up` 在离线严格预检通过后启动。需要 Docker daemon 权限；正式 `/srv`、`/etc` 路径的创建需相应宿主机权限。
+
+首次 `prepare` 为内置 Keycloak 生成机密客户端及导入文件。Keycloak 启动时不会覆盖已有 realm；请通过 Keycloak 管理界面配置企业联邦、变更回调或轮换密钥。将导入文件视同密钥保管。
 
 默认上传最大 2 GiB、分片 32 MiB、磁盘保留 100 GiB。测试环境显式使用至少 1 GiB 保留空间；正式值需要按数据量、组装副本、扫描临时空间和备份容量测量。
 
@@ -163,7 +165,7 @@ ClamAV 连接超时为 15 秒，健康检查保持短超时；`SFSS_CLAMAV_SCAN_
   --compose-override /tmp/sfss-production-qa-i1bs5se2/qa-compose.json
 ```
 
-`--compose-override` 可用于 `apply-clamav` 和 `update-domain`，允许增加测试网络与辅助服务，不允许覆盖正式组件的镜像、挂载、命令、环境、权限或基础网络配置。既有测试 LDAP/客户端保持保留，该命令不会删除容器网络。
+`--compose-override` 可用于 `apply-clamav` 和 `update-domain`，允许增加测试网络与辅助服务，不允许覆盖正式组件的镜像、挂载、命令、环境、权限或基础网络配置。既有测试身份服务和客户端保持保留，该命令不会删除容器网络。
 
 也可分步执行：
 
@@ -173,7 +175,7 @@ ClamAV 连接超时为 15 秒，健康检查保持短超时；`SFSS_CLAMAV_SCAN_
 ./manage.sh --env /path/to/inbound.answers.env up
 ```
 
-`up` 包含严格预检。当前隔离 LDAP 测试实例需保留其 QA override，启动仍使用 smoke 输出的完整 Compose 命令。修改其他应用策略通常需要生产核心的指纹/预检/重启流程，只有扫描器本身的配置变更才要求读取新的 ClamAV 配置；预检流程会重新创建扫描器确保配置加载。
+`up` 包含严格预检。隔离 Keycloak 测试实例需保留其 QA override，启动仍使用 smoke 输出的完整 Compose 命令。修改其他应用策略通常需要生产核心的指纹/预检/重启流程，只有扫描器本身的配置变更才要求读取新的 ClamAV 配置；预检流程会重新创建扫描器确保配置加载。
 
 其他部署方式可用 `SFSS_CLAMAV_CONFIG_FILE` 指向只读挂载的 ClamAV 配置，以显示当前值；未提供配置文件时字段禁用，不能假称已修改远端扫描器。配置暂存值与部署配置不一致时，生产运行门禁和预检都会拒绝放行。
 

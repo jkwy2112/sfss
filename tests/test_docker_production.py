@@ -28,6 +28,38 @@ class ProductionDeploymentTests(unittest.TestCase):
     def write_answers(self):
         self.answers.write_text("".join(f"{key}={value}\n" for key,value in self.values.items()))
 
+    def test_keycloak_bootstrap_requires_exact_callbacks_and_preserves_existing_realm(self):
+        callbacks = ["https://green.example/v1/auth/sso/callback",
+                     "https://red.example:8444/v1/auth/sso/callback"]
+        self.values.update({"SFSS_SSO_ISSUER_URL": "https://id.example/realms/sfss",
+                            "SFSS_SSO_REDIRECT_URIS": ",".join(callbacks)})
+        self.write_answers()
+        deployment = DEPLOY.Deployment(self.answers)
+        deployment.config.mkdir(parents=True)
+        lock = {"SSO_IMAGE": "locked", "PYTHON_IMAGE": "locked"}
+        with self.assertRaisesRegex(ValueError, "lock-sso"):
+            deployment.sso_redirect_uris({})
+        secret = "a" * 32
+        with patch.object(DEPLOY, "run", return_value=secret) as run:
+            self.assertTrue(deployment.ensure_sso_bootstrap(lock))
+            self.assertNotIn(secret, repr(run.call_args))
+        realm_file = deployment.config / "keycloak-realm.json"
+        realm = json.loads(realm_file.read_text())
+        self.assertEqual(callbacks, realm["clients"][0]["redirectUris"])
+        self.assertEqual("S256", realm["clients"][0]["attributes"]["pkce.code.challenge.method"])
+        self.assertFalse(realm["clients"][0]["directAccessGrantsEnabled"])
+        self.assertEqual(0o700, deployment.config.stat().st_mode & 0o777)
+        with patch.object(DEPLOY, "run") as run:
+            self.assertFalse(deployment.ensure_sso_bootstrap(lock))
+            run.assert_not_called()
+        self.assertEqual(realm, json.loads(realm_file.read_text()))
+        for invalid in ("https://*.example/v1/auth/sso/callback",
+                        "http://green.example/v1/auth/sso/callback",
+                        "https://green.example/v1/auth/sso/callback?extra"):
+            deployment.values["SFSS_SSO_REDIRECT_URIS"] = invalid
+            with self.assertRaisesRegex(ValueError, "exact HTTPS"):
+                deployment.sso_redirect_uris(lock)
+
     def test_env_never_interprets_shell_expansion_or_duplicate_keys(self):
         sentinel = self.root / "must-not-exist"
         for contents in (f"X=$(touch {sentinel})\n", f"X=`touch {sentinel}`\n", "X=one\nX=two\n", "export X=one\n"):

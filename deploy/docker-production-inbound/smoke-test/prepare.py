@@ -1,4 +1,4 @@
-"""Generate private, temporary synthetic PKI and actual LDAP directory entries."""
+"""Generate a private, temporary synthetic PKI and the accounts the fixture's Keycloak realm will hold."""
 import base64
 import hashlib
 import json
@@ -12,16 +12,16 @@ def run(*args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def prepare(root, ldap_address=None):
+def prepare(root):
     root = Path(root).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     pki = root / "pki-work"
     pki.mkdir(mode=0o700)
     tls = root / "tls"
     tls.mkdir(mode=0o700)
-    for name in ("blue", "green", "red", "admin", "ldap", "clients"):
+    for name in ("blue", "green", "red", "admin", "clients"):
         (tls / name).mkdir(mode=0o755)
-    for name in ("blue", "gateway", "edge", "ldap"):
+    for name in ("blue", "gateway", "edge"):
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "2",
             "-subj", f"/CN=SFSS-SYNTHETIC-QA-{name}/O=Synthetic isolated test",
             "-addext", "basicConstraints=critical,CA:TRUE",
@@ -59,10 +59,7 @@ def prepare(root, ldap_address=None):
         issue("gateway", f"sfss-{zone}-gateway", tls / zone / "client.pem", "clientAuth")
         copy(pki / "blue-ca.pem", tls / zone / "blue-ca.pem")
         copy(pki / "blue-ca.crl.pem", tls / zone / "blue-ca.crl.pem")
-    issue("ldap", "synthetic-ldap", tls / "ldap/server.pem", "serverAuth", "synthetic-ldap", ldap_address)
-    copy(pki / "ldap-ca.pem", tls / "ldap/ca.pem")
     copy(pki / "edge-ca.pem", tls / "clients/edge-ca.pem")
-    copy(pki / "ldap-ca.pem", tls / "clients/ldap-ca.pem")
     copy(pki / "blue-ca.pem", tls / "clients/blue-ca.pem")
     (root / "secrets").mkdir(mode=0o700)
     secret = root / "secrets/manifest-hmac"
@@ -72,35 +69,7 @@ def prepare(root, ldap_address=None):
     credentials = root / "credentials.json"
     credentials.write_text(json.dumps(accounts))
     credentials.chmod(0o400)
-    fixture = root / "ldap-fixture"
-    fixture.mkdir(mode=0o700)
-    (fixture / "slapd.conf").write_text("""include /etc/ldap/schema/core.schema
-include /etc/ldap/schema/cosine.schema
-include /etc/ldap/schema/inetorgperson.schema
-pidfile /tmp/slapd.pid
-argsfile /tmp/slapd.args
-modulepath /usr/lib/ldap
-moduleload back_mdb
-TLSCertificateFile /tls/server.pem
-TLSCertificateKeyFile /tls/server-key.pem
-TLSCACertificateFile /tls/ca.pem
-security simple_bind=128
-database mdb
-maxsize 10485760
-suffix dc=synthetic,dc=invalid
-directory /tmp/ldap-db
-access to attrs=userPassword by self write by anonymous auth by * none
-access to * by self read by * none
-""")
-    entries = ["dn: dc=synthetic,dc=invalid\nobjectClass: top\nobjectClass: domain\ndc: synthetic\n"]
-    for name, password in accounts.items():
-        salt = secrets.token_bytes(8)
-        digest = base64.b64encode(hashlib.sha1(password.encode() + salt).digest() + salt).decode()
-        entries.append(f"dn: uid={name},dc=synthetic,dc=invalid\nobjectClass: inetOrgPerson\nuid: {name}\ncn: {name}\nsn: QA\nuserPassword: {{SSHA}}{digest}\n")
-    (fixture / "directory.ldif").write_text("\n".join(entries))
-    for path in fixture.iterdir():
-        path.chmod(0o400)
-    print("Synthetic isolated test PKI and 3 LDAP entries prepared; credentials remain in private files.")
+    print("Synthetic isolated test PKI and 3 fixture accounts prepared; credentials remain in private files.")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # 入站生产部署参数
 
-> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+> 企业目录联邦由 Keycloak 管理。SFSS 不保存目录绑定参数或直接连接 LDAP。
 
 此文档与 `answers.env.example`、`manage.py` 和 `compose.yaml` 的当前实现对应。参数文件是 literal `KEY=value`，由管理工具解析而不是作为 shell 执行；不要放入密码、私钥或含 `$`、引号、反引号的值。将副本放在仓库外并限制为 `0600`。必填项必须按实际环境替换示例值；可选项省略时使用表中默认值。
 
@@ -13,12 +13,11 @@
 | `HOST_SECRETS_DIR` | 必填 | 绝对、规范化、无符号链接的秘密目录，位于仓库外且与状态目录分离。不要把秘密放进答案文件或数据目录。 |
 | `HOST_TLS_DIR` | 必填 | 绝对、规范化的 TLS 输入目录。必须提供 `blue/` 的 `server.pem`、`server-key.pem`、`client-ca.pem`、`client-ca.crl.pem`，以及 `green/`、`red/`、`admin/` 各自的 `server.pem`、`server-key.pem`、`client.pem`、`client-key.pem`、`blue-ca.pem`、`blue-ca.crl.pem`。密钥应为未加密 PEM；工具按运行要求复制并设定所有权/权限。 |
 | `SFSS_RELEASE_ID` | 必填 | 此部署的发布标识，禁止保留 `CHANGE-ME`。 |
-| `SFSS_LDAP_URI` | 必填 | 生产身份源 LDAPS URI，例如 `ldaps://ad.example.internal:636`。主机名必须是证书 DNS 名，不能直接写 IP；TLS 校验保持启用。 |
-| `LDAP_ENDPOINT_IP` | 可选；空 | AD 没有可用 DNS 解析时，将 `SFSS_LDAP_URI` 中的证书主机名静态映射到此 IP。仅改变网络目标，不改变 TLS 主机名校验。 |
-| `SFSS_LDAP_BASE_DN` | 必填 | 用户搜索的 LDAP Base DN。 |
-| `SFSS_LDAP_USER_TEMPLATE` | 可选；基础示例模板 | LDAP 用户 DN/登录名模板；按实际 AD 目录结构填写。 |
+| `SFSS_SSO_ISSUER_URL` | 必填 | 核心和门户用户浏览器均能访问的 Keycloak HTTPS issuer，路径以 `/realms/sfss` 结尾。 |
+| `SFSS_SSO_CLIENT_ID` | 默认 `sfss-web` | Keycloak 机密 OIDC 客户端。 |
+| `SFSS_SSO_REDIRECT_URIS` | 必填 | 不带通配符的各门户 HTTPS `/v1/auth/sso/callback` 地址。 |
+| `SFSS_SSO_ALLOW_INSECURE_ENDPOINT` | 默认 `false` | 仅隔离的临时测试网络可显式设为 `true`。 |
 | `SFSS_BOOTSTRAP_ADMINS` | 必填 | 首次初始化时引导的平台管理员标识；替换占位符并限制在授权人员。 |
-| `SFSS_LDAP_CA_FILE` | 必填 | 宿主机上的可信 LDAP CA 文件路径。prepare 复制并校验其摘要，核心使用生成后的只读 CA 文件。 |
 | `SFSS_YARA_RULES` | 必填 | 经审查的 YARA 规则文件路径；prepare 将其纳入生成配置和指纹。 |
 | `SFSS_ADMIN_SOURCE_CIDRS` | 必填 | 允许访问管理入口的来源 CIDR，逗号分隔；不得使用全网段 `/0`。Nginx 和核心均执行来源限制。 |
 | `SFSS_MIN_FREE_BYTES` | 可选；部署基础模板默认 100 GiB | 磁盘最低可用空间门槛（字节）。答案文件可覆盖基础模板值；按最大文件、并发、扫描临时空间、保留和备份容量估算。 |
@@ -26,6 +25,7 @@
 | `GREEN_PORT` | 可选；`8443` | 绿区门户宿主机 HTTPS 端口。 |
 | `RED_PORT` | 可选；`8444` | 红区下载门户宿主机 HTTPS 端口。 |
 | `ADMIN_PORT` | 可选；`8445` | 管理入口宿主机 HTTPS 端口。三个宿主机端口必须互不相同，范围为 1024–65535。 |
+| `KEYCLOAK_HOST_PORT` | 可选；`8080` | Keycloak 的宿主机回环 HTTP 端口；仅供宿主机 HTTPS 反向代理访问，不是生产 issuer。 |
 | `GATEWAY_SUBNET` | 可选；`172.29.10.0/24` | 网关 Docker 内部网络 IPv4 子网。 |
 | `SCANNER_SUBNET` | 可选；`172.29.11.0/24` | 扫描服务 Docker 内部网络 IPv4 子网。 |
 | `IDENTITY_SUBNET` | 可选；`172.29.12.0/24` | 身份服务 Docker 内部网络 IPv4 子网。所有子网须至少有 16 个地址，并避免与主机、VPN、企业网络及其他 Docker 网络重叠。 |
@@ -34,8 +34,9 @@
 | `PYTHON_IMAGE_SOURCE` | 可选；`python:3.12-slim-bookworm` | lock-images 使用的 Python 镜像来源。需显式版本或摘要，拒绝 `latest`；工具锁定 registry digest。 |
 | `NGINX_IMAGE_SOURCE` | 可选；`nginx:stable-alpine` | Nginx 镜像来源，要求显式版本或摘要，最终锁定 digest。 |
 | `CLAMAV_IMAGE_SOURCE` | 可选；`clamav/clamav:1.5.4` | ClamAV 镜像来源，要求显式版本或摘要，最终锁定 digest。 |
+| `SSO_IMAGE_SOURCE` | `quay.io/keycloak/keycloak:26.0` | 通过 `lock-sso` 固定 Keycloak 镜像摘要。 |
 
-环境文件可包含当前 `deploy/sfss-inbound.env.example` 支持的 `SFSS_` 应用参数，但必须经 `manage.py` 的生产约束校验；本部署拒绝 approval relay 参数和原始 manifest HMAC 密钥值。不要复制其他版本/部署方式中新加但此处尚未实现的选项。此部署固定为 production、inbound、LDAP、ClamAV+YARA，必要安全开关由工具强制生成，不能通过答案文件覆盖。
+环境文件可包含当前 `deploy/sfss-inbound.env.example` 支持的 `SFSS_` 应用参数，但必须经 `manage.py` 的生产约束校验；本部署拒绝 approval relay 参数和原始 manifest HMAC 密钥值。此部署固定为 production、inbound、OIDC、ClamAV+YARA，不能覆盖工具生成的安全约束。
 
 ## 地址、端口与网卡边界
 
@@ -46,16 +47,16 @@
 ## 证书、DNS、AD 与扫描
 
 - 为 `blue-in-sfss.internal` 配置蓝区服务端证书 SAN；门户服务端证书 SAN 必须匹配各自实际入口 DNS 名。绿、红、管理网关客户端证书 CN 分别为 `sfss-green-gateway`、`sfss-red-gateway`、`sfss-admin-gateway`。检查证书链、有效期、CRL 和私钥匹配；蓝区 CA/CRL 与各网关材料放入上述角色目录。
-- DNS 应使绿、红、管理的不同主机名指向批准入口。若 LDAPS 的 DNS 暂不可用，可设置 `LDAP_ENDPOINT_IP`，但 URI 仍保留与 AD 证书相符的 DNS 主机名。部署方负责 DNS、终端 CA 信任、证书签发与轮换；工具不会签发证书或改 DNS。
-- 提供 LDAPS CA、真实 Base DN、用户模板和首批管理员；验证从部署网络可连接目标 AD，并用真实 AD/PKI 做验收。
+- DNS 应使绿、红、管理的不同主机名指向批准入口。部署方负责 DNS、终端 CA 信任、证书签发与轮换；工具不会签发证书或改 DNS。
+- 验证浏览器和核心都能访问并信任 HTTPS issuer。仅在 Keycloak 配置 AD 联邦，并用真实企业账号做验收。
 - YARA 文件及规则来源须经安全审查。部署固定使用 ClamAV 与 YARA；ClamAV 病毒库需监控更新、加载状态和更新失败。扫描超时、最大文件和临时空间要结合数据规模验证。扫描失败不能被视为放行。
 
 ## 上线前检查
 
 1. 将答案文件放在仓库外并设为 `0600`；核对所有必填项已替换、目录绝对规范且状态/秘密目录分离。
 2. 核验端口、宿主机绑定 IP、来源 CIDR、DNS、子网路由、防火墙及组织要求的实际网络分区；确认未与本机或 VPN 网络冲突。
-3. 验证 TLS/CRL、LDAP CA、SAN/CN、证书有效期和私钥匹配；检查 AD LDAPS 连通性、管理员标识、YARA 规则与秘密文件所有权/模式。不要在日志或交接中暴露秘密。
-4. 由组织批准镜像来源和版本，运行 `lock-images` 后审阅不可变 digest；确认磁盘容量涵盖数据、上传组装、扫描临时空间和备份。
+3. 验证 TLS/CRL、SAN/CN、证书有效期和私钥匹配；检查 Keycloak issuer、回调、管理员标识、YARA 规则与秘密文件权限。不要在日志或交接中暴露秘密。
+4. 由组织批准镜像来源和版本，运行 `lock-images`、`lock-sso` 并审阅不可变 digest；确认磁盘容量涵盖数据、上传组装、扫描临时空间和备份。
 5. 仅对新的状态目录运行 `prepare`，然后依 README 顺序执行 build、initialize、preflight、up。不要用 prepare 修复已有目录权限。
 6. 上线前实测管理入口 CIDR 拒绝行为、真实 AD 登录、完整上传/扫描/隔离/放行/下载路径、扫描器健康和告警；验证备份、恢复演练、日志审计、证书/CRL/规则/病毒库轮换及故障处置流程。
 7. 记录配置指纹、镜像 digest、验收结果、容量和恢复 SLO。配置或证书轮换须按停机、更新指纹、严格预检和启动流程进行；不得绕过生产门禁。

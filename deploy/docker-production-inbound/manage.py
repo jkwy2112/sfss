@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets as py_secrets
 import shutil
 import subprocess
 import sys
@@ -681,6 +680,11 @@ for name in ('server.pem','server-key.pem'):
                 raise ValueError(f"deployment invariant cannot be overridden: {key}")
         source.update({key:value for key,value in self.values.items() if key.startswith("SFSS_")})
         source.update(fixed)
+        self.sso_redirect_uris(lock)
+        if str(source.get("SFSS_SSO_ISSUER_URL", "")).startswith("http://") and \
+                str(source.get("SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "")).lower() not in {"1", "true", "yes"}:
+            raise ValueError("a plaintext http:// Keycloak issuer requires SFSS_SSO_ALLOW_INSECURE_ENDPOINT=true "
+                             "(isolated internal identity network only)")
         if source.get("SFSS_STORAGE_BACKEND") == "s3":
             for key in ("SFSS_S3_ENDPOINT_URL", "SFSS_S3_ACCESS_KEY_FILE", "SFSS_S3_SECRET_FILE"):
                 if not source.get(key):
@@ -781,7 +785,8 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
              "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE", "--entrypoint", "sh",
              "--mount", f"type=bind,src={self.state / 'clamdb'},dst=/signatures", lock["CLAMAV_IMAGE"], "-ec",
              "cp /var/lib/clamav/*.cvd* /signatures/; chown 10001:10001 /signatures/*; chmod 0600 /signatures/*"])
-        return {"status":"ok", "operation":"prepare", "state":str(self.state), "fresh":True}
+        self.ensure_sso_bootstrap(lock)
+        return {"status":"ok", "operation":"prepare", "state":str(self.state), "fresh":True, "auth_backend":"oidc"}
 
     def build(self):
         lock = self.lock()
@@ -886,6 +891,80 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
             result["production_candidate"] = False
         return result
 
+    def sso_redirect_uris(self, lock):
+        """每个门户网关一条 https://<host>/v1/auth/sso/callback（逗号或空格分隔）；同时校验 issuer 与镜像锁定。"""
+        uris = [u.strip() for u in self.values.get("SFSS_SSO_REDIRECT_URIS", "").replace(" ", ",").split(",") if u.strip()]
+        parsed = [urlparse(uri) for uri in uris]
+        if (not parsed or len(uris) != len(set(uris)) or
+                any(url.scheme != "https" or not url.hostname or url.username is not None
+                    or url.path != "/v1/auth/sso/callback" or url.params or url.query or url.fragment
+                    or "*" in url.netloc or not 0 < (url.port or 443) < 65536 for url in parsed)):
+            raise ValueError("SFSS_SSO_REDIRECT_URIS requires distinct exact HTTPS portal callback URLs")
+        issuer = urlparse(self.values.get("SFSS_SSO_ISSUER_URL", ""))
+        if (issuer.scheme not in {"http", "https"} or not issuer.hostname or issuer.username is not None
+                or issuer.params or issuer.query or issuer.fragment or not issuer.path.rstrip("/").endswith("/realms/sfss")):
+            raise ValueError("oidc auth requires SFSS_SSO_ISSUER_URL")
+        if "SSO_IMAGE" not in lock:
+            raise ValueError("set SSO_IMAGE_SOURCE in the answers and run lock-sso before enabling SSO login")
+        return uris
+
+    @staticmethod
+    def sso_realm(client_secret, redirect_uris, client_id="sfss-web"):
+        """供 Keycloak --import-realm 导入的 realm：一个机密客户端（授权码流程），不含用户。"""
+        return {"realm": "sfss", "enabled": True, "sslRequired": "none",
+                "clients": [{"clientId": client_id, "enabled": True, "protocol": "openid-connect",
+                             "publicClient": False, "secret": client_secret, "redirectUris": redirect_uris,
+                             "directAccessGrantsEnabled": False, "standardFlowEnabled": True,
+                             "attributes": {"pkce.code.challenge.method": "S256"}}],
+                "users": []}
+
+    def ensure_sso_bootstrap(self, lock):
+        """客户端密钥只生成一次并写入 secrets；realm JSON 挂载给 Keycloak 的 --import-realm。
+
+        已存在的 realm 文件由运维管理；Keycloak 不会重新导入已有 realm。
+        """
+        realm_path = self.config / "keycloak-realm.json"
+        if realm_path.exists() or realm_path.is_symlink():
+            regular(realm_path)
+            return False
+        redirect_uris = self.sso_redirect_uris(lock)
+        # The host operator cannot traverse the core-owned secrets directory.
+        # Generate/reuse the secret inside the helper; never place it on the command line.
+        script = '''import os,secrets,stat
+from pathlib import Path
+p=Path("/secrets/sso-client-secret")
+try:
+ fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
+except FileExistsError:
+ fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+ with os.fdopen(fd) as stream:
+  s=os.fstat(stream.fileno())
+  if not stat.S_ISREG(s.st_mode) or (s.st_uid,s.st_gid)!=(10001,10001) or s.st_mode & 0o077:
+   raise SystemExit("invalid OIDC secret file metadata")
+  value=stream.read(4097).strip()
+else:
+ value=secrets.token_hex(32)
+ with os.fdopen(fd,"w") as stream:
+  stream.write(value+"\\n"); stream.flush(); os.fchown(stream.fileno(),10001,10001); os.fsync(stream.fileno())
+print(value)
+'''
+        client_secret = run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
+             "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "FOWNER",
+             "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges:true",
+             "--mount", f"type=bind,src={self.secrets},dst=/secrets",
+             lock["PYTHON_IMAGE"], "python", "-c", script], capture=True)
+        if not 32 <= len(client_secret) <= 4096 or any(not 33 <= ord(c) <= 126 for c in client_secret):
+            raise ValueError("invalid OIDC client secret file")
+        # Keycloak runs as UID 1000. It sees a file bind mount, while the
+        # host config directory prevents other local users reading the import.
+        self.config.chmod(0o700)
+        with realm_path.open("x") as stream:
+            json.dump(self.sso_realm(client_secret, redirect_uris,
+                                     self.values.get("SFSS_SSO_CLIENT_ID", "sfss-web")), stream, indent=2)
+            stream.write("\n")
+        realm_path.chmod(0o444)
+        return True
+
     def enable_s3(self, compose_override=None):
         """Switch payload storage to the S3 backend with the full production gate.
 
@@ -898,17 +977,6 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
         sso_mode = self.values.get("SFSS_AUTH_BACKEND") == "oidc"
         if self.values.get("SFSS_STORAGE_BACKEND") == "s3" and not self.values.get("S3_IMAGE_SOURCE", "").strip():
             raise ValueError("set S3_IMAGE_SOURCE in the answers and run lock-s3 before enabling S3 storage")
-        redirect_uris = []
-        if sso_mode:
-            redirect_uris = [u.strip() for u in
-                             self.values.get("SFSS_SSO_REDIRECT_URIS", "").replace(" ", ",").split(",") if u.strip()]
-            if not redirect_uris:
-                raise ValueError("oidc auth requires SFSS_SSO_REDIRECT_URIS "
-                                 "(每门户的 https://<host>/v1/auth/sso/callback 清单)")
-            if not self.values.get("SFSS_SSO_ISSUER_URL", "").startswith(("http://", "https://")):
-                raise ValueError("oidc auth requires SFSS_SSO_ISSUER_URL")
-            if "SSO_IMAGE" not in json.loads(regular(self.lock_path).read_text()):
-                raise ValueError("set SSO_IMAGE_SOURCE in the answers and run lock-sso before enabling SSO login")
         if self.values.get("SFSS_STORAGE_BACKEND") != "s3":
             raise ValueError("set SFSS_STORAGE_BACKEND=s3 in the answers before enabling")
         endpoint = self.values.get("SFSS_S3_ENDPOINT_URL", "").strip()
@@ -925,6 +993,8 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
             if not name:
                 raise ValueError(f"S3 credential file answer is required: {answer}")
         pinned = json.loads(regular(self.lock_path).read_text())
+        if sso_mode:
+            self.sso_redirect_uris(pinned)
         python_image = pinned.get("PYTHON_IMAGE")
         if not python_image:
             raise ValueError("base images must be locked first (lock-images/build)")
@@ -970,32 +1040,7 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
             # 把 answers 中新增的 SFSS_S3_* / SFSS_SSO_* 重新渲染进 core.env（fingerprint 只重封既有值）
             self.render(lock)
             if sso_mode:
-                # Keycloak realm：客户端密钥生成一次并写入 secrets；realm JSON 挂载给 --import-realm。
-                # 已存在的 realm 文件保持不变（运维可自行追加用户/角色后重启 keycloak）。
-                realm_path = self.config / "keycloak-realm.json"
-                # 仅以 realm 文件判断是否已初始化（secrets 目录宿主不可读，不能 stat 其内容）
-                if not realm_path.exists():
-                    client_secret = py_secrets.token_hex(32)
-                    run(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
-                         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "FOWNER",
-                         "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges:true",
-                         "--mount", f"type=bind,src={self.secrets},dst=/secrets",
-                         "-e", f"SECRET_VALUE={client_secret}", "-e", f"SECRET_NAME={secret_name}",
-                         lock["PYTHON_IMAGE"], "python", "-c",
-                         "import os;from pathlib import Path;p=Path('/secrets')/os.environ['SECRET_NAME'];"
-                         "fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o400);"
-                         "os.write(fd,os.environ['SECRET_VALUE'].encode()+b'\n');os.fchown(fd,10001,10001);os.close(fd)"])
-                    realm = {"realm": "sfss", "enabled": True,
-                             "sslRequired": "none",
-                             "clients": [{
-                                 "clientId": self.values.get("SFSS_SSO_CLIENT_ID", "sfss-web"),
-                                 "enabled": True, "protocol": "openid-connect",
-                                 "publicClient": False, "secret": client_secret,
-                                 "redirectUris": redirect_uris, "webOrigins": ["+"],
-                                 "directAccessGrantsEnabled": False, "standardFlowEnabled": True}],
-                             "users": []}
-                    realm_path.write_text(json.dumps(realm, indent=2) + "\n")
-                    os.chmod(realm_path, 0o444)
+                self.ensure_sso_bootstrap(lock)
             fingerprint = self.fingerprint()
             # 失败重试：每次重试前确保 clamav 运行且病毒库装载完成（PING 3 连）
             preflight = {}
