@@ -148,6 +148,39 @@ class SessionsAPITests(unittest.TestCase):
                                headers=self.gateway_headers())
         self.assertEqual(503, response.status_code)
 
+    def test_oidc_login_requires_browser_binding_and_issues_zone_session(self):
+        from fastapi.testclient import TestClient
+        from sfss.api_v2 import create_app
+        from sfss.v2_ingress import IngressConfig, header_gateway_resolver
+        from sfss.v2_oidc import BrowserOIDC
+        from test_v2_oidc import FakeKeycloak
+
+        origin = 'https://portal.example.internal'
+        oidc = BrowserOIDC(FakeKeycloak(), [origin])
+        resolver = header_gateway_resolver(IngressConfig(trusted_transport=True))
+        client = TestClient(create_app(repository=None, sessions=self.sessions,
+                                       resolve_gateway=resolver, auth_backend='oidc',
+                                       allowed_origins=[origin], browser_oidc=oidc),
+                            base_url=origin, follow_redirects=False)
+        headers = self.gateway_headers()
+        start = client.get('/v2/sessions/sso/login', headers=headers)
+        self.assertEqual(302, start.status_code)
+        state = start.headers['location'].split('=', 1)[1]
+        callback = f'{oidc.callback_path}?state={state}&code=code'
+        client.cookies.clear()
+        self.assertEqual(401, client.get(callback, headers=headers).status_code)
+        client.cookies.update(start.cookies)
+        wrong_gateway = {**headers, 'X-SFSS-Gateway-CN': 'sfss-red-gateway'}
+        self.assertEqual(401, client.get(callback, headers=wrong_gateway).status_code)
+        self.assertEqual([], self.sessions.issued)
+        response = client.get(callback, headers=headers)
+        self.assertEqual(303, response.status_code)
+        self.assertEqual('/v2/context', response.headers['location'])
+        self.assertEqual('https://id.example/realms/sfss#stable-id', self.last_subject)
+        self.assertEqual('oidc', self.sessions.issued[0]['auth_backend'])
+        self.assertEqual('sfss-green-gateway', self.sessions.issued[0]['verified_certificate_identity'])
+        self.assertEqual(401, client.get(callback, headers=headers).status_code)
+
 
 if __name__ == "__main__":
     unittest.main()

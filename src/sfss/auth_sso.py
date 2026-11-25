@@ -17,11 +17,14 @@ class SSOError(Exception):
 
 
 class OIDCClient:
+    def _read_secret(self, path):
+        return Path(path).read_text(encoding="utf-8").strip() if path else ""
+
     def __init__(self, issuer_url: str, client_id: str, client_secret_file: str,
                  timeout: float = 10.0, transport=None):
         self.issuer = issuer_url.rstrip("/")
         self.client_id = client_id
-        secret = Path(client_secret_file).read_text(encoding="utf-8").strip() if client_secret_file else ""
+        secret = self._read_secret(client_secret_file)
         if not secret:
             raise SSOError("SSO client secret must come from a controlled file")
         self.client_secret = secret
@@ -102,4 +105,3 @@ class OIDCClient:
         if not claims.get("preferred_username"):
             raise SSOError("SSO userinfo has no preferred_username claim")
         return claims
-

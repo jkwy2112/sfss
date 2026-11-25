@@ -11,12 +11,13 @@ import uuid
 
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
+from .auth_sso import SSOError
 from .pg_transfers import PART_SIZE, TransferError
 from .v2_ingress import IdentityRejected, IngressRefused
 from .zone_policy import ZoneAccessDenied
@@ -56,7 +57,8 @@ def create_app(*, repository, sessions, resolve_gateway=None, auth_backend='loca
                allowed_origins=(), upload_service=None, download_service=None,
                approval_service=None, resolve_approval_relay=None,
                identity_adapter=None, cookie_name='sfss_v2_session',
-               cookie_secure=True, cookie_samesite='lax', service_tokens=None) -> FastAPI:
+               cookie_secure=True, cookie_samesite='lax', service_tokens=None,
+               browser_oidc=None) -> FastAPI:
     """Build the human-session V2 API.
 
     登录（POST /v2/sessions）仅在装配了受信入口（resolve_gateway）与身份
@@ -70,6 +72,9 @@ def create_app(*, repository, sessions, resolve_gateway=None, auth_backend='loca
     origins = frozenset(allowed_origins)
     if '*' in origins:
         raise ValueError('wildcard origins are not allowed')
+    if browser_oidc is not None and (identity_adapter is not None or not cookie_secure
+                                     or auth_backend != 'oidc' or resolve_gateway is None):
+        raise ValueError('OIDC requires trusted ingress, a secure cookie and no password adapter')
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     def error_response(request, status, code, message):
@@ -266,6 +271,53 @@ def create_app(*, repository, sessions, resolve_gateway=None, auth_backend='loca
                             samesite=cookie_samesite, path='/')
         return response
 
+    if browser_oidc is not None:
+        def oidc_context(request):
+            gateway = resolve_gateway(request)
+            hosts = request.headers.getlist('host')
+            if not gateway or len(hosts) != 1:
+                raise APIError(403, 'access_denied', 'Trusted ingress required')
+            try:
+                return gateway, browser_oidc.redirect_uri(hosts[0])
+            except (KeyError, ValueError):
+                raise APIError(403, 'access_denied', 'Portal not configured') from None
+
+        @app.get('/v2/sessions/sso/login')
+        def oidc_login(request: Request):
+            gateway, redirect_uri = oidc_context(request)
+            try:
+                location, binding = browser_oidc.start(gateway, redirect_uri)
+            except (SSOError, OSError, ValueError, TypeError):
+                raise APIError(503, 'identity_adapter_unavailable', 'Identity adapter unavailable') from None
+            response = RedirectResponse(location, status_code=302, headers={'Referrer-Policy': 'no-referrer'})
+            response.set_cookie(browser_oidc.cookie_name, binding, secure=True, httponly=True,
+                                samesite='lax', path='/', max_age=browser_oidc.ttl)
+            return response
+
+        @app.get(browser_oidc.callback_path)
+        def oidc_callback(request: Request):
+            gateway, redirect_uri = oidc_context(request)
+            query = request.query_params
+            if ('error' in query or len(query.getlist('state')) != 1
+                    or len(query.getlist('code')) != 1 or len(query['code']) > 4096):
+                raise APIError(401, 'authentication_failed', 'Authentication required')
+            try:
+                subject, display = browser_oidc.finish(
+                    gateway, redirect_uri, query['state'], request.cookies.get(browser_oidc.cookie_name),
+                    query['code'])
+            except (SSOError, OSError, ValueError, TypeError):
+                raise APIError(401, 'authentication_failed', 'Authentication required') from None
+            principal_id = sessions.ensure_human_principal(external_subject=subject, display_name=display)
+            token = sessions.issue_authenticated_human(principal_id=principal_id,
+                                                      verified_certificate_identity=gateway,
+                                                      auth_backend=auth_backend)
+            response = RedirectResponse('/v2/context', status_code=303,
+                                        headers={'Referrer-Policy': 'no-referrer'})
+            response.set_cookie(cookie_name, token, secure=True, httponly=True,
+                                samesite=cookie_samesite, path='/')
+            response.delete_cookie(browser_oidc.cookie_name, path='/', secure=True, httponly=True, samesite='lax')
+            return response
+
     @app.delete('/v2/sessions')
     async def logout(request: Request, auth=Depends(authenticate)):
         principal, identity = auth
@@ -277,7 +329,8 @@ def create_app(*, repository, sessions, resolve_gateway=None, auth_backend='loca
 
         await run_in_threadpool(revoke)
         response = JSONResponse({'status': 'revoked'})
-        response.delete_cookie(cookie_name, path='/')
+        response.delete_cookie(cookie_name, path='/', secure=cookie_secure,
+                               httponly=True, samesite=cookie_samesite)
         return response
 
     @app.get('/v2/context')

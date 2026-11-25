@@ -1,11 +1,7 @@
 # V2 多区域 API 生产入口（P4 第一增量）
 
-> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
-
-> V2 目前只剩本地开发口令表这一种身份适配器，生产入口校验会拒绝它；接入 Keycloak 的 OIDC 适配器尚未实现，在此之前 V2 不能以生产模式启动。
-
-状态：入口适配层、登录会话与启动器已实现并通过注入式测试；**真实 mTLS、LDAP 与
-PostgreSQL 的目标环境验收仍未执行**（见文末清单）。契约依据：
+状态：生产入口只接受 Keycloak OIDC；本地口令仅供开发。**真实 mTLS、企业 Keycloak 与
+PostgreSQL 的目标环境联合验收仍未执行**（见文末清单）。契约依据：
 [MULTI_ZONE_INGRESS_CONTRACT.md](MULTI_ZONE_INGRESS_CONTRACT.md)、
 [MULTI_ZONE_API_CONTRACT.md](MULTI_ZONE_API_CONTRACT.md)。
 
@@ -16,9 +12,9 @@ PostgreSQL 的目标环境验收仍未执行**（见文末清单）。契约依�
   → 权限保护的 Unix socket(/run/sfss-v2/*.sock, 0600)
   → sfss-v2-api（uvicorn，仅 Unix socket）
   → v2_ingress 校验受信头 + X-Forwarded-Proto=https（失败关闭）
-  → 身份适配器验证口令（LDAP 绑定/本地开发表）→ ensure_human_principal
+  → Keycloak 授权码 + PKCE S256 → UserInfo issuer/sub → ensure_human_principal
   → PostgresSessions.issue_authenticated_human（区域绑定会话）
-  → HttpOnly Cookie（sfss_v2_session，Secure/SameSite/Path=/）
+  → HttpOnly Cookie（__Host-sfss_v2_session，Secure/SameSite/Path=/）
 ```
 
 - `X-SFSS-Gateway-CN` 由 blue 的 `proxy_set_header` **恒覆盖**（见
@@ -30,8 +26,9 @@ PostgreSQL 的目标环境验收仍未执行**（见文末清单）。契约依�
 
 | 组件 | 说明 |
 |---|---|
-| `src/sfss/v2_ingress.py` | 受信 CN 头解析（失败关闭）、启动前置校验、LDAP/本地身份适配器 |
-| `src/sfss/api_v2.py` | 新增 `POST /v2/sessions`（登录→Cookie）与 `DELETE /v2/sessions`（登出，Cookie 变更需 Origin+CSRF） |
+| `src/sfss/v2_ingress.py` | 受信 CN 头解析（失败关闭）、启动前置校验、本地开发身份适配器 |
+| `src/sfss/v2_oidc.py` | HTTPS discovery、短时一次性 state、同浏览器/同网关绑定 |
+| `src/sfss/api_v2.py` | `GET /v2/sessions/sso/login`（生产登录）、`POST /v2/sessions`（仅开发口令）、`DELETE /v2/sessions`（登出需 Origin+CSRF） |
 | `src/sfss/pg_sessions.py` | 新增 `ensure_human_principal`：按 (human, external_subject) 查找或 JIT 供给；停用主体拒绝登录 |
 | `src/sfss/v2_server.py` | 启动器 `sfss-v2-api`：仅 Unix socket（生产强制 `/run/sfss-v2/*.sock`）、umask 0077、开发回环 TCP 需显式 |
 | `deploy/nginx/blue-v2.conf.example` | blue→V2 接入示例（CN 提取、恒覆盖、登录限速） |
@@ -47,13 +44,13 @@ pip install '.[v2]'
 psql "$SFSS_V2_DATABASE_URL" -f deploy/postgresql/001_multi_zone.sql   # 首次
 # ... 002/003/004 按序
 
-# 3) 配置（示例；LDAP 为生产形态，local 仅评估）
+# 3) 配置生产 OIDC
 export SFSS_ENVIRONMENT=production
 export SFSS_V2_DATABASE_URL=postgresql://sfss_v2@.../sfss_v2
-export SFSS_V2_AUTH_BACKEND=ldap
-export SFSS_V2_LDAP_URI=ldaps://directory.example.internal
-export SFSS_V2_LDAP_USER_TEMPLATE='cn={username},ou=people,dc=example,dc=internal'
-export SFSS_V2_LDAP_CA_FILE=/etc/sfss/pki/ldap-ca.pem
+export SFSS_V2_AUTH_BACKEND=oidc
+export SFSS_V2_SSO_ISSUER_URL=https://sso.example.internal/realms/sfss
+export SFSS_V2_SSO_CLIENT_ID=sfss-v2
+export SFSS_V2_SSO_CLIENT_SECRET_FILE=/etc/sfss/secrets/v2-oidc
 export SFSS_V2_ALLOWED_ORIGINS=https://portal.example.internal
 
 # 4) 启动（systemd 单元需 ProtectSystem=strict、RuntimeDirectory=sfss-v2）
@@ -66,6 +63,13 @@ export SFSS_V2_SCANNER_MODULE=site_scanners          # 生产禁用 mock
 sfss-v2-scan-worker --interval 5 &
 sfss-v2-release-worker --interval 5 &
 ```
+
+Keycloak 使用独立的机密客户端，开启 Standard Flow 和 PKCE S256，关闭 Direct Access Grants。
+为每个门户 origin 登记精确的 `/v2/sessions/sso/callback`，不使用通配符。客户端密钥置于
+绝对路径的私有文件（0400/0600，至少 32 个字符）。浏览器和 API 都须信任 issuer 的证书链。
+区域网关须保留原始门户 Host，并且各级网关的 callback 日志不得记录查询串。
+回调成功跳转 `/v2/context`。待处理登录存于单一 API 进程，重启后须重新登录。
+主体按 `issuer#sub` 匹配，不按可改名的用户名匹配；既有开发主体不会自动合并，请显式审查权限迁移。
 
 服务令牌（Agent 自动化）：`pg_service_tokens.ServiceTokens.issue/revoke` 签发与撤销
 （绑定服务主体 + 区域；通道/动作作用域实时取自 channel_grant），API 侧 Bearer 优先按
@@ -86,7 +90,7 @@ channel_grant 实时收窄）、`tests/test_v2_workers.py`（扫描适配器装�
    作用域实时取自 channel_grant，令牌区域绑定受信网关）；
 2. ~~Worker 编排入口~~ ✅ 已实施（`sfss-v2-scan-worker` / `sfss-v2-release-worker`，
    生产强制受信扫描适配器模块、mock 仅限开发）；
-3. 真实 mTLS / 企业 LDAP / 目标环境 PostgreSQL-HA 的上线验收（下表）；
+3. 真实 mTLS / 企业 Keycloak / 目标环境 PostgreSQL-HA 的上线验收（下表）；
 4. 服务令牌的签发/撤销管理 HTTP 入口（当前为仓储接口，管理面需独立评审）。
 
 ## 上线验收清单（目标环境取证）
@@ -95,7 +99,7 @@ channel_grant 实时收窄）、`tests/test_v2_workers.py`（扫描适配器装�
 - [ ] `X-SFSS-Gateway-CN` 客户端直发被 blue 覆盖（抓包验证）
 - [ ] 绕过 blue 直连 `/run/sfss-v2/api.sock` 仅限服务用户（socket 0600）
 - [ ] 生产启动拒绝 TCP 监听与 `/run/sfss-v2` 之外的 socket 路径
-- [ ] 真实 LDAPS 登录：正确口令获 Cookie、错误口令统一 401、停用账号拒绝
+- [ ] 通过 Keycloak 验证正确账号发放 Cookie、错误口令或停用账号不发放 Cookie
 - [ ] Cookie 会话跨网关重放被拒（会话绑定签发网关）
 - [ ] 登录限速生效（blue 5r/m）
 - [ ] 迁移后 schema 版本一致；审计事件记录 principal.provision / human_session.issue

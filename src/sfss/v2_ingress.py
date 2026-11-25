@@ -11,8 +11,7 @@
   恒覆盖客户端同名头）；本模块不解析、不信任任何浏览器自报区域头。
 - 生产启动前置条件由 validate_ingress 强制：仅 Unix socket、期望路径、
   接入层必须声明 X-Forwarded-Proto=https。
-- 身份适配器（本地开发；Keycloak/OIDC 适配器待实现）在验证口令并映射 external_subject 之后才
-  允许调用 sessions.issue_authenticated_human；绝不接受浏览器自报主体。
+- 生产身份来自 Keycloak OIDC；本地口令表仅供开发。只在验证身份并映射 external_subject 后签发会话。
 """
 from __future__ import annotations
 

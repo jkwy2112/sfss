@@ -48,8 +48,19 @@ server {
 
     # 登录限速：防口令爆破（与 v1 网关同策略）
     location = /v2/sessions {
-        limit_except POST { deny all; }
+        limit_except POST DELETE { deny all; }
         limit_req zone=sfss_v2_login burst=5 nodelay;
+        include /etc/nginx/v2-proxy.inc;
+    }
+
+    location = /v2/sessions/sso/login {
+        limit_except GET { deny all; }
+        limit_req zone=sfss_v2_login burst=5 nodelay;
+        include /etc/nginx/v2-proxy.inc;
+    }
+    location = /v2/sessions/sso/callback {
+        limit_except GET { deny all; }
+        access_log off;
         include /etc/nginx/v2-proxy.inc;
     }
 

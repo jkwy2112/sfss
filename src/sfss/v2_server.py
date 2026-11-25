@@ -4,7 +4,7 @@
 装配链（docs/V2_INGRESS.md）：
     psycopg(DATABASE_URL, 迁移已离线应用)
       → PostgresSessions / pg_transfers.Repository
-      → api_v2.create_app(resolve_gateway=受信CN头, identity_adapter=本地；OIDC/Keycloak 适配器待实现)
+      → api_v2.create_app(resolve_gateway=受信CN头, OIDC/Keycloak 或本地开发身份)
       → uvicorn 仅 Unix socket（生产禁止 TCP）
 
 启动失败关闭：生产要求 SFSS_ENVIRONMENT=production 时必须 --unix-socket
@@ -24,12 +24,9 @@ from .v2_ingress import (IDENTITY_HEADER, IngressConfig, IngressRefused,
 
 
 def build_identity_adapter():
-    # 目前只有本地口令表（开发评估用）；生产入口校验会拒绝它。企业身份应由 Keycloak
-    # 提供，而 V2 的 OIDC 适配器尚未实现——在此之前 V2 无法以生产模式启动。
     backend = os.getenv("SFSS_V2_AUTH_BACKEND", "local").lower().strip()
     if backend != "local":
-        raise IngressRefused("SFSS_V2_AUTH_BACKEND must be local "
-                             "(the Keycloak/OIDC identity adapter is not implemented yet)")
+        raise IngressRefused("local identity adapter requires SFSS_V2_AUTH_BACKEND=local")
     credentials = {}
     raw = os.getenv("SFSS_V2_LOCAL_CREDENTIALS", "")
     for pair in raw.split(","):
@@ -43,6 +40,25 @@ def build_identity_adapter():
 
 
 def build_app(database_url: str, environment: str, cookie_secure: bool):
+    backend = os.getenv("SFSS_V2_AUTH_BACKEND", "local").lower().strip()
+    if backend not in {"local", "oidc"} or (environment == "production" and backend != "oidc"):
+        raise IngressRefused("production V2 requires SFSS_V2_AUTH_BACKEND=oidc")
+    origins = tuple(value.strip() for value in os.getenv("SFSS_V2_ALLOWED_ORIGINS", "").split(",")
+                    if value.strip())
+    browser_oidc = None
+    if backend == "oidc":
+        from .auth_sso import SSOError
+        from .v2_oidc import BrowserOIDC, KeycloakClient
+        issuer, client_id, secret_file = (os.getenv("SFSS_V2_SSO_" + suffix, "").strip()
+                                         for suffix in ("ISSUER_URL", "CLIENT_ID", "CLIENT_SECRET_FILE"))
+        try:
+            if not all((issuer, client_id, secret_file, cookie_secure)):
+                raise ValueError("incomplete OIDC settings")
+            browser_oidc = BrowserOIDC(KeycloakClient(issuer, client_id, secret_file), origins)
+        except (OSError, ValueError, SSOError):
+            raise IngressRefused("OIDC requires an HTTPS issuer and portal origins, a client ID, "
+                                 "and a private client-secret file on secure ingress") from None
+
     try:
         import psycopg  # 延迟导入：核心运行时不依赖 V2 驱动
     except ImportError as exc:
@@ -68,11 +84,11 @@ def build_app(database_url: str, environment: str, cookie_secure: bool):
                                                      trusted_transport=True))
     return create_app(repository=repository, sessions=sessions,
                       resolve_gateway=resolver,
-                      auth_backend="local",
-                      allowed_origins=tuple(
-                          value.strip() for value in os.getenv("SFSS_V2_ALLOWED_ORIGINS", "").split(",")
-                          if value.strip()),
-                      identity_adapter=build_identity_adapter(),
+                      auth_backend=backend,
+                      allowed_origins=origins,
+                      identity_adapter=build_identity_adapter() if backend == "local" else None,
+                      browser_oidc=browser_oidc,
+                      cookie_name="__Host-sfss_v2_session" if backend == "oidc" else "sfss_v2_session",
                       cookie_secure=cookie_secure,
                       service_tokens=service_tokens)
 
