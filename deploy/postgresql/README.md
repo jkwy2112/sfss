@@ -78,7 +78,7 @@ production mTLS ingress. See `docs/MULTI_ZONE_INGRESS_CONTRACT.md`.
 The isolated Python 3.12 ASGI dependencies are pinned in
 `requirements-v2-dev.txt`, including `pgserver==0.1.4` for isolated real
 PostgreSQL tests. These are development dependencies, not additions to the
-existing Python >=3.9 core baseline.
+existing Python >=3.12 core baseline.
 
 ## File upload adapter
 
