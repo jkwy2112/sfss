@@ -18,6 +18,7 @@ proxy_buffering off;
 proxy_read_timeout 300s;
 proxy_send_timeout 300s;
 proxy_set_header Host blue-in-sfss.internal;
+proxy_set_header X-Forwarded-Host $server_name:$server_port;
 proxy_set_header X-SFSS-Zone "";
 proxy_set_header X-Forwarded-For $remote_addr;
 proxy_set_header X-Forwarded-Proto https;

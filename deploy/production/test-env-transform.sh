@@ -4,8 +4,6 @@
 # survives. SFSS_EXPECTED_CONFIG_SHA256 is intentionally left as a placeholder
 # until initialize/config-fingerprint runs, so it is excluded here.
 set -euo pipefail
-echo "错误: LDAP 认证已移除（登录统一经 Keycloak SSO）。本脚本仍按 LDAPS 引导部署，已失效；待改造为 SSO 引导后方可使用。" >&2
-exit 1
 cd "$(dirname "$0")/../.."
 
 OUT=$(mktemp)
@@ -18,13 +16,12 @@ base_transform() { # $1 mode  $2 yara(0/1)
     sed \
         -e "s#^SFSS_RELEASE_ID=.*#SFSS_RELEASE_ID=rel-2026.08.22-01#" \
         -e "s#^SFSS_EXPECTED_PYTHON_VERSION=.*#SFSS_EXPECTED_PYTHON_VERSION=3.12.3#" \
-        -e "s#^SFSS_LDAP_URI=.*#SFSS_LDAP_URI=ldaps://ad.corp.example:636#" \
-        -e "s#^SFSS_LDAP_BASE_DN=.*#SFSS_LDAP_BASE_DN=dc=corp,dc=example#" \
-        -e "s#^SFSS_LDAP_USER_TEMPLATE=.*#SFSS_LDAP_USER_TEMPLATE=userPrincipalName={username},{base_dn}#" \
+        -e "s#^SFSS_SSO_ISSUER_URL=.*#SFSS_SSO_ISSUER_URL=https://sso.corp.example/realms/sfss#" \
+        -e "s#^SFSS_SSO_CLIENT_ID=.*#SFSS_SSO_CLIENT_ID=sfss-$mode#" \
+        -e "s#^SFSS_SSO_REDIRECT_URIS=.*#SFSS_SSO_REDIRECT_URIS=https://green-$mode.corp.example/v1/auth/sso/callback,https://red-$mode.corp.example/v1/auth/sso/callback#" \
+        -e "s#^SFSS_SSO_CLIENT_SECRET_FILE=.*#SFSS_SSO_CLIENT_SECRET_FILE=/etc/sfss/secrets/sso-client-secret-$mode#" \
         -e "s#^SFSS_BOOTSTRAP_ADMINS=.*#SFSS_BOOTSTRAP_ADMINS=ops-admin@corp.example#" \
         -e "s#^SFSS_ADMIN_SOURCE_CIDRS=.*#SFSS_ADMIN_SOURCE_CIDRS=10.20.10.0/24#" \
-        -e "s#^SFSS_LDAP_CA_FILE=.*#SFSS_LDAP_CA_FILE=/etc/sfss/pki/ldap-ca.pem#" \
-        -e "s#^SFSS_LDAP_CA_SHA256=.*#SFSS_LDAP_CA_SHA256=cafe01cafe01cafe01cafe01cafe01cafe01cafe01cafe01cafe01cafe01cafe01cafe01#" \
         -e "s#^SFSS_MANIFEST_HMAC_KEY_FILE=.*#SFSS_MANIFEST_HMAC_KEY_FILE=/etc/sfss/secrets/manifest-hmac#" \
         -e "s#^SFSS_SCANNERS=.*#SFSS_SCANNERS=$SCANNERS#" \
         -e "s#^SFSS_YARA_RULES=.*#SFSS_YARA_RULES=/etc/sfss/rules/production.yar#" \
@@ -66,6 +63,14 @@ for mode in inbound outbound; do
     for yara in 0 1; do
         base_transform "$mode" "$yara"
         [[ "$mode" == outbound ]] && approval_rewrite
+        grep -qx 'SFSS_AUTH_BACKEND=oidc' "$OUT"
+        grep -qx 'SFSS_SSO_ISSUER_URL=https://sso.corp.example/realms/sfss' "$OUT"
+        grep -qx "SFSS_SSO_CLIENT_ID=sfss-$mode" "$OUT"
+        grep -qx "SFSS_SSO_CLIENT_SECRET_FILE=/etc/sfss/secrets/sso-client-secret-$mode" "$OUT"
+        if grep -qE '^SFSS_LDAP_|^SFSS_SSO_ALLOW_INSECURE_ENDPOINT=true' "$OUT"; then
+            echo "FAIL: unexpected legacy or plaintext auth settings"
+            exit 1
+        fi
         if grep -v 'SFSS_EXPECTED_CONFIG_SHA256=' "$OUT" | grep -qE 'REPLACE_WITH|CHANGE-ME'; then
             echo "FAIL: mode=$mode yara=$yara 残留占位符:"
             grep -nE 'REPLACE_WITH|CHANGE-ME' "$OUT"

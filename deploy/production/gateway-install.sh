@@ -18,7 +18,7 @@ usage() { sed -n '2,11p' "$0"; exit 1; }
 [[ "$ZONE" == green || "$ZONE" == red || "$ZONE" == admin ]] || usage
 [[ -n "$BLUE_IP" ]] || usage
 [[ "$SYS" == inbound || "$SYS" == outbound ]] || usage
-[[ -n "$DOMAIN" ]] || usage
+[[ "$DOMAIN" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || usage
 shift 4 2>/dev/null || true
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -74,11 +74,11 @@ proxy_ssl_crl $BLUE_CRL;
 proxy_ssl_verify on;
 proxy_ssl_verify_depth 2;
 proxy_http_version 1.1;
-proxy_request_buffering off;
 proxy_buffering off;
 proxy_read_timeout 3600s;
 proxy_send_timeout 3600s;
 proxy_set_header Host $BLUE_HOST;
+proxy_set_header X-Forwarded-Host $DOMAIN;
 proxy_set_header X-SFSS-Zone $ZONE_HEADER;
 proxy_set_header X-Forwarded-For \$remote_addr;
 proxy_set_header X-Forwarded-Proto https;
@@ -86,6 +86,7 @@ proxy_set_header X-Request-ID \$request_id;
 proxy_set_header Connection "";
 EOF
 [[ "$ZONE" == admin ]] || cat >> "$INC" <<EOF
+proxy_request_buffering off;
 limit_req zone=sfss_api burst=100 nodelay;
 EOF
 

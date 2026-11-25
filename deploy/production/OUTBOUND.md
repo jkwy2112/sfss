@@ -1,6 +1,6 @@
 # SFSS 外发系统生产部署（红区上传 → 审批 → 绿区下载）
 
-> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+> 使用 [生产部署说明](README.md) 配置独立的 Keycloak OIDC 客户端，不在 SFSS 中配置 LDAP。
 
 本文是 [deploy/production/README.md](README.md) 的外发系统（System 2）专项补充，覆盖完整数据流：
 
@@ -95,7 +95,7 @@ env 中写入全部 `SFSS_APPROVAL_RELAY_*` 配置。若数据库中存在 `appr
 
 ## 6. 与入站系统并行运行的检查单
 
-- 两台蓝区主机的数据目录/秘密/证书/LDAP 绑定完全独立（安装脚本按主机隔离，勿复用应答文件）
+- 两台蓝区主机的数据目录/秘密/证书/OIDC 客户端凭据完全独立（勿复用应答文件）
 - DNS：`blue-in` / `blue-out` 两个 SNI 名各自只指向自己的主机
 - 建议两系统网关 CA 相互独立：任一网关证书被吊销不影响另一系统
 - 监控分别采集两套 `/ready` `/metrics`（经各自管理网关 mTLS），告警规则区分审批链路指标

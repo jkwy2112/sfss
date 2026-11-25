@@ -42,17 +42,18 @@ proxy_ssl_crl /etc/sfss/tls/blue-ca.crl.pem;
 proxy_ssl_verify on;
 proxy_ssl_verify_depth 2;
 proxy_http_version 1.1;
-proxy_request_buffering off;
 proxy_buffering off;
 proxy_read_timeout 3600s;
 proxy_send_timeout 3600s;
 proxy_set_header Host $BLUE_HOST;
+proxy_set_header X-Forwarded-Host $ZONE-$SYS.example.internal;
 proxy_set_header X-SFSS-Zone $ZONE_HEADER;
 proxy_set_header X-Forwarded-For \$remote_addr;
 proxy_set_header X-Forwarded-Proto https;
 proxy_set_header X-Request-ID \$request_id;
 proxy_set_header Connection "";
 EOF
+        [[ "$ZONE" == admin ]] || echo 'proxy_request_buffering off;' >> "$WORK/sfss-${INC_TAG}-${ZONE}-proxy.inc"
         [[ "$ZONE" == admin ]] || echo "limit_req zone=sfss_api burst=100 nodelay;" >> "$WORK/sfss-${INC_TAG}-${ZONE}-proxy.inc"
 
         sed \

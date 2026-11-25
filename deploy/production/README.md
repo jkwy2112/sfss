@@ -1,6 +1,6 @@
 # SFSS 生产部署套件（两系统拆分）
 
-> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+> SFSS v1 通过 Keycloak OIDC 登录，不连接 LDAP。企业目录联邦只在 Keycloak 配置。
 
 本目录提供在实际四区网络中部署 SFSS 的脚本与操作说明。生产按 [deploy/README.md](../README.md) 的两系统拆分执行，**每台蓝区主机只运行一个单用途系统**：
 
@@ -9,7 +9,7 @@
 | 入站 inbound | 绿区上传 → 隔离 → 扫描 → 释放 → 红区下载 | `blue-in-sfss.internal` | `/srv/sfss-inbound` | `/run/sfss-inbound/sfss.sock` |
 | 外发 outbound | 红区上传 → 隔离 → 扫描 → 分类 → 审批(中继) → 绿区下载 | `blue-out-sfss.internal` | `/srv/sfss-outbound` | `/run/sfss-outbound/sfss.sock` |
 
-两系统**不得**共享：数据库、数据目录、`/etc/sfss` 秘密、HMAC 密钥、网关凭据、LDAP 绑定账号。核心在启动与运行期强制校验这一点（混用直接 fail-closed）。
+两系统**不得**共享数据库、数据目录、`/etc/sfss` 秘密、HMAC 密钥、网关凭据或 OIDC 客户端凭据。
 
 本套件包含：
 
@@ -29,9 +29,9 @@
 | admin-gw | 黄区管理网 | 443 仅管理网段 | 管理面/回调/监控（CIDR 白名单） |
 | 审批中继 | 黄区集成网 | — | 独立部署，持有 WeCom 凭据，仅对接 outbound 系统 |
 
-防火墙默认全拒，仅放行：绿/红/管理网关→蓝 8443；蓝核→AD 636(LDAPS)；蓝核→扫描端口(本机)；蓝核(outbound)→审批中继 443；连接器→管理网关回调路径。**必须实测** 绿↔红、用户↔蓝 无路由（画图不算验收）。
+防火墙默认全拒，仅放行：绿/红/管理网关→蓝 8443；用户浏览器和蓝核→Keycloak HTTPS；蓝核→扫描端口(本机)；蓝核(outbound)→审批中继 443；连接器→管理网关回调路径。**必须实测** 绿↔红、用户↔蓝 无路由（画图不算验收）。
 
-蓝区主机要求：Ubuntu 24.04（Python 3.12+）、nginx、ClamAV 1.4.5/1.5.3+（`clamd.conf.example` 仅绑定 loopback）、LDAPS 可达、8080 无监听。
+蓝区主机要求：Ubuntu 24.04（Python 3.12+）、nginx、ClamAV 1.4.5/1.5.3+（`clamd.conf.example` 仅绑定 loopback）、Keycloak HTTPS 可达且证书链受系统信任、8080 无监听。
 
 ## 2. PKI 签发与放置
 
@@ -54,9 +54,11 @@ python3 -m pip wheel --no-deps -w dist .
 sha256sum dist/sfss-*.whl   # 记入发布单
 ```
 
-传入部署机：`dist/sfss-*.whl` + `requirements-production.txt`（哈希锁定 ldap3/pyasn1）+ 本仓库 `deploy/`。按需执行 `sfss-admin release-manifest` 归档证据。
+传入部署机：`dist/sfss-*.whl`、`requirements-production.txt` 和本仓库 `deploy/`。按需执行 `sfss-admin release-manifest` 归档证据。
 
 ## 4. 蓝区部署（两台主机各执行一次，各用各的应答文件）
+
+在已有 Keycloak realm 中为 inbound、outbound 分别创建机密 OIDC 客户端。启用授权码流程和 PKCE S256，关闭 Direct Access Grants；登记每个实际门户的精确 `/v1/auth/sso/callback` URL，不使用通配符。将客户端密钥分别交付为 root 所有的 0400 或 0600 文件。`SFSS_BOOTSTRAP_ADMINS` 填受控的 Keycloak 用户名。
 
 ```sh
 # inbound 主机
@@ -100,7 +102,8 @@ cp answers.example.env /root/sfss-answers.env && vi /root/sfss-answers.env   # �
 - `nginx -t`、`systemd-analyze security sfss-<sys>.service`、监听清单（无 8080/无多余端口）
 - mTLS 负向：无证书/错 CA/被吊销证书访问蓝 8443 全部拒绝
 - 区域入口绑定：任一入口签发的会话用于另一入口返回 401
-- 真实 LDAP 登录 + 账号禁用传播测试；EICAR 拒收；YARA 测试规则命中
+- 验证真实企业账号经 Keycloak 登录、禁用后无法新登录，并单独验证 SFSS 既有会话的撤销；EICAR 拒收；YARA 测试规则命中
+- 在停机窗口以 `sfss` 用户运行 `sfss-admin init-admin --data-dir /srv/sfss-<sys>`，核对输出用户名后验证平台管理员应急口令
 - 大文件 multipart 中断续传；断电/kill -9 后隔离对象恢复或隔离
 - 防火墙绕过：绿→红、绿→蓝、红→蓝、用户→蓝 逐条实测不通
 - 备份/恢复演练（第 8 节）与审计导出校验

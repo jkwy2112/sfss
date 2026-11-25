@@ -13,10 +13,8 @@
 # 前置（缺一不可，见 deploy/CERTS.md 与 deploy/production/README.md）:
 #   /etc/sfss/tls/blue-fullchain.pem + blue-key.pem        蓝区服务端证书
 #   /etc/sfss/tls/zone-gateway-ca.pem + .crl.pem           网关 CA 与 CRL
-#   nginx、Python 3.12+、本机 clamd(127.0.0.1:3310)、LDAPS 可达
+#   nginx、Python 3.12+、本机 clamd(127.0.0.1:3310)、HTTPS Keycloak 可达
 set -euo pipefail
-echo "错误: LDAP 认证已移除（登录统一经 Keycloak SSO）。本脚本仍按 LDAPS 引导部署，已失效；待改造为 SSO 引导后方可使用。" >&2
-exit 1
 
 MODE=""
 ANSWERS=""
@@ -24,7 +22,7 @@ REPO_DIR=""
 NO_START=0
 FORCE_ENV=0
 
-usage() { sed -n '2,17p' "$0"; exit 1; }
+usage() { sed -n '2,16p' "$0"; exit 1; }
 [[ $# -ge 1 ]] || usage
 MODE="$1"; shift
 case "$MODE" in inbound|outbound) ;; *) usage ;; esac
@@ -67,13 +65,20 @@ ls "$REPO_DIR"/dist/sfss-*.whl >/dev/null 2>&1 || die \
      python3 -m pip wheel --no-deps -w dist .
   并将 wheel 与 requirements-production.txt 一并传入本机（构建机不得直连 PyPI）"
 
-for var in SFSS_RELEASE_ID SFSS_LDAP_URI SFSS_LDAP_BASE_DN SFSS_BOOTSTRAP_ADMINS \
-           SFSS_LDAP_CA_FILE SFSS_ADMIN_SOURCE_CIDRS; do
+for var in SFSS_RELEASE_ID SFSS_SSO_ISSUER_URL SFSS_SSO_CLIENT_ID SFSS_SSO_REDIRECT_URIS \
+           SFSS_SSO_CLIENT_SECRET_FILE SFSS_BOOTSTRAP_ADMINS SFSS_ADMIN_SOURCE_CIDRS; do
     val="${!var:-}"
     [[ -n "$val" && "$val" != CHANGE-ME ]] || die "应答文件缺少 $var"
 done
-[[ "$SFSS_LDAP_URI" == ldaps://* ]] || die "生产要求 SFSS_LDAP_URI 必须为 ldaps://"
-[[ -f "$SFSS_LDAP_CA_FILE" ]] || die "SFSS_LDAP_CA_FILE 不存在: $SFSS_LDAP_CA_FILE"
+[[ "$SFSS_SSO_ISSUER_URL" =~ ^https://[a-zA-Z0-9._:/-]+$ ]] || die "Keycloak issuer 必须为 HTTPS URL"
+[[ "$SFSS_SSO_CLIENT_ID" =~ ^[a-zA-Z0-9._-]+$ ]] || die "无效的 OIDC 客户端 ID"
+[[ "$SFSS_SSO_REDIRECT_URIS" =~ ^https://[a-zA-Z0-9._:/-]+(,https://[a-zA-Z0-9._:/-]+)*$ ]] ||
+    die "OIDC 回调必须为逗号分隔的 HTTPS URL（不带空格）"
+[[ "$SFSS_SSO_CLIENT_SECRET_FILE" == /* && -f "$SFSS_SSO_CLIENT_SECRET_FILE" &&
+   ! -L "$SFSS_SSO_CLIENT_SECRET_FILE" && -s "$SFSS_SSO_CLIENT_SECRET_FILE" ]] ||
+    die "OIDC 客户端密钥必须是非空的普通文件（绝对路径，禁止符号链接）"
+[[ "$(stat -c '%u:%a' "$SFSS_SSO_CLIENT_SECRET_FILE")" =~ ^0:(400|600)$ ]] ||
+    die "OIDC 客户端密钥源文件须为 root 所有、权限 0400 或 0600"
 
 # Python 3.12+（生产强制）
 PYBIN=""
@@ -88,7 +93,7 @@ PYVER_FULL="$($PYBIN -c 'import platform;print(platform.python_version())')"
 log "使用 Python: $PYBIN ($PYVER_FULL)"
 
 # nginx worker 用户（套接字组授权目标）
-NGINX_USER="$(ps -eo user,comm | awk '$2=="nginx"||$2=="nginx:" {print $1}' | grep -v '^root$' | sort -u | head -1)"
+NGINX_USER="$(ps -eo user,comm | awk '($2=="nginx"||$2=="nginx:") && $1!="root" {print $1; exit}')"
 NGINX_USER="${NGINX_USER:-$(awk '/^user /{gsub(";","");print $2}' /etc/nginx/nginx.conf 2>/dev/null | head -1)}"
 NGINX_USER="${NGINX_USER:-www-data}"
 log "nginx worker 用户: $NGINX_USER"
@@ -128,7 +133,8 @@ fi
     "$SFSS_HOME/venv/bin/pip" install -r "$REPO_DIR/requirements-production.txt"
     "$SFSS_HOME/venv/bin/pip" install --no-deps "$REPO_DIR"/dist/sfss-*.whl
 }
-chown -R "$SFSS_USER:$SFSS_USER" "$SFSS_HOME"
+# Keep executable code root-owned; the service only writes to DATA_DIR.
+chown -R root:root "$SFSS_HOME"
 
 # YARA（可选双扫描器）
 SCANNERS="clamav"
@@ -146,8 +152,14 @@ else
 fi
 
 # ---------------------------------------------------------------- 3. 信任工件与秘密
-install -m 0644 "$SFSS_LDAP_CA_FILE" "$PKI_DIR/ldap-ca.pem"
-LDAP_CA_SHA="$(sha256sum "$PKI_DIR/ldap-ca.pem" | cut -d' ' -f1)"
+OIDC_SECRET="$SECRETS_DIR/sso-client-secret-$MODE"
+if [[ -e "$OIDC_SECRET" || -L "$OIDC_SECRET" ]]; then
+    [[ -f "$OIDC_SECRET" && ! -L "$OIDC_SECRET" ]] &&
+        cmp -s "$SFSS_SSO_CLIENT_SECRET_FILE" "$OIDC_SECRET" ||
+        die "已有 OIDC 密钥与应答不符；请通过停机变更流程轮换"
+else
+    install -o "$SFSS_USER" -g "$SFSS_USER" -m 0400 "$SFSS_SSO_CLIENT_SECRET_FILE" "$OIDC_SECRET"
+fi
 
 gen_secret() { # $1 文件名
     local file="$SECRETS_DIR/$1"
@@ -159,7 +171,8 @@ gen_secret() { # $1 文件名
 gen_secret manifest-hmac
 APPROVAL_LINES=""
 if [[ "$MODE" == "outbound" ]]; then
-    for var in SFSS_APPROVAL_RELAY_URL SFSS_APPROVAL_RELAY_CA_FILE \
+    [[ "${SFSS_APPROVAL_RELAY_URL:-}" == https://* ]] || die "outbound 要求 HTTPS 审批中继 URL"
+    for var in SFSS_APPROVAL_RELAY_CA_FILE \
                SFSS_APPROVAL_RELAY_CLIENT_CERT SFSS_APPROVAL_RELAY_CLIENT_KEY; do
         val="${!var:-}"
         [[ -n "$val" ]] || die "outbound 系统应答文件缺少 $var"
@@ -168,7 +181,8 @@ if [[ "$MODE" == "outbound" ]]; then
     gen_secret approval-submit-hmac
     gen_secret approval-callback-hmac
     install -m 0644 "$SFSS_APPROVAL_RELAY_CA_FILE" "$PKI_DIR/approval-relay-ca.pem"
-    install -m 0600 "$SFSS_APPROVAL_RELAY_CLIENT_KEY" "$PKI_DIR/approval-relay-client-key.pem"
+    install -o "$SFSS_USER" -g "$SFSS_USER" -m 0600 \
+        "$SFSS_APPROVAL_RELAY_CLIENT_KEY" "$PKI_DIR/approval-relay-client-key.pem"
     install -m 0644 "$SFSS_APPROVAL_RELAY_CLIENT_CERT" "$PKI_DIR/approval-relay-client.pem"
     RELAY_CA_SHA="$(sha256sum "$PKI_DIR/approval-relay-ca.pem" | cut -d' ' -f1)"
     RELAY_CERT_SHA="$(sha256sum "$PKI_DIR/approval-relay-client.pem" | cut -d' ' -f1)"
@@ -185,18 +199,18 @@ log "信任工件与 HMAC 秘密就绪（秘密文件 0600、属主 $SFSS_USER�
 
 # ---------------------------------------------------------------- 4. 环境文件
 if [[ -f "$ENV_FILE" && $FORCE_ENV -eq 0 ]]; then
+    grep -qx 'SFSS_AUTH_BACKEND=oidc' "$ENV_FILE" || die "现有环境文件不是 OIDC 配置；请按升级流程迁移"
     log "$ENV_FILE 已存在，保留（如需重新生成加 --force-env）"
 else
     sed \
         -e "s#^SFSS_RELEASE_ID=.*#SFSS_RELEASE_ID=$SFSS_RELEASE_ID#" \
         -e "s#^SFSS_EXPECTED_PYTHON_VERSION=.*#SFSS_EXPECTED_PYTHON_VERSION=$PYVER_FULL#" \
-        -e "s#^SFSS_LDAP_URI=.*#SFSS_LDAP_URI=$SFSS_LDAP_URI#" \
-        -e "s#^SFSS_LDAP_BASE_DN=.*#SFSS_LDAP_BASE_DN=$SFSS_LDAP_BASE_DN#" \
-        -e "s#^SFSS_LDAP_USER_TEMPLATE=.*#SFSS_LDAP_USER_TEMPLATE=$SFSS_LDAP_USER_TEMPLATE#" \
+        -e "s#^SFSS_SSO_ISSUER_URL=.*#SFSS_SSO_ISSUER_URL=$SFSS_SSO_ISSUER_URL#" \
+        -e "s#^SFSS_SSO_CLIENT_ID=.*#SFSS_SSO_CLIENT_ID=$SFSS_SSO_CLIENT_ID#" \
+        -e "s#^SFSS_SSO_REDIRECT_URIS=.*#SFSS_SSO_REDIRECT_URIS=$SFSS_SSO_REDIRECT_URIS#" \
+        -e "s#^SFSS_SSO_CLIENT_SECRET_FILE=.*#SFSS_SSO_CLIENT_SECRET_FILE=$SECRETS_DIR/sso-client-secret-$MODE#" \
         -e "s#^SFSS_BOOTSTRAP_ADMINS=.*#SFSS_BOOTSTRAP_ADMINS=$SFSS_BOOTSTRAP_ADMINS#" \
         -e "s#^SFSS_ADMIN_SOURCE_CIDRS=.*#SFSS_ADMIN_SOURCE_CIDRS=$SFSS_ADMIN_SOURCE_CIDRS#" \
-        -e "s#^SFSS_LDAP_CA_FILE=.*#SFSS_LDAP_CA_FILE=$PKI_DIR/ldap-ca.pem#" \
-        -e "s#^SFSS_LDAP_CA_SHA256=.*#SFSS_LDAP_CA_SHA256=$LDAP_CA_SHA#" \
         -e "s#^SFSS_MANIFEST_HMAC_KEY_FILE=.*#SFSS_MANIFEST_HMAC_KEY_FILE=$SECRETS_DIR/manifest-hmac#" \
         -e "s#^SFSS_SCANNERS=.*#SFSS_SCANNERS=$SCANNERS#" \
         -e "s#^SFSS_YARA_RULES=.*#SFSS_YARA_RULES=$RULES_DIR/production.yar#" \
@@ -293,7 +307,7 @@ log "部署完成: $UNIT 运行中；蓝核 $BLUE_HOST:8443 仅接受网关 mTLS
 cat <<EOF
 
 后续必做（见 deploy/production/README.md 第 7-9 节）:
-  1. 用真实 LDAP 账号做一次受控登录验证（预检只验证 TLS 握手，不验证口令）
+  1. 通过 Keycloak 验证企业账号登录；单独配置并验证平台管理员本地应急口令。
   2. 在对应绿/红/管理网关 VM 上运行 gateway-install.sh
   3. 执行验收测试（区域入口绑定、EICAR、防火墙绕过、备份演练）
 EOF

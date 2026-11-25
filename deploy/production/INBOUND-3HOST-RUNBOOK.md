@@ -1,6 +1,6 @@
 # SFSS 入站系统生产部署手册（三主机拓扑 · 方案B）
 
-> **注意（schema v13）**：LDAP 认证与 LDAP 目录同步已从 SFSS 移除，登录统一经 Keycloak SSO（`SFSS_AUTH_BACKEND=oidc`）。本文中涉及 LDAPS/LDAP 的配置步骤已失效，待按 SSO 改写；历史记录部分保持原样。
+> SFSS 登录经 Keycloak OIDC；企业目录联邦在 Keycloak 内配置，蓝核不直接访问 AD。
 
 > 适用范围：**入站系统（System 1）**——绿区上传 → 蓝区隔离/扫描 → 红区只读下载。
 > 拓扑：**三主机精简部署**（green-gw / red-gw / blue-in，管理面合并到蓝区主机 9443）。
@@ -33,7 +33,7 @@
 ### 0.3 数据与秘密
 
 蓝区主机只运行 inbound 单用途系统，数据目录 `/srv/sfss-inbound`，套接字 `/run/sfss-inbound/sfss.sock`。
-若将来部署外发系统，两系统**不得**共享数据库、数据目录、`/etc/sfss` 秘密、HMAC 密钥、网关凭据、LDAP 绑定账号。
+若将来部署外发系统，两系统**不得**共享数据库、数据目录、`/etc/sfss` 秘密、HMAC 密钥、网关凭据或 OIDC 客户端凭据。
 
 ### 0.4 架构定位（重要）
 
@@ -49,9 +49,9 @@ SFSS 核心为 stdlib `http.server` + SQLite 单节点设计，本手册适用�
 | red-gw IP / 域名 | `10.10.20.10` / `red-in.example.com` | ___ |
 | 管理面域名（解析到蓝区主机） | `admin-in.example.com` | ___ |
 | 管理网段 | `10.20.10.0/24` | ___ |
-| AD LDAPS 端点 / Base DN | `ldaps://ad.example.internal:636` / `dc=example,dc=internal` | ___ |
-| LDAP 绑定模板 | `userPrincipalName={username},{base_dn}` | ___ |
-| 引导管理员（LDAP 身份，逗号分隔） | `wei.wang` | ___ |
+| Keycloak HTTPS issuer | `https://sso.example.internal/realms/sfss` | ___ |
+| 机密客户端 ID / 密钥文件 | `sfss-inbound` / `/root/secrets/sfss-inbound-oidc` | ___ |
+| 引导管理员（Keycloak 用户名，逗号分隔） | `wei.wang` | ___ |
 | 发布标识（变更管理分配） | `REL-2026-08-28-01` | ___ |
 | YARA 规则包路径（可选） | `/root/rules/production.yar` | ___ |
 
@@ -68,8 +68,7 @@ python3 -m pip wheel --no-deps -w dist .
 sha256sum dist/sfss-*.whl requirements-production.txt | tee release-sha256.txt
 ```
 
-按需执行 `sfss-admin release-manifest` 归档证据；附 SBOM 与 SCA 漏洞扫描报告
-（ldap3 2.9.1 较老，每次发布复审）。
+按需执行 `sfss-admin release-manifest` 归档证据；附 SBOM 与 SCA 漏洞扫描报告。
 
 制品分发：
 
@@ -127,7 +126,7 @@ apt install yara          # 并准备规则包，见参数表
 
 # 自检
 ss -tlnp                  # 确认无 8080 监听
-openssl s_client -connect ad.example.internal:636 -showcerts </dev/null   # LDAPS 握手实测
+curl --fail --silent --show-error https://sso.example.internal/realms/sfss/.well-known/openid-configuration
 ```
 
 离线环境必须制度化 ClamAV 病毒库更新（内部 mirror 或审批的离线库导入），
@@ -146,6 +145,8 @@ openssl s_client -connect ad.example.internal:636 -showcerts </dev/null   # LDAP
 
 ### 4.2 填应答文件并执行安装
 
+按 [生产部署说明](README.md) 在 Keycloak 登记机密客户端。绿、红、管理三个真实门户的 `/v1/auth/sso/callback` 均需精确登记；不能替换成 `sfss.cddk.cn` 的跳转入口地址。管理 vhost 如保留 `9443`，其回调地址也须包含 `:9443`。
+
 ```sh
 cp deploy/production/answers.example.env /root/sfss-answers.env
 vi /root/sfss-answers.env    # 按参数表填写；不启用 YARA 则删除该项；不要填 outbound 专属四项
@@ -155,7 +156,7 @@ cd <仓库目录>   # 必须含 dist/sfss-*.whl 与 requirements-production.txt
 ./deploy/production/blue-install.sh inbound --answers /root/sfss-answers.env
 ```
 
-脚本自动完成：账号/0700 数据目录 → venv（先装锁定依赖后装 wheel）→ LDAP CA 落位
+脚本自动完成：账号/0700 数据目录 → venv（先装锁定依赖后装 wheel）→ 导入受控 OIDC 客户端密钥
 → 生成 0600 manifest-hmac → 生成 `/etc/sfss/sfss-inbound.env` → systemd 单元
 → nginx 8443 → `initialize` → 指纹回填 `SFSS_EXPECTED_CONFIG_SHA256`
 → `preflight` → 启动自检（套接字存在、8443 监听、8080 无监听）。
@@ -213,7 +214,7 @@ ss -tln | grep 9443
 | ✓ | green-gw → 蓝区IP:8443 |
 | ✓ | red-gw → 蓝区IP:8443 |
 | ✓ | 管理网段 → 蓝区IP:9443 |
-| ✓ | 蓝区IP → AD:636 |
+| ✓ | 蓝区IP及门户用户浏览器 → Keycloak:443 |
 | ✓ | 绿区终端 → green-gw:443 |
 | ✓ | 红区侧终端 → red-gw:443 |
 
@@ -228,10 +229,10 @@ ss -tln | grep 9443
 ## 7. 业务开通
 
 1. 管理网终端浏览器打开 `https://admin-in.example.com:9443/admin`，
-   用引导管理员 LDAP 账号真实登录。
-   **预检只验证 LDAPS TLS 握手不验证口令，真实 bind 登录必须人工完成一次。**
+   用引导管理员账号经 Keycloak 登录，并另行验证本地应急口令。
+   **预检不代替浏览器授权码登录验收。**
 2. 绿区登录 `https://green-in.example.com/green`、红区登录
-   `https://red-in.example.com/red` 各验证一个普通 LDAP 用户。
+   `https://red-in.example.com/red` 用同一个普通企业账号验证登录。
 3. 自动化摆渡（可选）：管理台为 green 发送方（`green`/`inbound_upload`）与
    red 接收方（`red`/`inbound_download`）创建服务身份并签发最窄 token（≤30天）；
    Agent 端配置 `SFSS_AGENT_PRODUCTION=true`、`SFSS_AGENT_TOKEN_FILE`（0600）、CA/客户端证书。
@@ -242,7 +243,7 @@ ss -tln | grep 9443
 - [ ] 三台 `nginx -t`；`systemd-analyze security sfss-inbound.service`；监听清单无多余端口
 - [ ] mTLS 负向：无证书 / 错 CA 签发证书 / 已吊销证书 → 蓝 8443 全部拒绝
 - [ ] 会话跨入口绑定：任一入口签发的 cookie 用于另一入口 → 401（green/red/admin 三组合都测）
-- [ ] 真实 LDAP 登录 + AD 禁用账号传播测试
+- [ ] Keycloak 企业账号登录；AD 禁用同步后无法新登录；既有 SFSS 会话可撤销
 - [ ] EICAR 上传 → 拒收/隔离；YARA 测试规则命中（如启用）
 - [ ] 大文件 multipart 断点续传（中途断开再 complete）
 - [ ] `kill -9` sfss 核心后隔离对象恢复或保持隔离（fail-closed）
