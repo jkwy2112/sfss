@@ -1,0 +1,240 @@
+# SFSS V1 入站生产部署：从裸机到部署完成
+
+本手册覆盖一台裸机从零到**可用的入站系统**（绿区上传 → 隔离扫描 → 放行 → 红区下载）的完整过程。
+每个阶段一条命令，每个参数在 `answers.production.env.example` 里都有功能说明。
+
+## 适用范围
+
+| 本流程交付 | 不在本流程内 |
+|---|---|
+| 入站传输、管理台、统一入口、对象存储、病毒扫描 | 外发方向、高可用、版本升级自动化 |
+| 对接独立部署的身份服务（Keycloak，标准 OIDC） | 身份服务本身（见 [keycloak-standalone](../keycloak-standalone/README.md)） |
+| 证书申请材料、证书校验与安装、证书更换 | 在 AD CS 上审批；主机防火墙规则；DNS 记录 |
+| 只读体检、部署后验证、停机备份与恢复演练 | 监控告警系统、渗透测试、各方签字 |
+
+交付的是**生产候选版本**：目标环境的最终验收仍按 [PRODUCTION_ACCEPTANCE.md](../../docs/PRODUCTION_ACCEPTANCE.md) 执行。
+
+## 全流程一览
+
+| 步骤 | 命令 | 做什么 | 产出 |
+|---|---|---|---|
+| 0 | （手工） | 准备主机、域名、防火墙、身份源对接信息、规则文件 | 一份应答文件和几个私有文件 |
+| 1 | `check-host` | 只读体检，任何一项 FAIL 都不要往下走 | 体检报告 |
+| 2 | `bootstrap` | 安装 Docker 与 Compose，创建目录 | 可用的 Docker 与目录结构 |
+| 3 | `certs request` → AD CS → `certs import` | 生成私钥与 CSR，校验并安装签发的证书 | 四张对外证书 |
+| 4 | `pki init` | 生成内部 mTLS 证书 | 蓝区入口与网关之间的信任 |
+| 5 | `deploy` | 锁定镜像、准备、构建、初始化、预检、启动、验证 | 运行中的系统 |
+| 6 | 浏览器 + `admin-password` | 引导管理员首次登录；设置本地应急口令 | 可登录的管理员 |
+| 7 | 管理台 | 配置允许上传的来源网段 | 可以开始上传 |
+| 8 | （手工） | 目标环境验收 | 验收证据 |
+
+所有命令的调用形式相同：
+
+```bash
+cd deploy/docker-production-inbound
+./stack.sh --env /root/sfss-answers.env <命令>
+```
+
+## 第 0 步：准备
+
+### 0.1 主机与网络
+
+| 项目 | 要求 |
+|---|---|
+| 主机 | Ubuntu 24.04（参考目标）、16 GiB 内存（最低 8 GiB）、按数据量规划的磁盘、root 权限 |
+| 地址 | 一个专用的宿主机 IPv4 地址（应答文件的 `BIND_ADDRESS`） |
+| DNS | 四条记录指向该地址：`sfss.cddk.cn`（统一入口）、`public.sfss.cddk.cn`（绿区门户）、`ic.sfss.cddk.cn`（红区门户）、`admin.sfss.cddk.cn`（管理台） |
+| 入站防火墙 | 对绿区网段放行绿区门户端口；对红区网段放行红区门户端口；对**所有需要登录的网段**放行统一入口的 443；仅对管理网段放行管理台端口 |
+| 出站防火墙 | 核心容器 → 身份服务的 HTTPS 端口；更新器 → 病毒库镜像站 |
+
+四个入口的端口都在应答文件里配置。推荐统一入口用 443，三个门户用 8443/8444/8445——用户只需要记住一个域名。
+
+### 0.2 身份服务
+
+SFSS 不运行身份服务。先按 [Keycloak 部署说明](../keycloak-standalone/README.md) 把 Keycloak 部署好，
+执行它的 `sfss-client` 命令，会得到四项对接信息：
+
+| 应答文件里的参数 | 来源 |
+|---|---|
+| `SFSS_SSO_ISSUER_URL` | Keycloak 打印的 issuer |
+| `SFSS_SSO_CLIENT_ID` | Keycloak 应答文件里的 `SFSS_CLIENT_ID` |
+| `SFSS_SSO_REDIRECT_URIS` | Keycloak 应答文件里的 `SFSS_REDIRECT_URIS` |
+| `SFSS_SSO_CLIENT_SECRET_SOURCE` | Keycloak 导出的客户端密钥文件（拷到本机，权限 0600） |
+
+### 0.3 文件清单
+
+| 放在哪里 | 是什么 | 权限 |
+|---|---|---|
+| `/root/sfss-answers.env` | 应答文件：由 `answers.production.env.example` 复制并逐项填写 | 0600 |
+| `/root/sfss-provision/sso-client-secret` | 身份服务导出的客户端密钥（至少 32 位） | 0600 |
+| `/etc/sfss-inbound-production/enterprise-ca.pem` | 企业 CA 证书包：中间 CA 在前，根 CA 在后 | 0644 |
+| `/root/sfss-provision/rules/production.yar` | 经安全审查的 YARA 规则 | 0644 |
+| 整个 `deploy/` 目录 | 发布包（两个部署包共用 `deploy_common.py`） | — |
+
+### 0.4 AD CS 证书模板
+
+向 PKI 管理员确认有满足以下条件的模板（名字填在 `ADCS_SERVER_TEMPLATE`）：
+
+- 用途包含**服务器身份验证**；
+- 主体和 SAN 都允许**在请求中提供**；
+- 不需要导出私钥（私钥在本机生成，不出主机）。
+
+没有的话，请 PKI 管理员从“Web 服务器”模板复制一份并启用上述两项。缺少 SAN 的证书在导入时会被拒绝。
+
+### 0.5 镜像
+
+主机能访问镜像仓库时，`deploy` 会自动拉取并锁定。不能访问时，先在联网机器上导出四个镜像
+（Python、Nginx、ClamAV、MinIO，版本与应答文件一致），在本机 `docker load`，然后 `deploy` 加 `--offline-images`。
+
+## 第 1 步：体检
+
+```bash
+./stack.sh --env /root/sfss-answers.env check-host
+```
+
+只读，不修改任何东西。检查应答文件、操作系统、Docker、目录与磁盘、时间同步、端口占用、DNS 解析，
+以及客户端密钥文件、企业 CA 证书包、YARA 规则文件。输出里每一行标 PASS / WARN / FAIL：
+FAIL 必须解决；WARN 需要逐条确认是否可接受（例如本机不做 DNS 解析、Docker 尚未安装）。
+
+## 第 2 步：初始化主机
+
+```bash
+./stack.sh --env /root/sfss-answers.env bootstrap
+```
+
+需要 root，可重复执行。按应答文件 `DOCKER_INSTALL_MODE` 安装 Docker Engine 与 Compose 插件
+（`none` 表示组织已装好；`distro` / `docker-repo` / `offline` 见应答文件说明），然后创建状态、
+TLS 输入和工具工作目录。秘密目录不在这里创建，由部署时的 `prepare` 创建并直接交给服务账号。
+它不修改主机防火墙——结束时会把需要放行的端口打印出来。
+
+## 第 3 步：证书
+
+```bash
+./stack.sh --env /root/sfss-answers.env certs request
+```
+
+在本机为四个入口各生成一把私钥（保存在 `STACK_DIR/keystore`，不出主机）和一份 CSR，并生成：
+
+- `STACK_DIR/enrollment/outbox/submit.cmd`：在能访问 CA 的加域 Windows 主机上运行的提交脚本；
+- `STACK_DIR/enrollment/outbox/README-ADCS.md`：模板要求、提交方式、取回方式。
+
+把 CSR 交给 AD CS（运行 `submit.cmd`，或把 `.req` 文件交给 PKI 团队）。CA 要求审批时，
+按 README 里的 `certreq -retrieve` 命令取回。把签发的证书放进一个目录，按角色命名
+（`green.cer`、`red.cer`、`admin.cer`、`landing.cer`；也接受 `.crt` / `.pem` / `.p7b`），然后导入：
+
+```bash
+./stack.sh --env /root/sfss-answers.env certs import --inbox /root/inbox
+```
+
+导入时逐张校验：与本地私钥匹配、SAN 含对应主机名、用途为服务器身份验证、剩余有效期不少于 `MIN_CERT_DAYS`、
+证书链能被企业 CA 证书包验证。任何一项不满足都不会安装，并说明原因。
+
+## 第 4 步：内部证书
+
+```bash
+./stack.sh --env /root/sfss-answers.env pki init
+```
+
+蓝区入口与三个区域网关之间的 mTLS 证书只在容器之间使用，由本机两个相互独立的 CA 签发，不经过 AD CS。
+CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起备份**。
+
+## 第 5 步：部署
+
+```bash
+./stack.sh --env /root/sfss-answers.env deploy            # 镜像已事先导入时加 --offline-images
+```
+
+依次执行并逐项检查：
+
+1. 锁定镜像：来源解析为不可变摘要，之后任何替换都会被拒绝；
+2. `prepare`：全新的状态目录——渲染配置、复制证书、生成核心的信任包（镜像系统根证书加企业 CA）、生成秘密并复制客户端密钥；
+3. `build`：构建核心与更新器镜像；
+4. `initialize`：新数据库、配置指纹、创建对象存储的功能桶；
+5. 严格预检通过后启动；
+6. 等待全部容器健康；
+7. 自动执行一遍 `verify`（见下）。
+
+任一步失败都会停下并说明原因；系统不会带着未通过的检查对外服务。
+
+## 第 6 步：首次登录
+
+1. 浏览器打开 `https://admin.sfss.cddk.cn:<管理台端口>/admin`，选择 Keycloak 登录。
+2. 用 `SFSS_BOOTSTRAP_ADMINS` 里的账号登录。首次登录后它自动成为平台管理员。
+3. 设置本地应急口令（用于身份服务不可用时登录管理台）：
+
+```bash
+./stack.sh --env /root/sfss-answers.env admin-password
+```
+
+该命令会短暂停止核心、在终端里提示输入口令，然后恢复服务并验证。它要求引导管理员**已经登录过至少一次**。
+
+## 第 7 步：允许上传
+
+在管理台的「传输配置」里填写**允许上传的绿区来源网段**。默认只允许本机，配置之前任何人无法上传。
+内容类型白名单也在这里维护，只有平台管理员可见、可改。
+
+## 第 8 步：目标环境验收
+
+以下必须人工执行并留存证据，本工具不代替：
+
+- 用真实企业账号（经身份服务的目录联邦）从**真实的绿区网段**打开 `https://sfss.cddk.cn`，确认被跳转到绿区门户；
+  从红区网段打开，确认被跳转到红区门户；从其它网段打开，确认得到 403。
+- 完成一次上传 → 扫描 → 放行 → 红区下载，核对 SHA-256；上传 EICAR 测试文件，确认被拒绝且不可下载。
+- 按批准的最大文件大小和并发做负载测试；验证断点续传、慢客户端、存储写满等场景。
+- 备份并离站保存；在隔离环境做一次恢复演练。
+- 配置监控告警（容器健康、证书到期、病毒库更新、磁盘余量、`/ready`）。
+- 按 [PRODUCTION_ACCEPTANCE.md](../../docs/PRODUCTION_ACCEPTANCE.md) 完成其余各项与签字。
+
+## 部署后验证
+
+```bash
+./stack.sh --env /root/sfss-answers.env verify
+```
+
+从本机检查：容器状态、四个入口的证书链（按主机名校验、剩余有效期）、管理台就绪与配置指纹被接受、
+三个门户可访问、身份服务的发现文档可达且证书受信任、每个门户的登录入口都跳转到身份服务并携带**登记过的**回调地址
+（这一步同时证明核心容器能经 HTTPS 访问身份服务）、统一入口对来源网段的处理、区域路由隔离。
+
+注意：验证过程中会对每个门户发起一次登录入口请求，审计里会留下三条“登录跳转”记录，属正常现象。
+
+## 运行维护
+
+| 命令 | 作用 |
+|---|---|
+| `status` | 容器状态 |
+| `verify` | 部署后验证 |
+| `stop` / `start` | 停止（保留数据；`--grace` 秒，默认等待 300 秒让在途传输结束）/ 预检后启动并验证 |
+| `backup --output 文件` | 停止服务后导出停机备份；完成后保持停止，需 `start` 恢复 |
+| `export-audit --output 文件` | 停止服务后导出审计；完成后保持停止 |
+| `restore-drill --archive 备份 --expected-sha256 摘要 --output 新目录` | 恢复演练到全新目录并校验 |
+| `renew --role green\|red\|admin\|landing --certificate 文件 --private-key 文件` | 更换一张企业 CA 证书（停机） |
+| `pki rotate [--renew-ca]` | 轮换内部 mTLS 证书（停机）；`--renew-ca` 同时更换两个内部 CA |
+| `admin-password` | 重设平台管理员的本地应急口令 |
+
+## 证书与密钥一览
+
+| 名称 | 谁签发 / 谁持有 | 有效期 | 到期前怎么换 |
+|---|---|---|---|
+| 门户与统一入口证书（4 张） | 企业 CA（AD CS）；私钥在本机 | 由 CA 策略决定 | 再次 `certs request`（或沿用私钥重新生成 CSR）→ 签发 → `renew` |
+| 内部 CA（2 个）与内部证书 | 本机 `pki init`；私钥在 `STACK_DIR` | CA 3650 天、证书 825 天、CRL 3650 天 | `pki rotate`；CA 到期前 `pki rotate --renew-ca` |
+| 身份服务客户端密钥 | 身份服务导出；本机秘密目录 | 不过期 | 在身份服务侧轮换 → 更换本机的密钥文件 → 按配置变更流程重新部署 |
+| 清单 HMAC、对象存储凭据 | 部署时随机生成；秘密目录 | 不过期 | 随恢复演练和密钥管理流程轮换 |
+
+**证书到期必须有告警。** 症状是入口无法访问、或网关到蓝区的内部校验失败（表现为门户 502），
+而容器健康检查仍然全部通过——只看容器状态发现不了。
+
+## 已知边界
+
+- **单主机**：所有组件在一台机器上，主机故障即服务不可用；SQLite 与单节点对象存储不是高可用架构。
+- **Docker 网络不是物理分区**：区域隔离依赖 mTLS 身份、来源网段和主机防火墙，须按验收清单实测。
+- **核心到对象存储未加密**：MinIO 在隔离的内部网络上以 HTTP 服务。
+- **对象存储的备份边界**：启用 S3 后，`backup` 归档的是数据库与本地状态，载荷仍在对象存储中；
+  必须另行备份对象存储（MinIO 数据目录或桶复制），否则恢复后无法下载已放行的文件。
+  `restore-drill` 在 S3 部署上会启动当前对象存储一起校验，只能证明“元数据 + 现存载荷”一致，
+  不能替代对离站对象存储备份的恢复演练。
+- **没有监控告警**：本工具只提供 `verify`，需要自行接入巡检与告警。
+- **管理台对本机开放**：为了能在本机执行验证，应答文件示例把本机的两个来源地址加进了管理来源网段；
+  如果不需要在本机访问管理台，把 `SFSS_ADMIN_SOURCE_CIDRS` 里的 `172.29.10.1/32` 和 `127.0.0.1/32` 删掉，
+  但那样 `verify` 里管理台相关的检查在 本机会失败，需要改从管理网段的机器执行。
+- **更换证书需要停机**：`renew` 和 `pki rotate` 都会停止全部服务，预检通过后再恢复，约 3–5 分钟。
+- **配置变更流程**：任何影响配置指纹的变更都要走“停机 → `manage.sh fingerprint` → 预检 → 启动”，没有在线变更。

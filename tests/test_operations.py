@@ -1,5 +1,7 @@
+import hashlib
 import io
 import json
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +46,26 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual(0o700, restored.stat().st_mode & 0o777)
         self.assertEqual(0o600, (restored / "sfss.db").stat().st_mode & 0o777)
         self.assertEqual(0o400, restored_payload.stat().st_mode & 0o777)
+
+    def test_restore_preserves_object_storage_payload_paths(self):
+        object_id = self.service.store.one("SELECT id FROM objects LIMIT 1")["id"]
+        s3_path = f"s3://sfss-inbound-released/{object_id}/payload"
+        self.service.store.execute("UPDATE objects SET storage_path=? WHERE id=?", (s3_path, object_id))
+        head = verify_data(self.root, verify_s3=False)["audit"]["head"]
+        archive = Path(self.temp.name) / "s3-backup.tar"
+        with tarfile.open(archive, "w") as tar:
+            tar.add(self.root, arcname="sfss-data")
+            manifest = json.dumps({"format": 1, "original_data_dir": str(self.root), "audit_head": head},
+                                  sort_keys=True).encode()
+            info = tarfile.TarInfo("sfss-data/backup-manifest.json")
+            info.size = len(manifest); info.mode = 0o600
+            tar.addfile(info, io.BytesIO(manifest))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        restored = Path(self.temp.name) / "restored-s3"
+        result = restore(archive, restored, digest)
+        self.assertEqual("ok", result["verified"]["status"])
+        store = Store(restored / "sfss.db", read_only=True)
+        self.assertEqual(s3_path, store.one("SELECT storage_path FROM objects WHERE id=?", (object_id,))["storage_path"])
 
     def test_explicit_initialization_and_configuration_fingerprint(self):
         root = Path(self.temp.name) / "fresh-data"

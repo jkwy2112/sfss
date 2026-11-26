@@ -1,0 +1,104 @@
+name: ${COMPOSE_PROJECT_NAME}
+# 独立部署的 Keycloak：只通过标准 OIDC 与应用（如 SFSS）对接，自身不依赖任何应用。
+# 本文件由同目录的 keycloak.py 渲染并驱动；compose.env 含管理员口令与数据库口令，权限 0600。
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  stop_grace_period: 60s
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "5"}
+services:
+  keycloak:
+    <<: *hardened
+    # 部署专用镜像：keycloak.py 基于锁定的上游镜像预先执行 kc.sh build（见 Dockerfile.keycloak）。
+    image: ${KEYCLOAK_IMAGE:?run deploy}
+    # 官方镜像自带的运行用户。根文件系统只读：可写数据只有下面的绑定挂载与 /tmp。
+    user: "1000:0"
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m,uid=1000,gid=0,mode=1777
+    # --optimized：使用预构建的镜像，不做运行期重建（重建需要可写的根文件系统）。
+    command: ["start", "--optimized"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      # 只响应这一个主机名；其它 Host 头的请求被拒绝
+      KC_HOSTNAME: ${KEYCLOAK_ORIGIN}
+      KC_HOSTNAME_STRICT: "true"
+      KC_HTTPS_CERTIFICATE_FILE: /etc/keycloak/tls/server.pem
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /etc/keycloak/tls/server-key.pem
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/${DB_NAME}
+      KC_DB_USERNAME: ${DB_USER}
+      KC_DB_PASSWORD: ${DB_PASSWORD}
+      # 管理接口（健康检查）只监听容器自身的回环地址；同网络的其它容器也访问不到
+      KC_HTTP_MANAGEMENT_HOST: 127.0.0.1
+    volumes:
+      # 证书副本由 keycloak.py 从 TLS 输入目录复制而来，属主为运行用户
+      - type: bind
+        source: ${HOST_STATE_DIR}/tls/server.pem
+        target: /etc/keycloak/tls/server.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/tls/server-key.pem
+        target: /etc/keycloak/tls/server-key.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HOST_STATE_DIR}/keycloak-data
+        target: /opt/keycloak/data
+        bind: {create_host_path: false}
+    networks: [frontend, database]
+    ports: ["${BIND_ADDRESS}:${HTTPS_PORT}:8443"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    # 管理接口跟随主接口使用 HTTPS，镜像里又没有 curl：用随镜像编译的小探针请求就绪接口。
+    healthcheck:
+      test: [CMD-SHELL, "java -cp /opt/keycloak/health HealthProbe 127.0.0.1:9000 /health/ready | grep -q ' 200'"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+  postgres:
+    <<: *hardened
+    image: ${POSTGRES_IMAGE:?run deploy}
+    # 运行用户取自镜像本身（keycloak.py 在部署时探测并写入 compose.env），Debian 版与 Alpine 版官方镜像都可使用
+    user: "${POSTGRES_UID:?run deploy}:${POSTGRES_GID:?run deploy}"
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    environment:
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+      - /var/run/postgresql:rw,noexec,nosuid,size=16m,uid=${POSTGRES_UID},gid=${POSTGRES_GID},mode=0755
+      - /run:rw,noexec,nosuid,size=16m,uid=${POSTGRES_UID},gid=${POSTGRES_GID},mode=0755
+    volumes:
+      - type: bind
+        source: ${HOST_STATE_DIR}/postgres-data
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false}
+    networks: [database]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+networks:
+  frontend:
+    ipam:
+      config: [{subnet: "${FRONTEND_SUBNET:-172.29.20.0/24}"}]
+  # 数据库只在隔离的内部网络上，Keycloak 是它唯一的客户端
+  database:
+    internal: true
+    ipam:
+      config: [{subnet: "${DATABASE_SUBNET:-172.29.21.0/24}"}]

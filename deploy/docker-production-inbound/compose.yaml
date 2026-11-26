@@ -55,6 +55,13 @@ services:
         target: /run/sfss-updater
         read_only: true
         bind: {create_host_path: false}
+      # 核心唯一的 TLS 信任包（镜像系统根证书 + 运维批准的企业 CA），由 prepare 生成并封存。
+      - type: bind
+        source: ${HOST_STATE_DIR}/config/core-ca-bundle.pem
+        target: /etc/sfss/core-ca-bundle.pem
+        read_only: true
+        bind: {create_host_path: false}
+    # identity 网络：核心经它访问独立部署的 Keycloak（OIDC）；本部署不运行身份服务。
     networks: [scanner, identity, s3]
     depends_on:
       clamav: {condition: service_healthy}
@@ -182,53 +189,8 @@ services:
       retries: 20
       start_period: 120s
   # S3 兼容对象存储（可选）：profiles=["s3"] 门控，仅在镜像锁定（lock-s3）且
-  # COMPOSE_PROFILES=s3 后启动。四功能桶由 `enable-s3` 幂等创建；凭据只读挂载；
-  # 数据落在受审路径 ${HOST_STATE_DIR}/s3-data；无宿主端口。
-  # Keycloak SSO：prepare 生成首次导入的 realm，已有 realm 不会被覆盖。
-  # 生产的 issuer 必须由浏览器和核心共同可达的 HTTPS 反向代理提供。
-  keycloak:
-    image: ${SSO_IMAGE:-quay.io/keycloak/keycloak:26.0}
-    profiles: ["sso"]
-    # Keycloak Quarkus 启动需要写 data/h2 和 /opt/keycloak/data；read_only 需要多个 tmpfs，
-    # 简化为不做 read_only（仍 drop ALL + no-new-privileges + 受控网络 + 无宿主端口）。
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    pids_limit: 256
-    restart: unless-stopped
-    stop_grace_period: 60s
-    logging:
-      driver: json-file
-      options: {max-size: "10m", max-file: "5"}
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=128m,mode=1777
-    entrypoint: ["/opt/keycloak/bin/kc.sh"]
-    command: ["start", "--http-enabled=true", "--hostname-strict=false",
-              "--import-realm", "--health-enabled=true"]
-    environment:
-      KC_BOOTSTRAP_ADMIN_USERNAME: admin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: ${SSO_ADMIN_PASSWORD:-}
-      KC_HOSTNAME_STRICT_HTTPS: "false"
-    volumes:
-      - type: bind
-        source: ${HOST_STATE_DIR}/config/keycloak-realm.json
-        target: /opt/keycloak/data/import/realm.json
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: ${HOST_STATE_DIR}/keycloak-data
-        target: /opt/keycloak/data
-        bind: {create_host_path: false}
-    networks: [identity]
-    mem_limit: 1g
-    cpus: 1.0
-    ports: ["127.0.0.1:${KEYCLOAK_HOST_PORT:-8080}:8080"]
-    healthcheck:
-      test: [CMD-SHELL, "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/live HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q 200"]
-      interval: 15s
-      timeout: 5s
-      retries: 30
-      start_period: 90s
-
+  # COMPOSE_PROFILES=s3 后启动。功能桶由 initialize（首次部署）或 enable-s3（后改用）幂等创建；
+  # 凭据只读挂载；数据落在受审路径 ${HOST_STATE_DIR}/s3-data；无宿主端口。
   minio:
     <<: *hardened
     image: ${S3_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}
@@ -274,10 +236,13 @@ networks:
     internal: true
     ipam:
       config: [{subnet: "${SCANNER_SUBNET:-172.29.11.0/24}"}]
+  # 非隔离网络：核心需要出站访问独立部署的 Keycloak。
   identity:
     ipam:
       config: [{subnet: "${IDENTITY_SUBNET:-172.29.12.0/24}"}]
   updates: {}
   s3:
     internal: true
-  landing: {}
+  landing:
+    ipam:
+      config: [{subnet: "${LANDING_SUBNET:-172.29.13.0/24}"}]

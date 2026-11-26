@@ -1,7 +1,9 @@
 """Deployment guard tests that do not require a Docker daemon."""
+import ast
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -28,37 +30,350 @@ class ProductionDeploymentTests(unittest.TestCase):
     def write_answers(self):
         self.answers.write_text("".join(f"{key}={value}\n" for key,value in self.values.items()))
 
-    def test_keycloak_bootstrap_requires_exact_callbacks_and_preserves_existing_realm(self):
-        callbacks = ["https://green.example/v1/auth/sso/callback",
-                     "https://red.example:8444/v1/auth/sso/callback"]
-        self.values.update({"SFSS_SSO_ISSUER_URL": "https://id.example/realms/sfss",
-                            "SFSS_SSO_REDIRECT_URIS": ",".join(callbacks)})
+    def sso_answers(self, **extra):
+        """对接独立部署的 Keycloak：issuer、回调地址、客户端密钥文件（0600）。"""
+        secret = self.root / "sso-client-secret"
+        secret.write_text("0123456789abcdef0123456789abcdef\n")
+        secret.chmod(0o600)
+        rules = self.root / "production.yar"
+        rules.write_text("rule empty { condition: false }\n")
+        self.values.update({
+            "SFSS_RELEASE_ID": "rel-2026.11.25-01", "SFSS_BOOTSTRAP_ADMINS": "ops-admin",
+            "SFSS_ADMIN_SOURCE_CIDRS": "10.20.10.0/24", "SFSS_YARA_RULES": str(rules),
+            "SFSS_AUTH_BACKEND": "oidc",
+            "SFSS_SSO_ISSUER_URL": "https://sso.test.internal/realms/sfss",
+            "SFSS_SSO_CLIENT_SECRET_SOURCE": str(secret),
+            "SFSS_SSO_REDIRECT_URIS": ",".join(
+                f"https://{role}.test.internal:{port}/v1/auth/sso/callback"
+                for role, port in (("green", 8443), ("red", 8444), ("admin", 8445))),
+            "GREEN_HOSTNAME": "green.test.internal", "RED_HOSTNAME": "red.test.internal",
+            "ADMIN_HOSTNAME": "admin.test.internal"})
+        self.values.update(extra)
+        self.write_answers()
+
+    def tls_tree(self):
+        tls = Path(self.values["HOST_TLS_DIR"])
+        for role, names in DEPLOY.TLS_FILES.items():
+            (tls / role).mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (tls / role / name).write_text(f"{role}/{name}\n")
+        return tls
+
+    def test_embedded_helper_scripts_are_valid_python(self):
+        """manage.py 把辅助脚本作为字符串交给一次性容器执行；任何一处语法错误都只会在部署时才出现。"""
+        scripts = []
+        for node in ast.walk(ast.parse((ROOT / "deploy/docker-production-inbound/manage.py").read_text())):
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                continue
+            if not node.targets[0].id.startswith("script"):
+                continue
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(value, str):
+                scripts.append(value)
+        self.assertGreaterEqual(len(scripts), 7)
+        for script in scripts:
+            compile(script, "<manage.py helper>", "exec")
+
+    def test_deployment_does_not_run_an_identity_server(self):
+        """Keycloak 独立部署：编排里不得有身份服务，部署工具也不锁定、不构建其镜像。"""
+        package = ROOT / "deploy/docker-production-inbound"
+        compose = (package / "compose.yaml").read_text()
+        services = compose[compose.index("services:"):compose.index("\nnetworks:")]
+        names = {match.group(1) for match in re.finditer(r"(?m)^  ([a-z][a-z0-9-]*):\s*$", services)}
+        self.assertEqual({"core", "blue", "green", "red", "admin", "landing", "updater", "clamav", "minio"}, names)
+        source = (package / "manage.py").read_text()
+        for forbidden in ("keycloak-1", "keycloak-data", "SSO_IMAGE", "lock-sso", "SSO_ADMIN_PASSWORD", "KEYCLOAK_TLS_PORT"):
+            self.assertNotIn(forbidden, source, forbidden)
+        self.assertNotIn("sso", DEPLOY.TLS_FILES)
+        self.assertFalse((package / "Dockerfile.sso").exists())
+
+    def test_sso_issuer_is_an_external_https_realm(self):
+        self.sso_answers()
+        deployment = DEPLOY.Deployment(self.answers)
+        self.assertEqual(("https://sso.test.internal/realms/sfss", "sso.test.internal"), DEPLOY._sso_issuer(deployment.values))
+        for issuer in ("https://sso.test.internal:8443/realms/sfss", "https://sso.corp.example/realms/Corp-IdP",
+                       "https://sso.corp.example:8446/realms/sfss"):
+            with self.subTest(issuer=issuer):
+                self.sso_answers(SFSS_SSO_ISSUER_URL=issuer)
+                self.assertEqual(issuer, DEPLOY.Deployment(self.answers).sso_settings()["issuer"])
+        deployment = DEPLOY.Deployment(self.answers)
+        for issuer in ("http://sso.test.internal/realms/sfss", "https://sso.test.internal", "https://sso.test.internal/realms/",
+                       "https://admin:s3cret@sso.test.internal/realms/sfss", "https://127.0.0.1/realms/sfss",
+                       "https://sso.test.internal/realms/sfss?x=1", "https://sso.test.internal:99999/realms/sfss", ""):
+            with self.subTest(issuer=issuer), self.assertRaisesRegex(ValueError, "SFSS_SSO_ISSUER_URL"):
+                deployment.values["SFSS_SSO_ISSUER_URL"] = issuer
+                deployment.sso_settings()
+
+    def test_sso_settings_reject_inexact_callbacks_and_weak_client_secret(self):
+        self.sso_answers()
+        deployment = DEPLOY.Deployment(self.answers)
+        settings = deployment.sso_settings()
+        self.assertEqual(("https://sso.test.internal/realms/sfss", "sfss-web", 3),
+                         (settings["issuer"], settings["client_id"], len(settings["redirect_uris"])))
+        secret = Path(self.values["SFSS_SSO_CLIENT_SECRET_SOURCE"])
+        for content, mode, message in ((" " * 20 + "short" + " " * 20 + "\n", 0o600, "at least 32"), ("x" * 40 + "\n", 0o644, "mode 0600"),
+                                       ("with spaces and long enough to pass the length check\n", 0o600, "non-space")):
+            with self.subTest(content=content, mode=oct(mode)):
+                secret.write_text(content); secret.chmod(mode)
+                with self.assertRaisesRegex(ValueError, message):
+                    deployment.sso_settings()
+        for path_value in ("relative/secret", str(self.root / "missing-secret")):
+            with self.subTest(path=path_value), self.assertRaisesRegex(ValueError, "absolute path|unavailable"):
+                deployment.values["SFSS_SSO_CLIENT_SECRET_SOURCE"] = path_value
+                deployment.sso_settings()
+        secret.write_text("0123456789abcdef0123456789abcdef\n"); secret.chmod(0o600)
+        deployment.values["SFSS_SSO_CLIENT_SECRET_SOURCE"] = str(secret)
+        for invalid in ("https://*.test.internal/v1/auth/sso/callback",
+                        "http://green.test.internal:8443/v1/auth/sso/callback",
+                        "https://green.test.internal:8443/v1/auth/sso/callback?extra",
+                        "https://green.test.internal:8443/v1/auth/sso/callback,https://green.test.internal:8443/v1/auth/sso/callback"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "exact HTTPS"):
+                deployment.values["SFSS_SSO_REDIRECT_URIS"] = invalid
+                deployment.sso_settings()
+        deployment.values["SFSS_SSO_REDIRECT_URIS"] = "https://green.test.internal:8443/v1/auth/sso/callback"
+        self.assertEqual(["https://green.test.internal:8443/v1/auth/sso/callback"],
+                         deployment.sso_settings()["redirect_uris"])
+
+    def test_compose_env_holds_no_secrets_or_host_only_paths(self):
+        self.sso_answers()
+        deployment, lock = self.locked_deployment()
+        compose = deployment.compose_env.read_text()
+        for forbidden in ("TRUSTED_CA_FILE", "SFSS_", "0123456789abcdef", "SSO_ADMIN_PASSWORD", "COMPOSE_PROFILES=sso"):
+            self.assertNotIn(forbidden, compose, forbidden)
+        self.assertEqual(0o600, deployment.compose_env.stat().st_mode & 0o777)
+        ids = {lock[name]: lock[name + "_ID"] for name in ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE")}
+        with patch.object(DEPLOY, "run", side_effect=lambda args, **kw: ids[args[3]]):
+            deployment.lock()
+            deployment.compose_env.write_text(compose.replace("sfss-production-test", "other-project"))
+            with self.assertRaisesRegex(ValueError, "compose.env differs"):
+                deployment.lock()
+
+    def prepare_fixture(self):
+        self.sso_answers()
+        tls = self.tls_tree()
+        enterprise = self.root / "enterprise-ca.pem"
+        enterprise.write_text("-----BEGIN CERTIFICATE-----\nMIIB-enterprise\n-----END CERTIFICATE-----\n")
+        self.values["TRUSTED_CA_FILE"] = str(enterprise)
+        self.write_answers()
+        deployment, lock = self.locked_deployment()
+        lock["python"] = "3.12.12"
+        deployment.save_lock(lock)
+        base = "".join(f"-----BEGIN CERTIFICATE-----\nBASE-{n}\n-----END CERTIFICATE-----\n" for n in range(12))
+        def fake(args, **kwargs):
+            # 交给容器执行的脚本文本先在本地编译：语法错误在这里暴露，而不是等到部署时。
+            if "python" in args and "-c" in args:
+                compile(args[args.index("-c") + 1], "<manage.py helper>", "exec")
+            if args[-2:-1] == ["cat"]:
+                return base
+            if any("print(json.dumps(result" in str(item) for item in args):
+                return "{}"
+            return ""
+        return deployment, lock, fake, base, tls
+
+    def test_prepare_builds_core_trust_bundle_and_provisions_client_secret(self):
+        deployment, lock, fake, base, tls = self.prepare_fixture()
+        previous_umask = os.umask(0o077)       # 调用方带限制性文件掩码时，证书目录仍必须能被服务账号进入
+        try:
+            with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake) as prepare_run:
+                self.assertEqual("ok", deployment.prepare()["status"])
+        finally:
+            os.umask(previous_umask)
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake) as run:
+            # 封存清单覆盖信任包，并以核心的服务身份校验 TLS 文件
+            deployment.seal_configuration()
+            deployment.validate_configuration_seal()
+        config = deployment.config
+        bundle = (config / "core-ca-bundle.pem").read_text()
+        self.assertEqual(13, bundle.count("-----BEGIN CERTIFICATE-----"))
+        self.assertLess(bundle.index("BASE-11"), bundle.index("MIIB-enterprise"))   # 系统根证书在前，企业 CA 在后
+        self.assertEqual(0o644, (config / "core-ca-bundle.pem").stat().st_mode & 0o777)
+        core_env = (config / "core.env").read_text()
+        self.assertIn("SSL_CERT_FILE=/etc/sfss/core-ca-bundle.pem\n", core_env)
+        self.assertIn("SFSS_SSO_ISSUER_URL=https://sso.test.internal/realms/sfss\n", core_env)
+        self.assertIn("\nSFSS_DEV_TOKENS_ENABLED=false\n", core_env)
+        self.assertIn("\nSFSS_LOCAL_CREDENTIALS=\n", core_env)
+        self.assertNotIn("SFSS_SSO_ALLOW_INSECURE_ENDPOINT", core_env)
+        for role in ("green", "red", "admin"):
+            rendered = (config / f"{role}.conf").read_text()
+            self.assertEqual(1, rendered.count(f"server_name {role}.test.internal;"))
+            self.assertIn("access_log off;", rendered)
+            self.assertIn("listen 8443 ssl http2;", rendered)
+            forwarded = (config / f"sfss-in-{role}-proxy.inc").read_text()
+            # 门户可能发布在非 443 端口：必须透传浏览器的原始 Host，否则 SSO 回调地址会丢端口
+            self.assertIn("proxy_set_header X-Forwarded-Host $http_host;", forwarded)
+            self.assertNotIn("X-Forwarded-Host $host;", forwarded)
+        self.assertIn("ssl_crl /etc/sfss/tls/client-ca.crl.pem;", (config / "blue.conf").read_text())
+        for name in ("blue/client-ca.crl.pem", "green/blue-ca.pem"):
+            self.assertTrue((deployment.state / "tls" / name).exists(), name)
+        for role in DEPLOY.TLS_FILES:
+            self.assertEqual(0o755, (deployment.state / "tls" / role).stat().st_mode & 0o777, role)
+        self.assertFalse((deployment.state / "tls" / "sso").exists())
+        helper = next(call.args[0] for call in prepare_run.call_args_list if any("sso-client-secret-source" in str(item) for item in call.args[0]))
+        self.assertIn(f"type=bind,src={Path(self.values['SFSS_SSO_CLIENT_SECRET_SOURCE'])},dst=/sso-client-secret-source,readonly", helper)
+        self.assertEqual([("--user", "10001:10001")] * 2,
+                         [(call.args[0][call.args[0].index("--user")], call.args[0][call.args[0].index("--user") + 1])
+                          for call in run.call_args_list if any("Path('/tls')" in str(item) for item in call.args[0])])
+        inventory = json.loads((config / "deployment.lock.json").read_text())
+        self.assertIn("core-ca-bundle.pem", inventory)
+        self.assertEqual(0o600, (config / "deployment.lock.json").stat().st_mode & 0o777)
+        self.assertTrue(all("cat" in call.args[0] for call in prepare_run.call_args_list if "ca-certificates.crt" in call.args[0]))
+
+    def test_render_refuses_plaintext_identity_provider_and_unrelated_portal_hostname(self):
+        deployment, lock, fake, base, tls = self.prepare_fixture()
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            deployment.prepare()
+            for key, value, message in (("SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "true", "over HTTPS"),
+                                        ("GREEN_HOSTNAME", "other.test.internal", "SFSS_SSO_REDIRECT_URIS"),
+                                        ("GREEN_HOSTNAME", "sso.test.internal", "SFSS_SSO_REDIRECT_URIS"),
+                                        # 身份源的域名不得与门户或入口重名
+                                        ("SFSS_SSO_ISSUER_URL", "https://green.test.internal/realms/sfss", "identity provider hostname must differ"),
+                                        ("SFSS_SSO_ISSUER_URL", "http://sso.test.internal/realms/sfss", "SFSS_SSO_ISSUER_URL")):
+                original = deployment.values.get(key)
+                deployment.values[key] = value
+                try:
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, message):
+                        deployment.render(lock)
+                finally:
+                    if original is None:
+                        deployment.values.pop(key, None)
+                    else:
+                        deployment.values[key] = original
+        self.values["SFSS_SSO_CLIENT_SECRET_SOURCE"] = str(self.root / "missing-secret")
+        self.write_answers()
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            DEPLOY.Deployment(self.answers).render(lock)
+        self.values["SFSS_SSO_CLIENT_SECRET_SOURCE"] = str(self.root / "sso-client-secret")
+        self.write_answers()
+        Path(self.values["SFSS_SSO_CLIENT_SECRET_SOURCE"]).chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "mode 0600"):
+            DEPLOY.Deployment(self.answers).render(lock)
+
+    def test_prepare_rejects_malformed_enterprise_ca_bundle(self):
+        for number, content in enumerate(("not a certificate", "-----BEGIN CERTIFICATE-----\nA\n", "x" * 10, "")):
+            with self.subTest(content=content[:24]):
+                self.values["HOST_STATE_DIR"] = str(self.root / f"state-{number}")
+                self.values["HOST_SECRETS_DIR"] = str(self.root / f"secrets-{number}")
+                deployment, lock, fake, base, tls = self.prepare_fixture()
+                Path(self.values["TRUSTED_CA_FILE"]).write_text(content)
+                with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+                    with self.assertRaisesRegex(ValueError, "PEM bundle|expected system CA"):
+                        deployment.prepare()
+        self.values["HOST_STATE_DIR"] = str(self.root / "state-relative")
+        self.values["HOST_SECRETS_DIR"] = str(self.root / "secrets-relative")
+        unused, lock, fake, base, tls = self.prepare_fixture()
+        self.values["TRUSTED_CA_FILE"] = "relative/ca.pem"
         self.write_answers()
         deployment = DEPLOY.Deployment(self.answers)
-        deployment.config.mkdir(parents=True)
-        lock = {"SSO_IMAGE": "locked", "PYTHON_IMAGE": "locked"}
-        with self.assertRaisesRegex(ValueError, "lock-sso"):
-            deployment.sso_redirect_uris({})
-        secret = "a" * 32
-        with patch.object(DEPLOY, "run", return_value=secret) as run:
-            self.assertTrue(deployment.ensure_sso_bootstrap(lock))
-            self.assertNotIn(secret, repr(run.call_args))
-        realm_file = deployment.config / "keycloak-realm.json"
-        realm = json.loads(realm_file.read_text())
-        self.assertEqual(callbacks, realm["clients"][0]["redirectUris"])
-        self.assertEqual("S256", realm["clients"][0]["attributes"]["pkce.code.challenge.method"])
-        self.assertFalse(realm["clients"][0]["directAccessGrantsEnabled"])
-        self.assertEqual(0o700, deployment.config.stat().st_mode & 0o777)
-        with patch.object(DEPLOY, "run") as run:
-            self.assertFalse(deployment.ensure_sso_bootstrap(lock))
-            run.assert_not_called()
-        self.assertEqual(realm, json.loads(realm_file.read_text()))
-        for invalid in ("https://*.example/v1/auth/sso/callback",
-                        "http://green.example/v1/auth/sso/callback",
-                        "https://green.example/v1/auth/sso/callback?extra"):
-            deployment.values["SFSS_SSO_REDIRECT_URIS"] = invalid
-            with self.assertRaisesRegex(ValueError, "exact HTTPS"):
-                deployment.sso_redirect_uris(lock)
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "absolute path"):
+                deployment.prepare()
+
+    def test_initialize_creates_s3_buckets_before_the_first_fingerprint(self):
+        deployment, unused = self.locked_deployment()
+        for backend, expected in (("s3", True), ("local", False)):
+            with self.subTest(backend=backend), patch.dict(deployment.values, {"SFSS_STORAGE_BACKEND": backend}), \
+                 patch.object(deployment, "lock", return_value=unused), patch.object(deployment, "offline"), \
+                 patch.object(deployment, "admin", return_value={"status": "initialized"}) as admin, \
+                 patch.object(deployment, "create_s3_buckets") as buckets, \
+                 patch.object(deployment, "fingerprint", return_value={"sha256": "f" * 64}) as fingerprint:
+                result = deployment.operate("initialize")
+            self.assertEqual(expected, buckets.called)
+            self.assertEqual(("initialize", "--data-dir", "/srv/sfss-inbound"), admin.call_args.args)
+            fingerprint.assert_called_once()
+            self.assertEqual("f" * 64, result["fingerprint"]["sha256"])
+
+    def reviewed_compose(self, deployment, lock):
+        """一份恰好符合评审基线的 compose config 输出。"""
+        state, secrets, config = deployment.state, deployment.secrets, deployment.config
+        def volumes(items):
+            return [{"type": "bind", "source": str(source), "target": target, "read_only": readonly}
+                    for source, target, readonly in items]
+        def service(image, mounts, networks, **extra):
+            return {"image": image, "user": "10001:10001", "read_only": True, "cap_drop": ["ALL"],
+                    "security_opt": ["no-new-privileges:true"], "mem_limit": 268435456, "pids_limit": 256,
+                    "cpus": 1.0, "volumes": volumes(mounts), "networks": networks, "ports": [], **extra}
+        nginx = {"entrypoint": ["nginx"], "command": ["-g", "daemon off;"]}
+        return {"services": {
+            "core": service(lock["CORE_IMAGE"], [
+                (state / "data", "/srv/sfss-inbound", False), (state / "socket", "/run/sfss-inbound", False),
+                (state / "updater-socket", "/run/sfss-updater", True), (config / "clamd.conf", "/etc/sfss/clamd.conf", True),
+                (secrets, "/run/credentials/sfss-inbound", True), (config / "production.yar", "/etc/sfss/rules/production.yar", True),
+                (config / "core-ca-bundle.pem", "/etc/sfss/core-ca-bundle.pem", True)],
+                {"scanner": {}, "identity": {}, "s3": {}}),
+            "blue": service(lock["NGINX_IMAGE"], [(config / "blue.conf", "/etc/nginx/nginx.conf", True),
+                                                   (state / "tls/blue", "/etc/sfss/tls", True),
+                                                   (state / "socket", "/run/sfss-inbound", True)], {"gateway": {}}, **nginx),
+            **{role: service(lock["NGINX_IMAGE"], [(config / f"{role}.conf", "/etc/nginx/nginx.conf", True),
+                                                   (config / f"sfss-in-{role}-proxy.inc", f"/etc/nginx/sfss-in-{role}-proxy.inc", True),
+                                                   (state / "tls" / role, "/etc/sfss/tls", True)], {"gateway": {}},
+                              ports=[{"protocol": "tcp", "host_ip": "127.0.0.1", "target": 8443, "published": str(8443 + n)}], **nginx)
+               for n, role in enumerate(("green", "red", "admin"))},
+            "landing": service(lock["NGINX_IMAGE"], [(config / "landing.conf", "/etc/nginx/nginx.conf", True),
+                                                     (state / "tls/landing", "/etc/sfss/tls", True)], {"landing": {}}, **nginx),
+            "updater": service(lock["UPDATER_IMAGE"], [(config / "updater-freshclam.conf", "/etc/sfss/freshclam.conf", True),
+                                                       (state / "clamdb", "/var/lib/clamav", False),
+                                                       (state / "updater-socket", "/run/sfss-updater", False)], {"updates": {}},
+                               entrypoint=["python3", "/opt/updater.py"], command=None),
+            "clamav": service(lock["CLAMAV_IMAGE"], [(config / "clamd.conf", "/etc/clamav/clamd.conf", True),
+                                                     (state / "clamdb", "/var/lib/clamav", True),
+                                                     (state / "scanner-tmp", "/tmp", False)], {"scanner": {}},
+                              entrypoint=["clamd"], command=None)},
+            "networks": {"scanner": {"internal": True}}}
+
+    def test_build_seals_core_and_updater_images_only(self):
+        self.sso_answers()
+        deployment, lock = self.locked_deployment()
+        lock["python"] = "3.12.12"
+        deployment.save_lock(lock)
+        built = {"sfss-inbound-production:rel-2026.11.25-01": "sha256:" + "e" * 64,
+                 "sfss-inbound-updater:rel-2026.11.25-01": "sha256:" + "f" * 64}
+        builds = []
+        def fake(args, **kwargs):
+            if args[:2] == ["docker", "build"]:
+                builds.append(args)
+                tag = args[args.index("-t") + 1]
+                if "--iidfile" in args:
+                    Path(args[args.index("--iidfile") + 1]).write_text(built[tag])
+                return None
+            if args[:3] == ["docker", "image", "inspect"]:
+                return built[args[3]]
+            self.fail(f"unexpected operation: {args}")
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            result = deployment.build()
+        saved = json.loads(deployment.lock_path.read_text())
+        self.assertEqual(set(built.values()), {saved["CORE_IMAGE"], saved["UPDATER_IMAGE"]})
+        self.assertEqual(set(built.values()), {result["image"], result["updater_image"]})
+        self.assertEqual(["Dockerfile.core", "Dockerfile.updater"], [Path(call[call.index("-f") + 1]).name for call in builds])
+        self.assertFalse([name for name in saved if "KEYCLOAK" in name or "SSO" in name])
+
+    def test_lock_enforces_core_trust_mount_and_exact_service_inventory(self):
+        self.sso_answers()
+        deployment, lock = self.locked_deployment()
+        lock.update(CORE_IMAGE="sha256:" + "e" * 64, CORE_IMAGE_ID="sha256:" + "e" * 64,
+                    UPDATER_IMAGE="sha256:" + "f" * 64, UPDATER_IMAGE_ID="sha256:" + "f" * 64)
+        deployment.save_lock(lock)
+        ids = {lock[name]: lock[name + "_ID"] for name in ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE", "CORE_IMAGE", "UPDATER_IMAGE")}
+        def approve(effective):
+            with patch.object(deployment, "compose", return_value=json.dumps(effective)), \
+                 patch.object(DEPLOY, "run", side_effect=lambda args, **kw: ids[args[3]]):
+                return deployment.lock(core=True)
+        self.assertEqual(lock, approve(self.reviewed_compose(deployment, lock)))
+        effective = self.reviewed_compose(deployment, lock)
+        effective["services"]["core"]["volumes"] = [v for v in effective["services"]["core"]["volumes"] if "core-ca-bundle" not in v["source"]]
+        with self.assertRaisesRegex(ValueError, "per-component mounts differ"):
+            approve(effective)
+        # 不得出现评审清单之外的服务（例如把身份服务重新塞回本部署）
+        effective = self.reviewed_compose(deployment, lock)
+        effective["services"]["keycloak"] = dict(effective["services"]["landing"])
+        with self.assertRaisesRegex(ValueError, "service inventory differs"):
+            approve(effective)
+        effective = self.reviewed_compose(deployment, lock)
+        effective["services"]["core"]["read_only"] = False
+        with self.assertRaisesRegex(ValueError, "sandbox differs"):
+            approve(effective)
 
     def test_env_never_interprets_shell_expansion_or_duplicate_keys(self):
         sentinel = self.root / "must-not-exist"
@@ -193,6 +508,20 @@ class ProductionDeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "scanner startup"):
                 deployment.preflight()
         self.assertIn(("up", "-d", "--force-recreate", "--pull", "never", "--wait", "--wait-timeout", "360", "clamav"), calls)
+        self.assertEqual(calls[-1], ("stop", "clamav"))
+
+    def test_preflight_starts_object_storage_when_s3_is_locked(self):
+        deployment, lock = self.locked_deployment()
+        lock["S3_IMAGE"] = "reviewed/s3@sha256:" + "d" * 64
+        lock["S3_IMAGE_ID"] = "sha256:" + "d" * 64
+        deployment.save_lock(lock)
+        calls = []
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+                patch.object(deployment, "validate_configuration_seal"), patch.object(deployment, "check_nginx"), \
+                patch.object(deployment, "compose", side_effect=lambda *args, **kwargs: calls.append(args)), \
+                patch.object(deployment, "admin", return_value={"status": "ok"}):
+            self.assertEqual(deployment.preflight(), {"status": "ok"})
+        self.assertIn(("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio"), calls)
         self.assertEqual(calls[-1], ("stop", "clamav"))
 
     def test_offline_refuses_restarting_or_paused_core(self):
@@ -484,3 +813,17 @@ class LandingConfigTests(unittest.TestCase):
         enabled = deployment({"LANDING_DOMAIN": "sfss.cddk.cn", "LANDING_PORT": "9443", "GREEN_PORT": "8443"})
         self.assertTrue(enabled.landing_enabled())
         self.assertIn("landing", enabled.tls_files())
+
+    def test_landing_network_subnet_is_reviewed_and_configurable(self):
+        base = {"HOST_STATE_DIR": "/tmp/sfss-landing-subnet/state", "HOST_SECRETS_DIR": "/tmp/sfss-landing-subnet/secrets",
+                "HOST_TLS_DIR": "/tmp/sfss-landing-subnet/pki"}
+        def deployment(extra):
+            answers = Path(tempfile.mkdtemp()) / "answers.env"
+            answers.write_text("".join(f"{key}={value}\n" for key, value in {**base, **extra}.items()))
+            return DEPLOY.Deployment(answers)
+        self.assertEqual(deployment({}).values["LANDING_SUBNET"], "172.29.13.0/24")
+        self.assertEqual(deployment({"LANDING_SUBNET": "10.99.0.0/24"}).values["LANDING_SUBNET"], "10.99.0.0/24")
+        with self.assertRaisesRegex(ValueError, "at least 16 addresses"):
+            deployment({"LANDING_SUBNET": "10.99.0.0/29"})
+        with self.assertRaises(ValueError):
+            deployment({"LANDING_SUBNET": "2001:db8::/64"})

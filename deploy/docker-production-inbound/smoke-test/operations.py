@@ -9,6 +9,8 @@ import subprocess
 import sys
 import uuid
 
+from prepare import LANDING_HOST
+
 
 def verify(root, project, compose, override, env):
     root = Path(root)
@@ -25,6 +27,16 @@ def verify(root, project, compose, override, env):
                     raise RuntimeError(f'Host {zone} portal returned {response.status}')
                 response.read()
         print(f'PASS: host published {zone} HTTPS portal with verified CA and hostname', flush=True)
+    # 统一入口：证书与域名可验证；本机来源不属于任何区域网段，根路径必须被拒绝（403）。
+    with socket.create_connection(('127.0.0.1', int(values['LANDING_PORT'])), timeout=15) as raw:
+        with context.wrap_socket(raw, server_hostname=LANDING_HOST) as conn:
+            conn.sendall(f'GET / HTTP/1.1\r\nHost: {LANDING_HOST}\r\nConnection: close\r\n\r\n'.encode())
+            response = http.client.HTTPResponse(conn)
+            response.begin()
+            if response.status != 403:
+                raise RuntimeError(f'Host landing entry returned {response.status} for an unknown source network')
+            response.read()
+    print('PASS: host published landing HTTPS entry with verified CA; unknown source refused with 403', flush=True)
     dc = ['docker', 'compose', '--env-file', str(env), '-p', project, '-f', str(compose), '-f', str(override)]
     manager = [str(Path(__file__).resolve().parent.parent / 'manage.sh'), '--env', str(root / 'answers.env')]
     def run(args):

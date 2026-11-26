@@ -1,0 +1,15 @@
+# 部署专用 Keycloak 镜像：在锁定的上游镜像上预先执行 kc.sh build，把构建期选项固化进镜像。
+# 运行时以 start --optimized 启动：不做运行期重建，因此根文件系统可以保持只读。
+# 上游镜像默认以 UID 1000 运行，/opt/keycloak 对其可写，构建不需要切换用户。
+ARG KEYCLOAK_IMAGE
+FROM ${KEYCLOAK_IMAGE}
+# 健康检查探针：镜像里没有 curl/openssl，管理接口又是 HTTPS，用一段很小的 Java 程序请求就绪接口。
+# 先显式创建目录：COPY 的 --chmod 会连带作用到它隐式创建的目录上，目录会因此无法进入。
+RUN mkdir -p /opt/keycloak/health-src
+COPY --chown=1000:0 --chmod=0444 HealthProbe.java /opt/keycloak/health-src/HealthProbe.java
+RUN mkdir -p /opt/keycloak/health \
+ && java -m jdk.compiler/com.sun.tools.javac.Main -d /opt/keycloak/health /opt/keycloak/health-src/HealthProbe.java \
+ && rm -rf /opt/keycloak/health-src /tmp/hsperfdata_* \
+ && chmod 0555 /opt/keycloak/health && chmod 0444 /opt/keycloak/health/HealthProbe*.class
+# 健康检查端点与数据库驱动都是构建期选项；管理接口只监听容器自身的回环地址。
+RUN /opt/keycloak/bin/kc.sh build --health-enabled=true --db=postgres

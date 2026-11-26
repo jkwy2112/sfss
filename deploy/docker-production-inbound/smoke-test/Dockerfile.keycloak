@@ -1,0 +1,6 @@
+# 冒烟夹具用的 Keycloak 镜像：扮演“独立部署的身份源”。
+# Keycloak 26 的健康检查等属于构建期选项；官方镜像首次启动会在运行期重建，因而需要可写的根文件系统。
+# 这里预先执行 kc.sh build，运行时以 start --optimized 启动：不重建，根文件系统保持只读。
+ARG KEYCLOAK_IMAGE
+FROM ${KEYCLOAK_IMAGE}
+RUN /opt/keycloak/bin/kc.sh build --health-enabled=true

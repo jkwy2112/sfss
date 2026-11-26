@@ -8,6 +8,15 @@ Use [the four-zone architecture and firewall matrix](../docs/FOUR_ZONE_ARCHITECT
 
 单机入站部署与一键测试见 [Docker 部署说明](docker-production-inbound/README.md)，实测结果见 [Docker 验收记录](../docs/DOCKER_INBOUND_ACCEPTANCE.md)。
 
+**从裸机到生产部署**（带逐参数说明的应答文件、AD CS 证书申请、部署后验证）走两个独立部署包，运行时互不依赖：
+
+| 部署包 | 入口 | 文档 |
+|---|---|---|
+| SFSS 入站系统 | `docker-production-inbound/stack.sh --env <应答文件> <命令>` | [PRODUCTION-DEPLOY.md](docker-production-inbound/PRODUCTION-DEPLOY.md) |
+| 身份服务（Keycloak，独立服务器） | `keycloak-standalone/keycloak.sh --env <应答文件> <命令>` | [keycloak-standalone/README.md](keycloak-standalone/README.md) |
+
+两者只通过标准 OIDC 对接；下面三主机/systemd 拓扑的脚本仍是手工分步的模板。
+
 ## Two-system split deployment
 
 Production **must** run SFSS as two independently deployed single-purpose systems, selected with `SFSS_DEPLOYMENT_MODE`:

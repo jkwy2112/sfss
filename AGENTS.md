@@ -25,7 +25,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 
 ## 测试
 
-- 全量约 707 项，**skip ~239 是常态**（ClamAV/V2/S3 等可选依赖未安装），只看 FAILED。
+- 全量约 735 项，**skip ~239 是常态**（ClamAV/V2/S3 等可选依赖未安装），只看 FAILED。装了可选依赖的环境里 skip 会明显减少，属正常。
 - `db.py` 的 `SCHEMA_VERSION` 改动后，`tests/test_zones.py` 里 `assertEqual(N, store.schema_version())` 要同步加一。
 - 测试各自建临时 data dir，互不干扰，但**不要**在跑测试时占用 8080 或共享 data dir。
 
@@ -58,6 +58,17 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - V2 多区域栈（`api_v2.py`、`pg_*.py`、`v2_*.py`）是 FastAPI + PostgreSQL，依赖 extra `sfss[v2]`，与 v1 SQLite 代码路径完全独立；大部分相关测试在无 psycopg 环境下 skip。
 - 生产部署包在 `deploy/docker-production-inbound/`（两系统隔离拓扑）与 `deploy/docker-unified/`（清单渲染的单核双向）；合并两库用 `scripts/unify_merge.py`（先 `--dry-run`）。
 
+## 部署物料（deploy/）
+
+- 两个独立部署包：`deploy/docker-production-inbound/`（SFSS 入站）与 `deploy/keycloak-standalone/`（身份服务）。运行时互不依赖，只通过标准 OIDC 对接；共用 `deploy/deploy_common.py`（证书、主机初始化、HTTPS 工具），分发时带上整个 `deploy/`。
+- Keycloak **不在** SFSS 部署里运行，不要把它加回 `compose.yaml`（`tests/test_docker_production.py` 有守护测试）。SFSS 只需要 issuer、客户端 ID、回调地址、客户端密钥文件和企业 CA 信任包。
+- 入口是 `stack.sh` / `keycloak.sh`，形式都是 `--env <应答文件> <命令>`；逐参数说明在 `answers.production.env.example` / `keycloak.env.example`，流程在 `PRODUCTION-DEPLOY.md` / `keycloak-standalone/README.md`。
+- 应答文件是字面量 KEY=value：值里不能有 `$`、反引号、引号。口令、私钥、客户端密钥只放私有文件（0600），应答里只写路径。
+- 改了部署包后必跑：`tests/test_docker_production.py` 与 `tests/test_deploy_kits.py`（都不需要 Docker），以及真实 Docker 的 `smoke.sh --offline-images`（约 10 分钟）。
+- `manage.py` 的辅助脚本是字符串、交给一次性容器执行：语法错误只会在部署时暴露，所以新增脚本要用 `script` 开头的变量名（`test_embedded_helper_scripts_are_valid_python` 只编译这些）。
+- 容器属主：核心/网关 UID 10001，Keycloak UID 1000。宿主侧不可读的目录（secrets、`state/tls` 里的私钥）只能经一次性特权容器查看或修改，不要在宿主上直接 chmod“修复”。
+- 冒烟夹具的测试证书只有两天有效：保留的实例过期后入口全断，而容器健康检查仍然全绿。
+
 ## 关键文件
 
 | 文件 | 内容 |
@@ -68,5 +79,8 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 | `src/sfss/service.py` | 业务层（上传/扫描/放行/外发） |
 | `src/sfss/config.py` | `Settings` 与全部 `SFSS_*` 环境变量 |
 | `src/sfss/web/{index.html,app.js,styles.css}` | 控制台前端 |
+| `deploy/docker-production-inbound/{stack.sh,stack.py,manage.py}` | 入站部署总入口与底层受审操作 |
+| `deploy/keycloak-standalone/{keycloak.sh,keycloak.py}` | 独立 Keycloak 部署；`sfss-client` 为应用创建 OIDC 客户端 |
+| `deploy/deploy_common.py` | 两个部署包共用的证书、主机、HTTPS 工具 |
 | `tests/` | unittest；`tests/test_web_admin.js` 是 JS 冒烟 |
 | `docs/` | 架构、验收、协议文档（PRODUCTION_ACCEPTANCE 是发布闸门） |

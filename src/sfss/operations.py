@@ -168,7 +168,7 @@ def config_fingerprint(data_dir: Path, settings: Settings):
         lock.close()
 
 
-def verify_data(data_dir: Path):
+def verify_data(data_dir: Path, *, verify_s3=True):
     root = data_dir.resolve()
     if not root.is_dir(): raise OperationError("SFSS data directory does not exist")
     if root.stat().st_mode & 0o077: raise OperationError("SFSS data directory permissions are broader than 0700")
@@ -192,6 +192,9 @@ def verify_data(data_dir: Path):
             if record["storage_path"].startswith("s3://"):
                 # S3 载荷：离线校验经 PayloadStore 完成（head 封存一致性 + 流式 SHA-256），
                 # 不落本地数据树，因此跳过本地路径/权限检查。
+                if not verify_s3:
+                    # 恢复容器没有对象存储网络：这里只校验本地结构，载荷由部署侧完整校验。
+                    continue
                 from .payload_store import build_payload_store, StorageError, StorageIntegrityError
                 store_backend = build_payload_store(settings)
                 try:
@@ -627,6 +630,9 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
         store = Store(restored / "sfss.db")
         for table in ("objects", "outbound_transfers"):
             for record in store.all(f"SELECT id,storage_path FROM {table} WHERE storage_path!=''"):
+                if record["storage_path"].startswith("s3://"):
+                    # 对象存储路径是桶内地址，不是数据目录里的文件，恢复时不重写。
+                    continue
                 source_path = Path(record["storage_path"]).resolve()
                 if not _inside(original, source_path):
                     raise OperationError(f"stored payload path is outside original data root: {table}:{record['id']}")
@@ -639,7 +645,7 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
             store.execute("UPDATE upload_parts SET storage_path=? WHERE upload_id=? AND part_number=?",
                           (str(rebased), part["upload_id"], part["part_number"]))
         manifest_path.unlink()
-        verification = verify_data(restored)
+        verification = verify_data(restored, verify_s3=False)
         if verification["audit"]["head"] != manifest.get("audit_head"):
             raise OperationError("restored audit head does not match backup manifest")
         os.replace(str(restored), str(destination))
@@ -647,6 +653,8 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
         final_store = Store(destination / "sfss.db")
         for table in ("objects", "outbound_transfers"):
             for record in final_store.all(f"SELECT id,storage_path FROM {table} WHERE storage_path!=''"):
+                if record["storage_path"].startswith("s3://"):
+                    continue
                 current = Path(record["storage_path"]).resolve()
                 final_store.execute(f"UPDATE {table} SET storage_path=? WHERE id=?",
                                     (str(destination / current.relative_to(restored)), record["id"]))
@@ -654,7 +662,7 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
             current = Path(part["storage_path"]).resolve()
             final_store.execute("UPDATE upload_parts SET storage_path=? WHERE upload_id=? AND part_number=?",
                                 (str(destination / current.relative_to(restored)), part["upload_id"], part["part_number"]))
-        verification = verify_data(destination)
+        verification = verify_data(destination, verify_s3=False)
         success = True
         return {"status":"ok", "target":str(destination), "archive_sha256":observed_sha256,
                 "verified":verification}

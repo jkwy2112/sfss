@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # 一键切换 SFSS 部署的域名/端口（含统一入口分发，若已启用）。
 #
+# 适用范围：仅限隔离的测试夹具——证书是用夹具自己的测试 CA 重签的，有效期一年。
+# 生产环境不要使用本脚本：证书走 stack.sh 的 certs / renew 流程，门户域名变更走
+# manage.sh update-domain，回调地址在独立部署的身份源中登记。
+#
 # 用法：
 #   scripts/change-domain.sh <REPO> <STATE_DIR> <ANSWERS_ENV> <BASE_DOMAIN> <GREEN_PORT> <RED_PORT> <ADMIN_PORT>
 #
@@ -19,7 +23,7 @@
 #   3. 改写三个网关的 server_name（渲染产物；模板本身不含域名变量）
 #   4. 更新 answers.env：SSO 回调、入口跳转目标、端口
 #   5. 重新渲染入口配置（landing.conf）并同步 compose.env
-#   6. 更新 Keycloak 客户端回调 URL（realm JSON + 运行中的实例）
+#   6. 提示在独立部署的身份源中重新登记回调地址（本脚本不修改身份服务）
 #   7. 部署基线校验 + 每个网关 nginx -t + 重封配置指纹
 #   8. 重建网关/入口，恢复核心
 #   9. 输出需人工追加到 hosts 的条目
@@ -158,33 +162,14 @@ else:
     print("  · 未启用统一入口，跳过")
 PY
 
-# ── 6. Keycloak 回调 ──
+# ── 6. 身份源回调（提醒） ──
+# 身份服务独立部署，本脚本不修改它。回调地址变化后，必须在身份源一侧重新登记，否则登录会被拒绝。
 if grep -qE '^SFSS_AUTH_BACKEND=oidc' "$ANSWERS"; then
-  echo "[6/8] 更新 Keycloak 客户端回调 URL…"
-  python3 - "$CONFIG/keycloak-realm.json" "$GREEN_HOST" "$GREEN_PORT" "$RED_HOST" "$RED_PORT" "$ADMIN_HOST" "$ADMIN_PORT" <<'PY'
-import json, pathlib, sys
-rp = pathlib.Path(sys.argv[1]); g, gp, r, rp_, a, ap = sys.argv[2:8]
-realm = json.loads(rp.read_text())
-uris = []
-for host, port in ((g, gp), (r, rp_), (a, ap)):
-    uris += [f"https://{host}/v1/auth/sso/callback", f"https://{host}:{port}/v1/auth/sso/callback"]
-realm["clients"][0]["redirectUris"] = uris
-tmp = rp.with_suffix(".tmp"); tmp.write_text(json.dumps(realm, indent=2) + "\n")
-import os; os.chmod(tmp, 0o444); os.replace(tmp, rp)
-print("  ✓ realm JSON 已更新")
-PY
-  # --import-realm 不会覆盖已存在的 realm：运行中的实例必须用 kcadm 直接改
-  KC_PASSWORD=$(grep -oE '^SSO_ADMIN_PASSWORD=.*' "$ANSWERS" | cut -d= -f2-)
-  if [ -n "$KC_PASSWORD" ] && docker ps --format '{{.Names}}' | grep -q -- "-keycloak-1$"; then
-    docker exec "${PROJECT}-keycloak-1" sh -c '
-      KCADM=/opt/keycloak/bin/kcadm.sh
-      $KCADM config credentials --server http://localhost:8080 --realm master --user admin --password "$1" >/dev/null 2>&1
-      UUID=$($KCADM get clients -r sfss --fields id,clientId 2>/dev/null | grep -B1 sfss-web | grep id | cut -d\" -f4)
-      $KCADM update "clients/$UUID" -r sfss -s redirectUris="$2" >/dev/null 2>&1 && echo "  ✓ 运行中的 Keycloak 已同步"
-    ' sh "$KC_PASSWORD" "[\"https://$GREEN_HOST/v1/auth/sso/callback\",\"https://$GREEN_HOST:$GREEN_PORT/v1/auth/sso/callback\",\"https://$RED_HOST/v1/auth/sso/callback\",\"https://$RED_HOST:$RED_PORT/v1/auth/sso/callback\",\"https://$ADMIN_HOST/v1/auth/sso/callback\",\"https://$ADMIN_HOST:$ADMIN_PORT/v1/auth/sso/callback\"]"
-  fi
+  echo "[6/8] 回调地址已变化：请在独立部署的身份源中更新登记"
+  echo "      Keycloak：修改其应答文件的 SFSS_REDIRECT_URIS 为下列地址，再执行 keycloak.sh sfss-client"
+  printf '        https://%s:%s/v1/auth/sso/callback\n' "$GREEN_HOST" "$GREEN_PORT" "$RED_HOST" "$RED_PORT" "$ADMIN_HOST" "$ADMIN_PORT"
 else
-  echo "[6/8] 未启用 SSO，跳过 Keycloak"
+  echo "[6/8] 未启用单点登录，跳过"
 fi
 
 # ── 7. 基线校验 + nginx -t + 重封指纹 ──
@@ -222,6 +207,5 @@ echo
 echo "请确认 Windows hosts（C:\\Windows\\System32\\drivers\\etc\\hosts）包含："
 printf '127.0.0.1 %s %s %s' "$GREEN_HOST" "$RED_HOST" "$ADMIN_HOST"
 [ -n "$LANDING_DOMAIN" ] && printf ' %s' "$LANDING_DOMAIN"
-grep -qE '^SFSS_AUTH_BACKEND=oidc' "$ANSWERS" && printf ' keycloak'
 echo
 echo "证书有效期 365 天，到期重跑本脚本即可续签。"

@@ -1,0 +1,686 @@
+"""Deployment kits (stack.py, keycloak.py, deploy_common.py): no Docker required.
+
+Real OpenSSL stands in for the enterprise CA so keys, CSRs, chain validation and the AD CS
+round trip are exercised for real. The Keycloak admin API is emulated by a local HTTPS server,
+which drives the client-provisioning logic end to end.
+"""
+import base64
+import datetime
+import http.server
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+from unittest.mock import patch
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    """与部署脚本相同的方式登记到 sys.modules：脚本内部再加载共享模块时拿到的是同一个对象。"""
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / path)
+        sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules[name])
+    return sys.modules[name]
+
+
+COMMON = load("sfss_deploy_common", "deploy/deploy_common.py")
+STACK = load("production_stack", "deploy/docker-production-inbound/stack.py")
+KEYCLOAK = load("standalone_keycloak", "deploy/keycloak-standalone/keycloak.py")
+assert COMMON.DeployError is KEYCLOAK.DeployError is STACK.DeployError
+
+
+def write_answers(path, values):
+    path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    return path
+
+
+def text(*args):
+    return COMMON.openssl(*args).stdout.decode()
+
+
+class StandInCA:
+    """A local CA hierarchy standing in for the enterprise CA."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+
+    def ca(self, name, issuer=None, days=5):
+        key = self.root / f"{name}.key"
+        COMMON.generate_key(key, "rsa-2048")
+        cert = self.root / f"{name}.pem"
+        extensions = ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign,cRLSign"]
+        if issuer:
+            csr = self.root / f"{name}.csr"
+            COMMON.openssl("req", "-new", "-key", key, "-subj", f"/CN={name}", "-out", csr)
+            ext = self.root / f"{name}.ca-ext"
+            ext.write_text("\n".join(extensions) + "\n")
+            COMMON.openssl("x509", "-req", "-in", csr, "-CA", issuer[0], "-CAkey", issuer[1], "-CAcreateserial",
+                           "-days", days, "-extfile", ext, "-out", cert)
+        else:
+            COMMON.openssl("req", "-x509", "-key", key, "-sha256", "-days", days, "-subj", f"/CN={name}",
+                           *(item for pair in extensions for item in ("-addext", pair)), "-out", cert)
+        return cert, key
+
+    def issue(self, csr, issuer, hostname, days=30, key_usage="serverAuth", with_san=True):
+        ext = self.root / "leaf-ext"
+        ext.write_text("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                       f"extendedKeyUsage={key_usage}\n" + (f"subjectAltName=DNS:{hostname}\n" if with_san else ""))
+        leaf = self.root / "leaf.pem"
+        COMMON.openssl("x509", "-req", "-in", csr, "-CA", issuer[0], "-CAkey", issuer[1], "-CAcreateserial",
+                       "-days", days, "-extfile", ext, "-out", leaf)
+        return leaf
+
+
+class AnswersAndFiles(unittest.TestCase):
+    def test_kits_do_not_change_the_process_file_mask(self):
+        """部署脚本以子进程方式调用 manage.sh：修改文件掩码会被继承下去，让 prepare 创建的证书目录变得不可进入。"""
+        for relative in ("deploy/docker-production-inbound/stack.py", "deploy/keycloak-standalone/keycloak.py",
+                         "deploy/docker-production-inbound/manage.py", "deploy/deploy_common.py"):
+            with self.subTest(path=relative):
+                self.assertNotIn("os.umask(", (ROOT / relative).read_text())
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_read_answers_is_literal_and_rejects_unsafe_input(self):
+        path = self.root / "answers.env"
+        write_answers(path, {"A": "1", "B": '"quoted"', "C": "x,y=https://h:8443/a"})
+        path.write_text("# comment\n" + path.read_text() + "\n\n# trailing\n")
+        self.assertEqual({"A": "1", "B": "quoted", "C": "x,y=https://h:8443/a"}, COMMON.read_answers(path))
+        for content in ("A=$HOME\n", "A=`id`\n", "A=\"quoted\n", "A=1\nA=2\n", "lower=1\n", "no separator\n"):
+            with self.subTest(content=content), self.assertRaisesRegex(COMMON.DeployError, "not allowed|duplicate|KEY=value"):
+                path.write_text(content)
+                COMMON.read_answers(path)
+
+    def test_private_file_requires_a_private_regular_file_of_sufficient_length(self):
+        path = self.root / "secret"
+        path.write_text("0123456789abcdef0123456789abcdef\n")
+        path.chmod(0o600)
+        self.assertEqual("0123456789abcdef0123456789abcdef", COMMON.private_file({"S": str(path)}, "S", minimum=32))
+        for content, mode, message in (("short\n", 0o600, "0600, 32-4096"), ("x" * 40 + "\n", 0o644, "mode 0600"),
+                                       ("with spaces and long enough to pass the length check\n", 0o600, "non-space")):
+            with self.subTest(content=content, mode=oct(mode)):
+                path.write_text(content)
+                path.chmod(mode)
+                with self.assertRaisesRegex(COMMON.DeployError, message):
+                    COMMON.private_file({"S": str(path)}, "S", minimum=32)
+        with self.assertRaisesRegex(COMMON.DeployError, "absolute path"):
+            COMMON.private_file({"S": "relative/secret"}, "S")
+        with self.assertRaisesRegex(COMMON.DeployError, "unavailable"):
+            COMMON.private_file({"S": str(self.root / "missing")}, "S")
+
+    def test_write_private_creates_private_parents_and_replaces_atomically(self):
+        target = self.root / "a/b/secret.txt"
+        COMMON.write_private(target, "one\n")
+        COMMON.write_private(target, "two\n")
+        self.assertEqual("two\n", target.read_text())
+        self.assertEqual(0o600, target.stat().st_mode & 0o777)
+        self.assertEqual(0o700, target.parent.stat().st_mode & 0o777)
+
+    def test_canonical_dir_rejects_relative_or_linked_paths(self):
+        self.assertEqual(self.root, COMMON.canonical_dir({"D": str(self.root)}, "D", must_exist=True))
+        link = self.root / "link"
+        link.symlink_to(self.root)
+        for value in ("relative/dir", str(link), "/definitely/missing/dir"):
+            with self.subTest(value=value), self.assertRaises(COMMON.DeployError):
+                COMMON.canonical_dir({"D": value}, "D", must_exist=True)
+
+    def test_host_audit_is_read_only_and_reports_findings(self):
+        before = sorted(self.root.rglob("*"))
+        values = {"A": "1"}
+        findings = COMMON.host_audit(values, [("state", self.root / "state" / "deep")], [("HTTPS", 443)],
+                                     [("sso", "sso.example.invalid")], "127.0.0.1", 2 ** 30)
+        self.assertIn(("PASS", "port 443 (HTTPS) is free"), findings)
+        self.assertTrue(any(level == "WARN" and "does not resolve" in message for level, message in findings))
+        self.assertFalse(COMMON.report(findings))
+        self.assertTrue(COMMON.report(findings + [("FAIL", "x")]))
+        self.assertEqual(before, sorted(self.root.rglob("*")))          # 体检不创建任何东西
+
+
+class CertificateRoundTrip(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ca = StandInCA(self.root)
+        self.enterprise = self.ca.ca("Enterprise-Root")
+        self.work = self.root / "work"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_keys_and_csrs_cover_every_supported_key_type(self):
+        for key_type in COMMON.KEY_SIZES:
+            with self.subTest(key_type=key_type):
+                key = COMMON.generate_key(self.work / f"{key_type}.key", key_type)
+                csr = COMMON.request("portal.example.internal", key, "/CN=portal.example.internal/O=Example", self.work / f"{key_type}.req")
+                self.assertEqual(0o600, key.stat().st_mode & 0o777)
+                self.assertEqual(COMMON.public_key_of(key), text("req", "-in", csr, "-pubkey", "-noout"))
+                self.assertIn("DNS:portal.example.internal", text("req", "-in", csr, "-noout", "-text"))
+                # RFC2253 按相反顺序列出各属性
+                self.assertEqual({"CN=portal.example.internal", "O=Example"},
+                                 set(text("req", "-in", csr, "-noout", "-subject", "-nameopt", "RFC2253").strip().split("=", 1)[1].split(",")))
+                COMMON.generate_key(key, key_type)                      # 重新生成不报错
+
+    def test_read_certificates_accepts_pem_der_pkcs7_and_base64(self):
+        key = COMMON.generate_key(self.work / "k.key", "rsa-2048")
+        leaf = self.ca.issue(COMMON.request("sso.example.internal", key, "/CN=sso.example.internal", self.work / "k.req"),
+                             self.enterprise, "sso.example.internal")
+        expected = COMMON.certificate(leaf.read_text())["fingerprint"]
+        der = self.work / "leaf.der"
+        COMMON.openssl("x509", "-in", leaf, "-outform", "DER", "-out", der)
+        p7 = self.work / "leaf.p7b"
+        COMMON.openssl("crl2pkcs7", "-nocrl", "-certfile", leaf, "-outform", "DER", "-out", p7)
+        b64 = self.work / "leaf.txt"
+        b64.write_bytes(base64.encodebytes(der.read_bytes()))
+        for path in (leaf, der, p7, b64):
+            with self.subTest(path=path.suffix):
+                certificates = COMMON.read_certificates(path)
+                self.assertEqual(1, len(certificates))
+                self.assertEqual(expected, COMMON.certificate(certificates[0])["fingerprint"])
+        with self.assertRaisesRegex(COMMON.DeployError, "not a recognizable"):
+            COMMON.read_certificates(self.work / "k.key")
+
+    def test_check_server_certificate_accepts_a_trusted_chain(self):
+        key = COMMON.generate_key(self.work / "k.key", "rsa-2048")
+        csr = COMMON.request("sso.example.internal", key, "/CN=sso.example.internal", self.work / "k.req")
+        leaf = self.ca.issue(csr, self.enterprise, "sso.example.internal")
+        facts = COMMON.check_server_certificate(leaf.read_text(), "sso.example.internal", key, self.enterprise[0], 14)
+        self.assertEqual(("Enterprise-Root", 30), (facts["issuer"].split("CN=")[1], (facts["not_after"] - facts["not_before"]).days))
+        self.assertTrue(facts["server_auth"])
+        self.assertFalse(facts["self_signed"])
+
+    def test_check_server_certificate_rejects_every_defect(self):
+        key = COMMON.generate_key(self.work / "k.key", "rsa-2048")
+        csr = COMMON.request("sso.example.internal", key, "/CN=sso.example.internal", self.work / "k.req")
+        trusted = self.ca.issue(csr, self.enterprise, "sso.example.internal").read_text()
+        cases = [
+            (trusted, "other.example.internal", key, self.enterprise[0], 14, "no subjectAltName"),
+            (self.ca.issue(csr, self.ca.ca("Rogue-CA"), "sso.example.internal").read_text(), "sso.example.internal", key,
+             self.enterprise[0], 14, "not trusted"),
+            (trusted, "sso.example.internal", key, self.enterprise[0], 60, "days of validity remain"),
+            (self.ca.issue(csr, self.enterprise, "sso.example.internal", key_usage="clientAuth").read_text(),
+             "sso.example.internal", key, self.enterprise[0], 14, "not issued for TLS server"),
+            (self.ca.issue(csr, self.enterprise, "sso.example.internal", with_san=False).read_text(),
+             "sso.example.internal", key, self.enterprise[0], 14, "no subjectAltName"),
+            (trusted, "sso.example.internal", COMMON.generate_key(self.work / "other.key", "rsa-2048"),
+             self.enterprise[0], 14, "does not match the private key"),
+        ]
+        for number, (pem, hostname, candidate_key, ca_file, min_days, message) in enumerate(cases):
+            with self.subTest(case=number):
+                with self.assertRaisesRegex(COMMON.DeployError, message):
+                    COMMON.check_server_certificate(pem, hostname, candidate_key, ca_file, min_days)
+
+    def test_full_chain_appends_intermediates_once_and_never_the_root(self):
+        root = self.ca.ca("Enterprise-Root-2")
+        intermediate = self.ca.ca("Issuing-CA", issuer=root)
+        key = COMMON.generate_key(self.work / "k.key", "rsa-2048")
+        leaf = self.ca.issue(COMMON.request("sso.example.internal", key, "/CN=sso.example.internal", self.work / "k.req"),
+                             intermediate, "sso.example.internal").read_text()
+        bundle = self.root / "trust.pem"
+        bundle.write_text(intermediate[0].read_text() + root[0].read_text())
+        chain = COMMON.full_chain(leaf, [leaf, intermediate[0].read_text()], bundle)
+        self.assertEqual(leaf + intermediate[0].read_text(), chain)
+        self.assertNotIn(root[0].read_text(), chain)
+        self.assertEqual(chain, COMMON.full_chain(leaf, [leaf], bundle))     # 中间 CA 只在信任包里也一样
+        self.assertEqual(leaf, COMMON.full_chain(leaf, [leaf], None))
+
+    def test_adcs_round_trip_from_csr_bundle_to_installed_certificate(self):
+        values = {"ADCS_CA_CONFIG": "CA01.corp.example\\Issuing-CA", "ADCS_SERVER_TEMPLATE": "SFSSWebServer",
+                  "ADCS_KEY_TYPE": "rsa-2048", "ADCS_SUBJECT_O": "Example", "ADCS_SUBJECT_OU": "IT"}
+        entries = [("green", "green.example.internal"), ("landing", "sfss.example.internal")]
+        outbox, keystore = self.root / "enrollment/outbox", self.root / "keystore/public"
+        manifest = COMMON.adcs_request(outbox, keystore, entries, values, "stack.sh --env answers.env", "trust note")
+        self.assertEqual([role for role, _ in entries], [item["role"] for item in manifest])
+        batch = (outbox / "submit.cmd").read_bytes()
+        self.assertTrue(batch.endswith(b"\r\n"))
+        self.assertNotIn(b"\n", batch.replace(b"\r\n", b""))                    # 全文 CRLF
+        for fragment in (b'for %%R in (green landing) do (', b'set "CA=CA01.corp.example\\Issuing-CA"',
+                         b'set "TEMPLATE=SFSSWebServer"',
+                         b'certreq -submit -config "%CA%" -attrib "CertificateTemplate:%TEMPLATE%" "%%R.req" "inbox\\%%R.cer"',
+                         b'certreq -retrieve -config "%CA%" ^<RequestId^> "inbox\\%%R.cer"'):
+            self.assertIn(fragment, batch)
+        guide = (outbox / "README-ADCS.md").read_text()
+        for expected in ("SFSSWebServer", "green.example.internal", "landing.req", "trust note", "certs import --inbox"):
+            self.assertIn(expected, guide)
+        inbox = self.root / "inbox"
+        inbox.mkdir()
+        for role, hostname in entries:
+            leaf = self.ca.issue(outbox / f"{role}.req", self.enterprise, hostname)
+            COMMON.openssl("x509", "-in", leaf, "-outform", "DER", "-out", inbox / f"{role}.cer")   # AD CS 常见的 DER 输出
+        staged = COMMON.adcs_import(inbox, keystore, entries, self.enterprise[0], 14)
+        self.assertEqual([role for role, _ in entries], sorted(staged))
+        for role, (pem, key, facts) in staged.items():
+            self.assertEqual(0o600, key.stat().st_mode & 0o777)
+            COMMON.install_server_certificate(self.root / "tls" / role, pem, key)
+            target = self.root / "tls" / role
+            self.assertEqual(facts["fingerprint"], COMMON.certificate((target / "server.pem").read_text())["fingerprint"])
+            self.assertEqual(0o644, (target / "server.pem").stat().st_mode & 0o777)
+            self.assertEqual(0o600, (target / "server-key.pem").stat().st_mode & 0o777)
+            COMMON.install_server_certificate(target, pem, key)                # 同一张证书可以重复安装
+            other = self.ca.issue(outbox / f"{role}.req", self.enterprise, hostname)
+            with self.assertRaisesRegex(COMMON.DeployError, "a different certificate is already installed"):
+                COMMON.install_server_certificate(target, other.read_text(), key)
+
+    def test_adcs_import_refuses_missing_or_mismatched_files(self):
+        values = {"ADCS_CA_CONFIG": "CA01\\CA", "ADCS_SERVER_TEMPLATE": "T", "ADCS_KEY_TYPE": "rsa-2048"}
+        entries = [("green", "green.example.internal")]
+        outbox, keystore, inbox = self.root / "outbox", self.root / "keystore", self.root / "inbox"
+        COMMON.adcs_request(outbox, keystore, entries, values, "cmd", "note")
+        inbox.mkdir()
+        with self.assertRaisesRegex(COMMON.DeployError, "no certificate file found"):
+            COMMON.adcs_import(inbox, keystore, entries, self.enterprise[0], 14)
+        stranger = COMMON.generate_key(self.root / "stranger.key", "rsa-2048")
+        (inbox / "green.cer").write_bytes(self.ca.issue(
+            COMMON.request("green.example.internal", stranger, "/CN=green.example.internal", self.root / "s.req"),
+            self.enterprise, "green.example.internal").read_bytes())
+        with self.assertRaisesRegex(COMMON.DeployError, "matches the private key"):
+            COMMON.adcs_import(inbox, keystore, entries, self.enterprise[0], 14)
+        with self.assertRaisesRegex(COMMON.DeployError, "absolute"):
+            COMMON.adcs_import("relative", keystore, entries, self.enterprise[0], 14)
+        values["ADCS_SUBJECT_O"] = 'Quoted"Name'
+        with self.assertRaisesRegex(COMMON.DeployError, "not allowed in a certificate subject"):
+            COMMON.validate_adcs_settings(dict(values, **{"ADCS_CA_CONFIG": "CA", "ADCS_SERVER_TEMPLATE": "T"}))
+
+
+class LocalHTTPS:
+    """A throwaway HTTPS server whose certificate comes from the stand-in CA."""
+
+    def __init__(self, root, ca, hostname, handler):
+        key = COMMON.generate_key(Path(root) / "server.key", "rsa-2048")
+        cert = StandInCA(root).issue(COMMON.request(hostname, key, f"/CN={hostname}", Path(root) / "server.req"), ca, hostname)
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(cert), str(key))
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Echo(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"host": self.headers.get("Host"), "path": self.path}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class HTTPSClient(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ca = StandInCA(self.root).ca("Enterprise-Root")
+        self.server = LocalHTTPS(self.root, self.ca, "sso.example.internal", Echo)
+
+    def tearDown(self):
+        self.server.close()
+        self.tmp.cleanup()
+
+    def test_https_request_verifies_the_chain_and_sends_the_port_in_host(self):
+        status, headers, body, peer = COMMON.https_request("127.0.0.1", self.server.port, "sso.example.internal",
+                                                           "/realms/sfss/.well-known/openid-configuration", self.ca[0])
+        self.assertEqual((200, {"host": f"sso.example.internal:{self.server.port}",
+                                "path": "/realms/sfss/.well-known/openid-configuration"}),
+                         (status, json.loads(body)))
+        self.assertEqual(29, COMMON.days_left(peer))
+        self.assertIn("content-length", headers)
+        rogue = StandInCA(self.root).ca("Rogue-CA")[0]
+        with self.assertRaises(OSError):
+            COMMON.https_request("127.0.0.1", self.server.port, "sso.example.internal", "/", rogue)
+        with self.assertRaises(OSError):
+            COMMON.https_request("127.0.0.1", self.server.port, "other.example.internal", "/", self.ca[0])
+        self.assertTrue(COMMON.port_in_use("127.0.0.1", self.server.port))
+        self.assertFalse(COMMON.port_in_use("127.0.0.1", 1))
+
+
+# ---------------------------------------------------------------------------
+# SFSS 部署总入口
+# ---------------------------------------------------------------------------
+
+STACK_BASE = {
+    "COMPOSE_PROJECT_NAME": "sfss-test", "SFSS_RELEASE_ID": "REL-1", "SFSS_BOOTSTRAP_ADMINS": "ops-admin",
+    "SFSS_ADMIN_SOURCE_CIDRS": "10.30.0.0/24", "SFSS_AUTH_BACKEND": "oidc",
+    "LANDING_DOMAIN": "sfss.example.internal", "LANDING_PORT": "443",
+    "LANDING_GREEN_CIDRS": "10.1.0.0/16", "LANDING_RED_CIDRS": "10.2.0.0/16",
+    "LANDING_GREEN_URL": "https://green.example.internal:8443/green",
+    "LANDING_RED_URL": "https://red.example.internal:8444/red",
+    "LANDING_ADMIN_URL": "https://admin.example.internal:8445/admin",
+}
+
+
+def stack_fixture(root, **extra):
+    root = Path(root)
+    values = {**STACK_BASE, "HOST_STATE_DIR": str(root / "state"), "HOST_SECRETS_DIR": str(root / "secrets"),
+              "HOST_TLS_DIR": str(root / "tls"), "STACK_DIR": str(root / "stack"),
+              "SFSS_SSO_ISSUER_URL": "https://sso.example.internal/realms/sfss",
+              "SFSS_SSO_REDIRECT_URIS": ",".join(f"https://{zone}.example.internal:{8442 + n}/v1/auth/sso/callback"
+                                                 for n, zone in enumerate(("green", "red", "admin"), 1))}
+    values.update(extra)
+    return STACK.Stack(write_answers(root / "answers.env", values))
+
+
+class StackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_internal_pki_issues_a_usable_mtls_chain_and_installs_once(self):
+        stack = stack_fixture(self.root)
+        layout = stack.internal_pki()
+        blue_ca = layout["green"]["blue-ca.pem"]
+        gateway_ca = layout["blue"]["client-ca.pem"]
+        self.assertIn(": OK", text("verify", "-CAfile", blue_ca, "-verify_hostname", "blue-in-sfss.internal",
+                                   layout["blue"]["server.pem"]))
+        for zone in ("green", "red", "admin"):
+            client = layout[zone]["client.pem"]
+            self.assertEqual("sfss-" + zone + "-gateway", text("x509", "-in", client, "-noout", "-subject", "-nameopt", "RFC2253").strip().split("CN=")[1].split(",")[0])
+            self.assertIn("TLS Web Client Authentication", text("x509", "-in", client, "-noout", "-ext", "extendedKeyUsage"))
+            self.assertIn(": OK", text("verify", "-CAfile", gateway_ca, client))
+            verification = COMMON.openssl("crl", "-in", layout[zone]["blue-ca.crl.pem"], "-noout", "-CAfile", blue_ca)
+            self.assertIn(b"verify OK", verification.stdout + verification.stderr)   # CRL 由对应的 CA 签发且签名有效
+        next_update = text("crl", "-in", layout["blue"]["client-ca.crl.pem"], "-noout", "-nextupdate").split("=", 1)[1].strip()
+        self.assertGreater((datetime.datetime.strptime(next_update, COMMON.CERTIFICATE_FORMAT).replace(tzinfo=datetime.timezone.utc)
+                            - datetime.datetime.now(datetime.timezone.utc)).days, 3600)
+        # 两个 CA 相互独立；CA 私钥只对属主可读写
+        self.assertNotEqual(blue_ca.read_text(), gateway_ca.read_text())
+        for name in ("blue-ca.key", "gateway-ca.key"):
+            self.assertEqual(0o600, (stack.keystore / "internal" / name).stat().st_mode & 0o777)
+        stack.ensure_workspace("keystore")
+        stack.pki_init()
+        for role, names in STACK.INTERNAL_FILES.items():
+            for name in names:
+                self.assertTrue((stack.tls_input / role / name).is_file(), f"{role}/{name}")
+                self.assertEqual(0o600 if "key" in name else 0o644, (stack.tls_input / role / name).stat().st_mode & 0o777)
+        with self.assertRaisesRegex(COMMON.DeployError, "already exists"):
+            stack.pki_init()
+        # 连续两次生成（同一秒内）互不干扰：暂存目录由系统分配唯一名称
+        again = stack.internal_pki()
+        self.assertNotEqual(layout["blue"]["server.pem"], again["blue"]["server.pem"])
+        self.assertTrue(again["blue"]["server.pem"].is_file())
+
+    def test_answers_must_describe_a_consistent_landing_and_private_workspace(self):
+        stack_fixture(self.root)                                        # 基线可通过
+        for extra, message in (
+                ({"STACK_DIR": str(self.root / "state" / "stack")}, "separate tree"),
+                ({"STACK_DIR": "relative/stack"}, "absolute canonical"),
+                ({"LANDING_GREEN_URL": "https://other.example.internal:8443/green"}, "is not the host of any SFSS_SSO_REDIRECT_URIS entry"),
+                ({"GREEN_HOSTNAME": "other.example.internal"}, "GREEN_HOSTNAME must match the host of LANDING_GREEN_URL"),
+                ({"LANDING_PORT": "8443"}, "distinct"),
+                ({"SFSS_SSO_ISSUER_URL": "http://sso.example.internal/realms/sfss"}, "SFSS_SSO_ISSUER_URL"),
+                ({"SFSS_SSO_ISSUER_URL": "https://green.example.internal/realms/sfss"}, "identity provider hostname must differ")):
+            with self.subTest(extra=extra), self.assertRaisesRegex((COMMON.DeployError, ValueError), message):
+                stack_fixture(self.root, **extra)
+        # 回调地址与客户端密钥文件在对接设置里校验（不依赖 Docker）
+        stack = stack_fixture(self.root, SFSS_SSO_CLIENT_SECRET_SOURCE=str(self.root / "sso-client-secret"))
+        registered = stack.values["SFSS_SSO_REDIRECT_URIS"]
+        for redirect, message in (("https://*.example.internal/v1/auth/sso/callback", "exact HTTPS"),
+                                  ("http://green.example.internal:8443/v1/auth/sso/callback", "exact HTTPS"),
+                                  ("https://green.example.internal:8443/other", "exact HTTPS")):
+            with self.subTest(redirect=redirect), self.assertRaisesRegex(ValueError, message):
+                stack.deployment.values["SFSS_SSO_REDIRECT_URIS"] = redirect
+                stack.deployment.sso_settings()
+        stack.deployment.values["SFSS_SSO_REDIRECT_URIS"] = registered
+        with self.assertRaisesRegex(ValueError, "absolute path"):
+            stack.deployment.values["SFSS_SSO_CLIENT_SECRET_SOURCE"] = "relative/secret"
+            stack.deployment.sso_settings()
+        with self.assertRaisesRegex(COMMON.DeployError, "requires the landing entry"):
+            stack_fixture(self.root, **{"LANDING_DOMAIN": ""})
+
+    def test_deploy_runs_the_reviewed_sequence_and_leaves_the_secrets_directory_to_prepare(self):
+        stack = stack_fixture(self.root, S3_IMAGE_SOURCE="minio/minio:RELEASE.2025-04-22T22-12-26Z",
+                             SFSS_STORAGE_BACKEND="s3", SFSS_S3_ENDPOINT_URL="http://minio:9000",
+                             SFSS_S3_ALLOW_INSECURE_ENDPOINT="true")
+        for role, names in stack.deployment.tls_files().items():
+            for name in names:
+                (stack.tls_input / role).mkdir(parents=True, exist_ok=True)
+                (stack.tls_input / role / name).write_text(role + "/" + name + "\n")
+        calls = []
+        with patch.object(STACK.Stack, "manage", side_effect=lambda command, *args, **kw: calls.append((command, args)) or {}), \
+             patch.object(STACK.Stack, "wait_healthy"), patch.object(STACK.Stack, "verify") as verify:
+            stack.deploy(offline_images=True)
+        self.assertEqual(["lock-images", "lock-s3", "prepare", "build", "initialize", "up"], [command for command, _ in calls])
+        self.assertEqual([("--offline-images",), ("--offline-images",), (), (), (), ()], [args for _, args in calls])
+        verify.assert_called_once()
+        # 秘密目录只能由 prepare 创建并交给服务账号：部署前后总入口都不得预先创建它
+        self.assertFalse(stack.secrets.exists())
+        with self.assertRaisesRegex(COMMON.DeployError, "already holds a database"):
+            (stack.state / "data").mkdir(parents=True)
+            (stack.state / "data" / "sfss.db").write_text("")
+            stack.deploy()
+
+    def test_example_answers_are_accepted_and_agree_with_the_keycloak_example(self):
+        sfss_answers = self.root / "sfss.env"
+        content = (ROOT / "deploy/docker-production-inbound/answers.production.env.example").read_text()
+        secret = self.root / "sso-client-secret"
+        secret.write_text(secrets.token_hex(32) + "\n")
+        secret.chmod(0o600)
+        rules = self.root / "rules.yar"
+        rules.write_text("rule empty { condition: false }\n")
+        trust = self.root / "enterprise-ca.pem"
+        trust.write_text(StandInCA(self.root / "ca").ca("Enterprise-Root")[0].read_text())
+        content = (content.replace("/srv/sfss-inbound-production", str(self.root / "state"))
+                   .replace("/etc/sfss-inbound-production/secrets", str(self.root / "secrets"))
+                   .replace("/etc/sfss-inbound-production/provisioned-tls", str(self.root / "tls"))
+                   .replace("/etc/sfss-inbound-production/stack", str(self.root / "stack"))
+                   .replace("/etc/sfss-inbound-production/enterprise-ca.pem", str(trust))
+                   .replace("/root/sfss-provision/rules/production.yar", str(rules))
+                   .replace("/root/sfss-provision/sso-client-secret", str(secret)))
+        sfss_answers.write_text(content)
+        stack = STACK.Stack(sfss_answers)
+        sso = stack.deployment.sso_settings()
+        self.assertEqual(["green", "red", "admin", "landing"], list(stack.ports))
+        self.assertEqual(str(secret), str(sso["secret_source"]))
+        for role in ("green", "red", "admin"):
+            self.assertIn(f"https://{stack.hostnames[role]}:{stack.ports[role]}/v1/auth/sso/callback", sso["redirect_uris"])
+        self.assertNotIn(stack.hostnames["landing"], {uri.split("/")[2] for uri in sso["redirect_uris"]})
+        self.assertFalse(self.root.joinpath("stack").exists())          # 构造对象时不创建任何目录
+
+        keycloak_answers = self.root / "keycloak.env"
+        content = (ROOT / "deploy/keycloak-standalone/keycloak.env.example").read_text()
+        admin, database = self.root / "keycloak-admin", self.root / "db-password"
+        admin.write_text(secrets.token_urlsafe(24) + "\n")
+        database.write_text(secrets.token_urlsafe(24) + "\n")
+        for path in (admin, database):
+            path.chmod(0o600)
+        content = (content.replace("/srv/sfss-keycloak", str(self.root / "kc-state"))
+                   .replace("/etc/sfss-keycloak/tls", str(self.root / "kc-tls"))
+                   .replace("/etc/sfss-keycloak/stack", str(self.root / "kc-stack"))
+                   .replace("/etc/sfss-keycloak/enterprise-ca.pem", str(trust)))
+        keycloak_answers.write_text(content)
+        keycloak = KEYCLOAK.Keycloak(keycloak_answers)
+        self.assertEqual(sso["issuer"], keycloak.origin + "/realms/" + keycloak.values["SFSS_REALM"])
+        self.assertEqual(sso["redirect_uris"], keycloak.redirect_uris)
+        self.assertEqual(sso["client_id"], keycloak.values["SFSS_CLIENT_ID"])
+        self.assertNotIn(keycloak.hostname, set(stack.hostnames.values()))
+        self.assertFalse(self.root.joinpath("kc-stack").exists())
+
+
+# ---------------------------------------------------------------------------
+# 独立 Keycloak：客户端配置逻辑（管理接口由本地 HTTPS 服务模拟）
+# ---------------------------------------------------------------------------
+
+ADMIN_PASSWORD = secrets.token_urlsafe(24)
+
+
+class FakeKeycloakAPI(http.server.BaseHTTPRequestHandler):
+    realms = {}
+    clients = {}
+    requests = []
+
+    def _send(self, status, document=None):
+        body = json.dumps(document or {}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        if "json" in (self.headers.get("Content-Type") or ""):
+            return json.loads(raw or b"{}")
+        return dict(item.split("=", 1) for item in raw.decode().split("&") if "=" in item)
+
+    def do_GET(self):
+        self.requests.append(("GET", self.path, self.headers.get("Authorization")))
+        if self.path == "/realms/master/.well-known/openid-configuration":
+            return self._send(200, {"issuer": f"https://{self.headers['Host']}/realms/master"})
+        if self.headers.get("Authorization") != "Bearer admin-token":
+            return self._send(401, {"error": "invalid_grant"})
+        parts = self.path.split("?")
+        if parts[0] == "/admin/realms/sfss":
+            return self._send(200, {"realm": "sfss"}) if "sfss" in self.realms else self._send(404, {"error": "not_found"})
+        if parts[0] == "/admin/realms/sfss/clients":
+            wanted = parts[1].split("=", 1)[1]
+            # 真实 Keycloak 的客户端表示不含密钥
+            return self._send(200, [{key: value for key, value in item.items() if key != "secret"}
+                                    for item in self.clients.values() if item["clientId"] == wanted])
+        if parts[0].endswith("/client-secret"):
+            identifier = parts[0].split("/")[-2]
+            return self._send(200, {"type": "secret", "value": self.clients[identifier]["secret"]})
+        return self._send(404, {"error": "not_found"})
+
+    def do_POST(self):
+        self.requests.append(("POST", self.path, self.headers.get("Authorization")))
+        body = self._body()
+        if self.path == "/realms/master/protocol/openid-connect/token":
+            if body.get("username") == "admin" and body.get("password") == ADMIN_PASSWORD:
+                return self._send(200, {"access_token": "admin-token", "token_type": "Bearer"})
+            return self._send(401, {"error": "invalid_grant"})
+        if self.headers.get("Authorization") != "Bearer admin-token":
+            return self._send(401, {"error": "unauthorized"})
+        if self.path == "/admin/realms":
+            self.realms[body["realm"]] = body
+            return self._send(201)
+        if self.path == "/admin/realms/sfss/clients":
+            identifier = uuid.uuid4().hex
+            self.clients[identifier] = dict(body, id=identifier)
+            return self._send(201)
+        return self._send(404, {"error": "not_found"})
+
+    def do_PUT(self):
+        self.requests.append(("PUT", self.path, self.headers.get("Authorization")))
+        body = self._body()
+        if self.headers.get("Authorization") != "Bearer admin-token":
+            return self._send(401, {"error": "unauthorized"})
+        identifier = self.path.split("/")[-1]
+        # 与真实 Keycloak 一致：更新时不带 secret 就保留原密钥
+        self.clients[identifier].update(body)
+        return self._send(204)
+
+    def log_message(self, *args):
+        pass
+
+
+class KeycloakClientTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ca = StandInCA(self.root).ca("Enterprise-Root")
+        FakeKeycloakAPI.realms, FakeKeycloakAPI.clients, FakeKeycloakAPI.requests = {}, {}, []
+        self.server = LocalHTTPS(self.root, self.ca, "sso.example.internal", FakeKeycloakAPI)
+        admin, database, trust = self.root / "admin", self.root / "database", self.root / "trust.pem"
+        admin.write_text(ADMIN_PASSWORD + "\n")
+        database.write_text(secrets.token_urlsafe(24) + "\n")
+        for path in (admin, database):
+            path.chmod(0o600)
+        trust.write_text(self.ca[0].read_text())
+        self.output = self.root / "stack/export/sfss-client-secret"
+        values = {"COMPOSE_PROJECT_NAME": "keycloak-test", "HOST_STATE_DIR": str(self.root / "state"),
+                  "HOST_TLS_DIR": str(self.root / "tls"), "STACK_DIR": str(self.root / "stack"),
+                  "KEYCLOAK_HOSTNAME": "sso.example.internal", "BIND_ADDRESS": "127.0.0.1", "HTTPS_PORT": str(self.server.port),
+                  "KEYCLOAK_IMAGE_SOURCE": "quay.io/keycloak/keycloak:26.0", "POSTGRES_IMAGE_SOURCE": "postgres:16",
+                  "DB_NAME": "keycloak", "DB_USER": "keycloak", "KEYCLOAK_ADMIN_USERNAME": "admin",
+                  "KEYCLOAK_ADMIN_PASSWORD_FILE": str(admin), "DB_PASSWORD_FILE": str(database),
+                  "SFSS_REALM": "sfss", "SFSS_CLIENT_ID": "sfss-web",
+                  "SFSS_REDIRECT_URIS": ",".join(f"https://{zone}.example.internal:{8442 + n}/v1/auth/sso/callback"
+                                                 for n, zone in enumerate(("green", "red", "admin"), 1)),
+                  "SFSS_CLIENT_SECRET_OUTPUT": str(self.output), "TRUSTED_CA_FILE": str(trust),
+                  "ADCS_CA_CONFIG": "CA01\\CA", "ADCS_SERVER_TEMPLATE": "SFSSWebServer"}
+        self.keycloak = KEYCLOAK.Keycloak(write_answers(self.root / "keycloak.env", values))
+
+    def tearDown(self):
+        self.server.close()
+        self.tmp.cleanup()
+
+    def test_sfss_client_provisions_realm_client_and_exports_the_secret(self):
+        self.keycloak.sfss_client()
+        self.assertIn("sfss", FakeKeycloakAPI.realms)
+        client = next(iter(FakeKeycloakAPI.clients.values()))
+        self.assertEqual(("sfss-web", False, True, False, False),
+                         (client["clientId"], client["publicClient"], client["standardFlowEnabled"],
+                          client["implicitFlowEnabled"], client["directAccessGrantsEnabled"]))
+        self.assertEqual("S256", client["attributes"]["pkce.code.challenge.method"])
+        self.assertEqual(self.keycloak.redirect_uris, client["redirectUris"])
+        self.assertEqual("client-secret", client["clientAuthenticatorType"])
+        self.assertFalse(client["fullScopeAllowed"])
+        secret = self.output.read_text().strip()
+        self.assertEqual(client["secret"], secret)
+        self.assertEqual(0o600, self.output.stat().st_mode & 0o777)
+        # 再执行一次：更新同一个客户端，保留密钥
+        self.keycloak.sfss_client()
+        self.assertEqual(secret, self.output.read_text().strip())
+        self.assertEqual(1, len(FakeKeycloakAPI.clients))
+        # 轮换密钥：客户端更新，导出文件随之变化
+        self.keycloak.sfss_client(rotate=True)
+        self.assertNotEqual(secret, self.output.read_text().strip())
+        self.assertEqual(self.output.read_text().strip(), next(iter(FakeKeycloakAPI.clients.values()))["secret"])
+        self.assertEqual(1, len(FakeKeycloakAPI.clients))
+        self.assertTrue(all(token == "Bearer admin-token" for method, path, token in FakeKeycloakAPI.requests if path.startswith("/admin/")))
+        password_posts = [path for method, path, _ in FakeKeycloakAPI.requests if method == "POST" and path.endswith("/token")]
+        self.assertEqual(3, len(password_posts))
+
+    def test_wrong_admin_password_is_reported_without_leaking_it(self):
+        Path(self.keycloak.values["KEYCLOAK_ADMIN_PASSWORD_FILE"]).write_text("intentionally-wrong-password\n")
+        with self.assertRaisesRegex(COMMON.DeployError, "admin authentication failed"):
+            self.keycloak.sfss_client()
+        self.assertNotIn(ADMIN_PASSWORD, "".join(str(item) for item in FakeKeycloakAPI.requests))
+
+    def test_answers_are_validated_before_anything_is_created(self):
+        for extra, message in (({"KEYCLOAK_HOSTNAME": "https://sso.example.internal"}, "DNS hostname"),
+                               ({"HTTPS_PORT": "80"}, "443 or between 1024"),
+                               ({"SFSS_REDIRECT_URIS": "https://green.example.internal/green"}, "SFSS_REDIRECT_URIS"),
+                               ({"SFSS_CLIENT_SECRET_OUTPUT": "/tmp/outside-stack-secret"}, "inside STACK_DIR"),
+                               ({"DB_USER": "key cloak"}, "DB_USER must be")):
+            values = {key: value for key, value in (line.split("=", 1) for line in (self.root / "keycloak.env").read_text().splitlines())}
+            values.update(extra)
+            path = write_answers(self.root / "other.env", values)
+            with self.subTest(extra=extra), self.assertRaisesRegex(COMMON.DeployError, message):
+                KEYCLOAK.Keycloak(path)
+        with self.assertRaisesRegex(COMMON.DeployError, "images are not locked yet"):
+            self.keycloak.compose("ps")
+        with self.assertRaisesRegex(COMMON.DeployError, "is required in the answers"):
+            values.pop("SFSS_REALM")
+            KEYCLOAK.Keycloak(write_answers(self.root / "missing.env", values))
+
+
+if __name__ == "__main__":
+    unittest.main()

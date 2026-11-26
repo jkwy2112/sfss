@@ -1,4 +1,5 @@
-"""Exercise production cookie/CSRF, gateway TLS, Keycloak SSO sign-in and the ClamAV flow."""
+"""Exercise production cookie/CSRF, gateway TLS, the strict landing entry, sign-in through an independently
+deployed identity provider (HTTPS) and the ClamAV flow."""
 import base64
 import hashlib
 import html
@@ -8,11 +9,9 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
-from urllib.parse import urlencode, urljoin
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
-KEYCLOAK = "http://keycloak:8080/realms/sfss"
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # 夹具的 Keycloak 只在本机回环，不经任何代理
+from prepare import KEYCLOAK_HOST, LANDING_HOST, PORTAL_HOSTS, ZONES
 
 
 def update_cookies(pairs, jar=None):
@@ -54,6 +53,9 @@ class Smoke:
         self.cmd = ["docker", "compose", "--env-file", env, "-p", project, "-f", compose, "-f", override]
         self.accounts = json.loads((self.root / "credentials.json").read_text())
         self.settings = json.loads((self.root / "qa.json").read_text())
+        self.keycloak = f"https://{KEYCLOAK_HOST}:8443/realms/sfss"
+        # 夹具容器在内部网络里直连各容器（容器端口 8443）；宿主机发布端口只供 operations.py 使用。
+        self.landing = f"https://{LANDING_HOST}:8443"
         self.cookies = {}
         self.count = 0
 
@@ -63,14 +65,17 @@ class Smoke:
         self.count += 1
         print(f"PASS {self.count}: {message}", flush=True)
 
-    def fetch(self, zone, url, method="GET", raw=None, headers=None):
+    def fetch(self, zone, url, method="GET", raw=None, headers=None, sni=None):
         """One request from the zone's isolated client container; redirects are returned, never followed."""
         request = {"url": url, "method": method, "headers": headers or {},
                    "body": base64.b64encode(raw or b"").decode()}
+        if sni:
+            request["sni"] = sni
         result = subprocess.run(self.cmd + ["exec", "-T", "qa-"+zone, "python3", "/qa/client.py"],
                                 input=json.dumps(request), text=True, capture_output=True)
         if result.returncode:
-            raise RuntimeError(f"{zone} transport failed: {result.stderr[-800:]}")
+            detail = (result.stderr.strip().splitlines() or ["transport failed"])[-1][:160]
+            raise RuntimeError(f"{zone} transport failed: {detail}")
         result = json.loads(result.stdout)
         result["pairs"] = [[name, value] for name, value in result.pop("header_list")]
         result["headers"] = dict(result["pairs"])          # 单值视图：重名响应头取最后一个
@@ -94,21 +99,21 @@ class Smoke:
         if isinstance(raw, tuple):
             raw, digest = raw
             headers["X-Part-SHA256"] = digest
-        return self.fetch(zone, f"https://{hostname or zone+'-in.sfss.example.internal'}:8443{path}", method, raw, headers)
+        return self.fetch(zone, f"https://{hostname or PORTAL_HOSTS[zone]}:8443{path}", method, raw, headers)
 
     def wait_keycloak(self):
-        url = f"http://127.0.0.1:{self.settings['keycloak_port']}/realms/sfss/.well-known/openid-configuration"
-        for _ in range(90):
+        """Keycloak must answer over HTTPS with a certificate issued by the deployment's trusted CA."""
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
             try:
-                request = urllib.request.Request(url, headers={"Host": "keycloak:8080"})
-                with OPENER.open(request, timeout=5) as response:
-                    if response.status == 200 and json.load(response).get("issuer") == KEYCLOAK:
-                        self.check(True, "Keycloak imported the sfss realm and publishes its OpenID discovery")
-                        return
-            except OSError:
-                pass
+                response = self.fetch("green", self.keycloak + "/.well-known/openid-configuration")
+                if response["status"] == 200 and response["json"].get("issuer") == self.keycloak:
+                    self.check(True, "Keycloak serves HTTPS with a trusted certificate and publishes its discovery")
+                    return
+            except RuntimeError:
+                pass                                   # 容器仍在启动
             time.sleep(2)
-        raise RuntimeError("Keycloak realm was not ready after 180 seconds")
+        raise RuntimeError("Keycloak was not ready over HTTPS after 240 seconds")
 
     def wait_ready(self):
         for _ in range(120):
@@ -130,26 +135,29 @@ class Smoke:
         back to the SFSS callback. Returns the session cookie, or None when Keycloak rejected the credentials.
         """
         password = self.accounts[user] if password is None else password
-        start = self.fetch(zone, f"https://{zone}-in.sfss.example.internal:8443/v1/auth/sso/login")
+        start = self.fetch(zone, f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/login")
         authorize = start["headers"].get("Location", "")
-        self.check(start["status"] == 302 and authorize.startswith(KEYCLOAK + "/protocol/openid-connect/auth"),
-                   f"{zone} SSO entry redirects to Keycloak's authorization endpoint")
+        self.check(start["status"] == 302 and authorize.startswith(self.keycloak + "/protocol/openid-connect/auth"),
+                   f"{zone} SSO entry redirects to Keycloak's authorization endpoint (core verified Keycloak over HTTPS)")
+        forwarded = (parse_qs(urlsplit(authorize).query).get("redirect_uri") or [""])[0]
+        self.check(forwarded == f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback",
+                   f"{zone} portal forwards the original host and port for the SSO callback")
         page = self.fetch(zone, authorize)
         action, fields = login_form(page["text"])
         cookie, jar = update_cookies(page["pairs"])
         self.check(page["status"] == 200 and bool(action) and bool(cookie),
-                   "Keycloak serves its login page over the isolated identity network")
+                   "Keycloak serves its login page over HTTPS")
         body = urlencode({**fields, "username": user, "password": password, "credentialId": ""}).encode()
         answer = self.fetch(zone, urljoin(authorize, action), "POST", body,
                             {"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie})
         cookie, jar = update_cookies(answer["pairs"], jar)
         location = answer["headers"].get("Location", "")
         hops = 0
-        while location.startswith(KEYCLOAK) and hops < 5:       # Keycloak 内部跳转（如口令错误回到登录页）
+        while location.startswith(self.keycloak) and hops < 5:       # Keycloak 内部跳转（如口令错误回到登录页）
             step = self.fetch(zone, location, headers={"Cookie": cookie})
             cookie, jar = update_cookies(step["pairs"], jar)
             location, hops = step["headers"].get("Location", ""), hops + 1
-        portal = f"https://{zone}-in.sfss.example.internal/v1/auth/sso/callback?"
+        portal = f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback?"
         if not location.startswith(portal):
             return None
         done = self.fetch(zone, location)
@@ -188,6 +196,35 @@ class Smoke:
             time.sleep(1)
         raise RuntimeError("scan verdict deadline exceeded")
 
+    def landing_checks(self):
+        """The entry routes strictly by source network and exposes nothing else."""
+        expected = self.settings["landing"]
+        for zone in ("green", "red"):
+            answer = self.fetch(zone, self.landing + "/")
+            self.check(answer["status"] == 302 and answer["headers"].get("Location") == expected[zone],
+                       f"landing entry routes a visitor from the {zone} network to the {zone} portal")
+        self.check(self.fetch("admin", self.landing + "/")["status"] == 403,
+                   "landing entry does not treat the management network as a data zone")
+        answer = self.fetch("green", self.landing + "/admin")
+        self.check(answer["status"] == 404, "landing entry hides /admin from data-zone networks")
+        answer = self.fetch("admin", self.landing + "/admin")
+        self.check(answer["status"] == 302 and answer["headers"].get("Location") == expected["admin"],
+                   "landing entry routes management networks to the admin portal")
+        answer = self.fetch("green", self.landing + "/", "POST", b"payload")
+        self.check(answer["status"] == 405, "landing entry refuses methods other than GET/HEAD")
+        answer = self.fetch("green", self.landing + "/v1/me")
+        self.check(answer["status"] == 404 and "Set-Cookie" not in answer["headers"],
+                   "landing entry proxies no API and sets no cookie")
+        answer = self.fetch("green", self.landing + "/")
+        self.check("Strict-Transport-Security" in answer["headers"] and "Content-Security-Policy" in answer["headers"],
+                   "landing entry sends strict transport and content security headers")
+        try:
+            self.fetch("green", self.landing + "/", sni="unrelated.example.internal")
+            rejected = False
+        except RuntimeError:
+            rejected = True
+        self.check(rejected, "landing entry rejects a TLS handshake for a foreign server name")
+
     def run(self):
         self.wait_keycloak()
         self.wait_ready()
@@ -207,6 +244,7 @@ class Smoke:
         self.check(self.request("admin", "/v1/admin/network-policy", "PUT", {
             "inbound_upload_cidrs": self.settings["upload_cidrs"]}, cookie=admin)["status"] == 200,
             "synthetic isolated green source policy provisioned")
+        self.landing_checks()
         args = {"direction":"inbound", "filename":"csrf.txt", "total_size":1}
         self.check(self.request("green", "/v1/uploads", "POST", args, cookie=alice_green, csrf=False)["status"] == 403,
                     "cookie mutation without CSRF header denied")
@@ -226,7 +264,7 @@ class Smoke:
                     "upload route absent at the red edge")
         self.check(self.request("green", "/v1/admin/network-policy", cookie=alice_green)["status"] == 404,
                     "admin metadata route absent at the green edge")
-        self.check(self.request("green", "/health", hostname="admin-in.sfss.example.internal")["status"] == 403,
+        self.check(self.request("green", "/health", hostname=PORTAL_HOSTS["admin"])["status"] == 403,
                     "admin gateway source CIDR rejects a green zone client")
         corrupt = self.request("green", "/v1/uploads", "POST", args, cookie=alice_green)["json"]["id"]
         self.check(self.request("green", f"/v1/uploads/{corrupt}/parts/1", "PUT", raw=(b"x", "0"*64), cookie=alice_green)["status"] == 422,
@@ -248,7 +286,8 @@ class Smoke:
         result = self.request("red", f"/v1/objects/{obj}/download", cookie=alice_red)
         self.check(result["status"] == 200 and hashlib.sha256(result["payload"]).digest() == hashlib.sha256(data).digest(),
                     "released object and SSO cookie survive a core restart")
-        print(f"ALL {self.count} CHECKS PASSED: Keycloak SSO + production settings + real ClamAV; the target enterprise identity provider remains untested.")
+        print(f"ALL {self.count} CHECKS PASSED: Keycloak SSO over HTTPS + landing entry + production settings + real ClamAV; "
+              "S3 storage and the target enterprise identity provider are not exercised.")
 
 
 if __name__ == "__main__":

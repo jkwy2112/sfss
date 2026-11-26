@@ -1,10 +1,24 @@
 # 单机入站生产模式 Docker 部署包
 
-> SFSS 通过 Keycloak OIDC 登录，不直接访问 LDAP。企业 LDAP 联邦仍在 Keycloak 内配置。
+> 登录对接**独立部署**的 Keycloak（标准 OIDC）；本部署包不运行身份服务，也不直接访问 LDAP。
+> Keycloak 的部署物料见 [deploy/keycloak-standalone](../keycloak-standalone/README.md)。
 
-本包运行独立入站系统：绿区上传 → 隔离 → ClamAV/YARA → 放行 → 同一身份红区下载。SFSS 使用 `production + inbound + ldap`，保留配置指纹、精确运行时版本、可信网关、秘密文件、私有数据目录等生产门禁。
+本包在一台主机上运行入站系统：绿区上传 → 隔离 → ClamAV/YARA → 放行 → 同一身份红区下载。
+SFSS 以 `production + inbound` 运行，保留配置指纹、精确运行时版本、可信网关、秘密文件、私有数据目录等生产门禁。
 
-单台机器上的 Docker 网络用于模拟区域入口。实际绿/蓝/红分区、目标 AD、PKI、负载与恢复 SLO 仍按 [生产验收清单](../../docs/PRODUCTION_ACCEPTANCE.md) 验证。SQLite/本地存储仍是单节点候选架构。
+**从裸机到部署完成，按 [PRODUCTION-DEPLOY.md](PRODUCTION-DEPLOY.md) 操作**（总入口 `stack.sh`）；
+本文档说明包的组成、底层命令与日常维护。
+
+## 组成
+
+| 文件 | 作用 |
+|---|---|
+| `stack.sh` / `stack.py` | 部署总入口：体检、主机初始化、AD CS 证书、内部证书、部署、验证与维护 |
+| `answers.production.env.example` | 生产应答文件模板，**每个参数都有功能说明** |
+| `manage.sh` / `manage.py` | 底层受审操作（锁定镜像、prepare、build、初始化、预检、启停、备份），`stack.sh` 的每一步都调用它 |
+| `compose.yaml` | 容器编排定义 |
+| `smoke.sh` / `smoke-test/` | 隔离冒烟测试：用一次性的身份源验证整条链路 |
+| `PRODUCTION-PARAMS.md` | 应答参数的补充约束 |
 
 ## 容器与入口
 
@@ -12,39 +26,33 @@
 |---|---|---|
 | core | 非 root SFSS，Unix socket | 无 |
 | blue | mTLS 入口，连接共享 Unix socket | 无 |
-| clamav | 内部扫描服务，只读病毒库 | 无 |
-| green | 上传门户与 multipart API | 默认 `127.0.0.1:8443` |
-| red | 本人放行文件下载门户 | 默认 `127.0.0.1:8444` |
-| admin | 来源 CIDR 受限的管理入口 | 默认 `127.0.0.1:8445` |
+| green | 上传门户与 multipart API | `BIND_ADDRESS:GREEN_PORT` |
+| red | 本人放行文件下载门户 | `BIND_ADDRESS:RED_PORT` |
+| admin | 来源 CIDR 受限的管理入口 | `BIND_ADDRESS:ADMIN_PORT` |
+| landing | 统一入口：按来源网段把访客跳转到所属门户 | `BIND_ADDRESS:LANDING_PORT`（生产用 443） |
+| clamav / updater | 内部扫描服务与独立的病毒库更新器 | 无 |
+| minio | 对象存储（可选），隔离的内部网络 | 无 |
 
-核心和 Nginx 使用 UID/GID `10001:10001`。每个网关只挂载自己的服务端/客户端证书及蓝区信任材料。核心挂载 YARA 规则、自己的凭据和数据，使用只读根文件系统；数据和 socket 是显式可写挂载。
+核心和 Nginx 使用 UID/GID `10001:10001`，只读根文件系统、移除全部能力。每个网关只挂载自己的证书及蓝区信任材料。
+核心挂载 YARA 规则、自己的凭据、数据，以及**唯一的一份 TLS 信任包**（锁定镜像的系统根证书加运维批准的企业 CA，
+核心据此信任身份源的 HTTPS 证书）。
 
-门户使用不同主机名，避免 host-only cookie 在同一主机名不同端口之间冲突：
-
-```text
-127.0.0.1 green-in.sfss.example.internal red-in.sfss.example.internal admin-in.sfss.example.internal
-```
-
-这是本机测试的 hosts 映射。远程访问时应使用实际 DNS/IP，并明确配置 `BIND_ADDRESS`、来源 CIDR 和宿主机防火墙。
+门户使用不同主机名，避免 host-only cookie 在同一主机名不同端口之间冲突。用户只需记住统一入口的域名；
+三个门户的域名与端口写入 DNS 和应答文件即可。
 
 ## 先跑隔离验证
 
-需要 Linux 容器模式的 Docker/Compose、宿主机 Python 3、OpenSSL 和足够的内存、磁盘。第一次构建需要访问批准的镜像/软件源；Docker Desktop 可用于验证。
+需要 Linux 容器模式的 Docker/Compose、宿主机 Python 3、OpenSSL 和足够的内存、磁盘。第一次构建需要访问批准的镜像/软件源。
 
 ```bash
 cd deploy/docker-production-inbound
 ./smoke.sh
 ```
 
-测试生成两天有效的独立 PKI、临时 Keycloak realm 和专用状态目录，运行真实 OIDC 授权码登录、ClamAV/YARA 和生产 cookie/CSRF 流程。不涉及真实企业目录、现有 Keycloak 数据或病毒库刷新操作。
-
-如需保留容器并在浏览器上传下载：
-
-```bash
-./smoke.sh --keep
-```
-
-镜像站不可达时，可以显式使用已缓存且保留 registry digest 的镜像，例如本次验证使用：
+冒烟按生产的对接方式验证整条链路：部署里没有身份服务，夹具自己拉起一个**一次性的 Keycloak**（HTTPS、只读根、
+严格域名）作为身份源，并把客户端密钥以文件形式交给部署；核心通过信任包信任它的证书。覆盖登录、统一入口的来源网段路由、
+ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，以及宿主机入口和离线备份恢复。
+不涉及真实企业目录、现有 Keycloak 数据或病毒库刷新。
 
 ```bash
 ./smoke.sh --keep --offline-images \
@@ -53,43 +61,31 @@ cd deploy/docker-production-inbound
   --clamav-image docker.m.daocloud.io/clamav/clamav:1.5.4
 ```
 
-这些示例版本不能代替正式发布的镜像审查。`--offline-images` 只省略基础镜像拉取；首次构建仍需访问软件源获取 YARA 等依赖。Keycloak 镜像可用 `--sso-image` 指定经批准的来源。
+`--keep` 保留容器以便在浏览器里操作（脚本输出地址、测试 CA 与账号文件位置）。`--offline-images` 省略基础镜像拉取，
+首次构建仍需访问软件源。这些示例版本不能代替正式发布的镜像审查。测试证书只有两天有效期。
+冒烟不包含对象存储；对象存储与完整部署流程由 `stack.sh` 的部署联调覆盖（见 PRODUCTION-DEPLOY.md 的自检记录）。
 
-以脚本输出为准：它会显示实际端口、状态目录、测试 CA 和私密账号文件的位置。冒烟登录在隔离网络内执行；宿主机浏览器打开门户时需导入测试 CA 并设置各自的主机名，不能直接访问容器内部的测试 issuer。测试结束按输出清理该专用项目；普通停止不会删除持久化数据。
+## 底层命令
 
-## 配置 Keycloak 和正式 PKI
-
-1. 将 `answers.env.example` 复制到仓库外的私密应答文件，权限 `0600`。这是 literal `KEY=value` 文件，管理工具不会把它作为 shell 执行。
-2. 填写 OIDC issuer、客户端 ID、各门户精确 HTTPS 回调地址、引导管理员、管理来源 CIDR、发布标识和存储容量。仅在隔离测试网络中允许明文 issuer；正式环境应提供浏览器和核心都信任的 HTTPS issuer，并关闭 `SFSS_SSO_ALLOW_INSECURE_ENDPOINT`。
-3. 准备经过审查的 YARA 规则，以及下表的 TLS 文件。输入文件位于 `HOST_TLS_DIR`；准备工具将所需文件分别复制到组件挂载目录。
-
-| 输入子目录 | 文件 |
-|---|---|
-| blue | `server.pem`、`server-key.pem`、`client-ca.pem`、`client-ca.crl.pem` |
-| green / red / admin | 各自的 `server.pem`、`server-key.pem`、`client.pem`、`client-key.pem`、`blue-ca.pem`、`blue-ca.crl.pem` |
-
-蓝区服务端 SAN 必须含 `blue-in-sfss.internal`，门户证书 SAN 必须包含对应入口主机名；三个网关客户端 CN 分别为 `sfss-green-gateway`、`sfss-red-gateway`、`sfss-admin-gateway`。
-
-状态与凭据必须在两个独立的仓库外目录。准备工具只处理全新状态目录；已有数据库和权限异常不能通过再次 prepare 自动修复。
+日常使用 `stack.sh` 即可。下面的 `manage.sh` 命令是它调用的底层受审操作，供排障和脚本化使用：
 
 ```bash
-./manage.sh --env /path/to/inbound.answers.env lock-images
-./manage.sh --env /path/to/inbound.answers.env lock-sso
-./manage.sh --env /path/to/inbound.answers.env prepare
-./manage.sh --env /path/to/inbound.answers.env build
-./manage.sh --env /path/to/inbound.answers.env initialize
-./manage.sh --env /path/to/inbound.answers.env preflight
-./manage.sh --env /path/to/inbound.answers.env up
-./manage.sh --env /path/to/inbound.answers.env status
+./manage.sh --env /path/to/answers.env lock-images     # 输入镜像源 → 不可变摘要
+./manage.sh --env /path/to/answers.env lock-s3         # 可选：锁定对象存储镜像
+./manage.sh --env /path/to/answers.env prepare         # 全新的状态目录：渲染配置、复制证书与信任包、生成秘密
+./manage.sh --env /path/to/answers.env build           # 构建核心与更新器镜像
+./manage.sh --env /path/to/answers.env initialize      # 新数据库 + 配置指纹（对象存储：并创建功能桶）
+./manage.sh --env /path/to/answers.env up              # 严格预检通过后启动
+./manage.sh --env /path/to/answers.env status
 ```
 
-`lock-images` 将输入镜像源解析并记录为不可变摘要，构建后核心也以镜像内容 ID 运行。`initialize` 仅接受新数据库并记录配置指纹；`up` 在离线严格预检通过后启动。需要 Docker daemon 权限；正式 `/srv`、`/etc` 路径的创建需相应宿主机权限。
+`prepare` 只接受全新的状态目录；已有数据库和权限异常不能通过再次 `prepare` 自动修复。需要 Docker 权限；
+正式 `/srv`、`/etc` 路径的创建需要相应宿主机权限。
 
-首次 `prepare` 为内置 Keycloak 生成机密客户端及导入文件。Keycloak 启动时不会覆盖已有 realm；请通过 Keycloak 管理界面配置企业联邦、变更回调或轮换密钥。将导入文件视同密钥保管。
+启动后，管理员需在 `/admin` 配置实际绿区上传 CIDR，默认仅允许本机。配置变更或凭据/规则轮换后停止业务，
+记录批准的新指纹、运行预检再启动。不要手工关闭门禁让容器继续服务。
 
-默认上传最大 2 GiB、分片 32 MiB、磁盘保留 100 GiB。测试环境显式使用至少 1 GiB 保留空间；正式值需要按数据量、组装副本、扫描临时空间和备份容量测量。
-
-启动后，管理员需在 `/admin` 配置实际绿区上传 CIDR，默认仅允许本机。配置变更或凭据/规则轮换后停止业务，记录批准的新指纹、运行预检再启动。不要手工关闭门禁让容器继续服务。
+默认上传最大 2 GiB、分片 32 MiB、磁盘保留 100 GiB。正式值需要按数据量、组装副本、扫描临时空间和备份容量测量。
 
 ## 停止、备份与审计
 
@@ -165,7 +161,7 @@ ClamAV 连接超时为 15 秒，健康检查保持短超时；`SFSS_CLAMAV_SCAN_
   --compose-override /tmp/sfss-production-qa-i1bs5se2/qa-compose.json
 ```
 
-`--compose-override` 可用于 `apply-clamav` 和 `update-domain`，允许增加测试网络与辅助服务，不允许覆盖正式组件的镜像、挂载、命令、环境、权限或基础网络配置。既有测试身份服务和客户端保持保留，该命令不会删除容器网络。
+`--compose-override` 可用于 `apply-clamav`、`enable-s3` 和 `update-domain`，允许增加测试网络与辅助服务（例如冒烟夹具的一次性身份源与客户端容器），不允许覆盖正式组件的镜像、挂载、命令、环境、权限或基础网络配置。该命令不会删除容器网络。
 
 也可分步执行：
 
@@ -175,13 +171,13 @@ ClamAV 连接超时为 15 秒，健康检查保持短超时；`SFSS_CLAMAV_SCAN_
 ./manage.sh --env /path/to/inbound.answers.env up
 ```
 
-`up` 包含严格预检。隔离 Keycloak 测试实例需保留其 QA override，启动仍使用 smoke 输出的完整 Compose 命令。修改其他应用策略通常需要生产核心的指纹/预检/重启流程，只有扫描器本身的配置变更才要求读取新的 ClamAV 配置；预检流程会重新创建扫描器确保配置加载。
+`up` 包含严格预检。对冒烟保留的实例操作时需携带其 QA override，启动仍使用 smoke 输出的完整 Compose 命令。修改其他应用策略通常需要生产核心的指纹/预检/重启流程，只有扫描器本身的配置变更才要求读取新的 ClamAV 配置；预检流程会重新创建扫描器确保配置加载。
 
 其他部署方式可用 `SFSS_CLAMAV_CONFIG_FILE` 指向只读挂载的 ClamAV 配置，以显示当前值；未提供配置文件时字段禁用，不能假称已修改远端扫描器。配置暂存值与部署配置不一致时，生产运行门禁和预检都会拒绝放行。
 
 ### 一键更新入口域名和证书
 
-先由公司 CA 签发覆盖新域名 SAN 的服务端证书，准备 PEM 证书链及匹配的未加密私钥，再执行：
+先由公司 CA 签发覆盖新域名 SAN 的服务端证书，准备 PEM 证书链及匹配的未加密私钥，再执行（只更换证书、不换域名时用 `stack.sh renew`）：
 
 ```bash
 ./manage.sh --env /path/to/inbound.answers.env update-domain \

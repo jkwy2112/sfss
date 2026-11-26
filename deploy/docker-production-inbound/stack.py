@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""SFSS V1 入站生产部署总入口：从裸机到部署完成，每个阶段一条命令。
+
+    stack.sh --env <answers.env> <command> [options]
+
+按顺序执行：
+  check-host        只读体检：应答文件、操作系统、Docker、目录、端口、DNS、部署输入
+  bootstrap         安装 Docker Engine 与 Compose，创建部署目录（幂等）
+  certs request     为 AD CS 签发的证书生成私钥和 CSR，并产出提交用的 Windows 批处理
+  certs import      校验取回的证书并安装到 TLS 输入目录
+  pki init          生成内部 mTLS 证书（蓝区入口 + 三个区域网关）
+  deploy            锁定镜像 → prepare → build → initialize → 预检 → 启动 → 验证
+  verify            部署后验证：容器、证书链、就绪、身份源对接、统一入口、路由隔离
+
+运行维护：
+  status | start | stop | backup | export-audit | restore-drill
+  renew             更换一张企业 CA 签发的证书（门户 / 统一入口）
+  pki rotate        轮换内部 mTLS 证书
+  admin-password    为平台管理员设置本地应急口令（交互式）
+
+设计约束：本部署不运行身份服务——登录对接独立部署的 Keycloak（标准 OIDC）；证书私钥在本机
+生成、不出主机；口令与客户端密钥只从私有文件读取；任何校验失败都停止并保留现场。
+本入口复用同目录 manage.py 的全部受审操作，不绕过它的生产门禁。
+"""
+import argparse
+import importlib.util
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlencode, urlparse
+
+HERE = Path(__file__).resolve().parent
+
+
+def _shared(name, path):
+    """同一进程内只加载一次：两个部署包与测试用的是同一份函数和异常类对象。"""
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, path)
+        sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules[name])
+    return sys.modules[name]
+
+MANAGE = _shared("sfss_manage", HERE / "manage.py")
+COMMON = _shared("sfss_deploy_common", HERE.parent / "deploy_common.py")
+DeployError, log, step, require, sh = COMMON.DeployError, COMMON.log, COMMON.step, COMMON.require, COMMON.sh
+
+PUBLIC_ROLES = ("green", "red", "admin", "landing")       # 企业 CA 签发、由浏览器访问的证书
+ZONE_ROLES = ("green", "red", "admin")
+GATEWAY_COMMON_NAMES = {zone: f"sfss-{zone}-gateway" for zone in ZONE_ROLES}
+BLUE_COMMON_NAME = "blue-in-sfss.internal"
+INTERNAL_FILES = {"blue": ("server.pem", "server-key.pem", "client-ca.pem", "client-ca.crl.pem"),
+                  **{zone: ("client.pem", "client-key.pem", "blue-ca.pem", "blue-ca.crl.pem") for zone in ZONE_ROLES}}
+SERVICES = ("core", "blue", "green", "red", "admin", "landing", "updater", "clamav")
+# 内部 CA 的 CRL 有效期很长：CRL 一旦过期，网关与蓝区之间的 mTLS 会整体中断。
+INTERNAL_DEFAULTS = {"ca_days": 3650, "leaf_days": 825, "crl_days": 3650}
+
+# 一次性特权容器：以服务账号的属主和权限把新证书写入状态目录（先保留旧文件），核心容器不参与。
+INSTALL_SCRIPT = """import json,os,shutil,stat,sys
+from pathlib import Path
+plan=json.loads(sys.argv[1])
+tls=Path('/tls'); change=Path('/change')
+for role,entries in plan.items():
+ target=tls/role
+ if not target.is_dir(): raise SystemExit('unknown TLS role directory: '+role)
+ for name,mode in entries.items():
+  staged=change/(role+'__'+name)
+  if not stat.S_ISREG(staged.lstat().st_mode): raise SystemExit('staged file is missing: '+name)
+  current=target/name
+  if current.exists() or current.is_symlink():
+   if not stat.S_ISREG(current.lstat().st_mode): raise SystemExit('TLS target must be a regular file')
+   kept=change/'previous'/role/name
+   kept.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+   if not kept.exists(): shutil.copy2(current,kept)
+  fd=os.open(current,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o400)
+  with os.fdopen(fd,'wb') as stream:
+   stream.write(staged.read_bytes()); stream.flush()
+   os.fchown(stream.fileno(),10001,10001); os.fchmod(stream.fileno(),mode); os.fsync(stream.fileno())
+print('installed')
+"""
+
+
+def history_root(stack, name):
+    path = stack.stack_dir / name
+    path.mkdir(mode=0o700, exist_ok=True)
+    path.chmod(0o700)
+    return path
+
+
+class Stack:
+    def __init__(self, answers):
+        self.answers = Path(answers).absolute()
+        self.deployment = MANAGE.Deployment(self.answers)     # 复用管理器的全部应答校验与派生值
+        self.values = self.deployment.values
+        self.state, self.secrets = self.deployment.state, self.deployment.secrets
+        self.config = self.deployment.config
+        self.tls_input = Path(self.values["HOST_TLS_DIR"])
+        self.stack_dir = Path(self.values.get("STACK_DIR", "") or "")
+        require(self.stack_dir.is_absolute() and self.stack_dir == self.stack_dir.resolve(),
+                "STACK_DIR must be an absolute canonical path (private keystore and enrollment workspace)")
+        require(MANAGE.outside(self.stack_dir, MANAGE.REPO) and self.stack_dir != Path("/"),
+                "STACK_DIR must be outside the source repository")
+        for other in (self.state, self.secrets):
+            require(MANAGE.outside(self.stack_dir, other) and MANAGE.outside(other, self.stack_dir),
+                    "STACK_DIR must be a separate tree from the state and secrets directories")
+        require(self.deployment.landing_enabled(),
+                "the production stack requires the landing entry (LANDING_DOMAIN and LANDING_* values)")
+        self.bind = self.values.get("BIND_ADDRESS", "127.0.0.1")
+        self.ports = {role: int(self.values[role.upper() + "_PORT"]) for role in PUBLIC_ROLES}
+        landing_hosts = {zone: urlparse(self.values[f"LANDING_{zone.upper()}_URL"]).hostname.lower() for zone in ZONE_ROLES}
+        explicit = {zone: self.values.get(zone.upper() + "_HOSTNAME", "").strip().lower() for zone in ZONE_ROLES}
+        for zone in ZONE_ROLES:
+            require(not explicit[zone] or explicit[zone] == landing_hosts[zone],
+                    f"{zone.upper()}_HOSTNAME must match the host of LANDING_{zone.upper()}_URL ({landing_hosts[zone]})")
+        self.hostnames = {**{zone: explicit[zone] or landing_hosts[zone] for zone in ZONE_ROLES},
+                          "landing": self.values["LANDING_DOMAIN"].strip().lower()}
+        # 核心按浏览器访问的 Host 构造登录回调地址：每个门户的主机名都必须是某条已登记回调地址的主机名，
+        # 否则身份源会拒绝登录。
+        try:
+            callback_hosts = {urlparse(uri.strip()).hostname for uri in
+                              self.values.get("SFSS_SSO_REDIRECT_URIS", "").replace(" ", ",").split(",") if uri.strip()}
+        except ValueError as exc:
+            raise DeployError("SFSS_SSO_REDIRECT_URIS contains an invalid address") from exc
+        for zone in ZONE_ROLES:
+            require(self.hostnames[zone] in callback_hosts,
+                    f"the {zone} portal hostname {self.hostnames[zone]} is not the host of any SFSS_SSO_REDIRECT_URIS entry")
+        self.ca_file = Path(self.values["TRUSTED_CA_FILE"]).absolute() if self.values.get("TRUSTED_CA_FILE", "").strip() else None
+        issuer_host = MANAGE._sso_issuer(self.values)[1]
+        require(issuer_host not in set(self.hostnames.values()),
+                "the identity provider hostname must differ from every portal and landing hostname")
+
+    # ---- 基础设施 -------------------------------------------------------
+    @property
+    def keystore(self):
+        return self.stack_dir / "keystore"
+
+    @property
+    def enrollment(self):
+        return self.stack_dir / "enrollment"
+
+    def ensure_workspace(self, *names):
+        for path in (self.stack_dir, *(self.stack_dir / name for name in names)):
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.chmod(0o700)
+
+    def manage(self, command, *arguments, output=False):
+        result = sh(["bash", HERE / "manage.sh", "--env", self.answers, command, *arguments], check=False)
+        if result.returncode:
+            lines = (result.stdout + result.stderr).decode("utf-8", "replace").strip().splitlines()
+            raise DeployError(f"manage.sh {command} failed:\n    " + "\n    ".join(lines[-6:]))
+        if not output:
+            return None
+        lines = [line for line in result.stdout.decode().splitlines() if line.startswith("{")]
+        require(lines, f"manage.sh {command} produced no JSON result")
+        return json.loads(lines[-1])
+
+    def compose_command(self, *arguments):
+        return ["docker", "compose", "--env-file", self.config / "compose.env", "-p", self.values["COMPOSE_PROJECT_NAME"],
+                "-f", HERE / "compose.yaml", *arguments]
+
+    def containers(self):
+        result = sh(self.compose_command("ps", "--all", "--format", "json"), check=False)
+        if result.returncode or not result.stdout.strip():
+            return {}
+        text = result.stdout.decode()
+        rows = json.loads(text) if text.strip().startswith("[") else [json.loads(line) for line in text.splitlines()]
+        return {row["Service"]: row for row in rows}
+
+    def expected_services(self):
+        return list(SERVICES) + (["minio"] if self.values.get("SFSS_STORAGE_BACKEND") == "s3" else [])
+
+    # ---- check-host ------------------------------------------------------
+    def check_host(self):
+        step("应答文件")
+        log(f"answers parsed and validated: {self.answers}")
+        print(f"     project={self.values['COMPOSE_PROJECT_NAME']} release={self.values['SFSS_RELEASE_ID']} "
+              f"storage={self.values.get('SFSS_STORAGE_BACKEND', 'local')}")
+        for role in PUBLIC_ROLES:
+            print(f"     {role:<8} https://{self.hostnames[role]}:{self.ports[role]}")
+        sso = self.deployment.sso_settings()
+        print(f"     identity provider {sso['issuer']} (client {sso['client_id']}, independently deployed)")
+        paths = [("state", self.state), ("secrets", self.secrets), ("TLS input", self.tls_input), ("stack", self.stack_dir)]
+        ports = [(role, port) for role, port in self.ports.items()]
+        issuer = urlparse(sso["issuer"])
+        findings = COMMON.host_audit(self.values, paths, ports,
+                                     [(role, self.hostnames[role]) for role in PUBLIC_ROLES] + [("identity provider", issuer.hostname)],
+                                     self.bind, int(self.values.get("CHECK_MIN_FREE_BYTES", str(102 * 2**30))))
+        step("部署输入")
+        record = lambda level, message: findings.append((level, message)) or print(f"{level}: {message}", flush=True)
+        rules = Path(self.values["SFSS_YARA_RULES"])
+        record("PASS" if rules.is_file() else "FAIL", f"YARA rules {rules}")
+        try:
+            COMMON.private_file(self.values, "SFSS_SSO_CLIENT_SECRET_SOURCE", minimum=32, label="identity provider client secret")
+            record("PASS", f"identity provider client secret file {self.values['SFSS_SSO_CLIENT_SECRET_SOURCE']} is private and valid")
+        except DeployError as exc:
+            record("FAIL", str(exc))
+        if self.ca_file:
+            try:
+                record("PASS", f"enterprise CA bundle {self.ca_file}: {len(COMMON.read_certificates(self.ca_file))} certificate(s)")
+            except (DeployError, OSError) as exc:
+                record("FAIL", str(exc))
+        else:
+            record("WARN", "TRUSTED_CA_FILE is not set: the core will trust only public CAs")
+        missing = [f"{role}/{name}" for role, names in self.deployment.tls_files().items() for name in names
+                   if not (self.tls_input / role / name).is_file()]
+        record("PASS" if not missing else "WARN",
+               "all TLS input files are present" if not missing else
+               "TLS input files not ready yet: " + ", ".join(missing) + " (certs import + pki init)")
+        step("结果")
+        require(not COMMON.report(findings), "check-host found blocking problems")
+        log("check-host passed")
+
+    # ---- bootstrap -------------------------------------------------------
+    def bootstrap(self):
+        COMMON.install_docker(self.values.get("DOCKER_INSTALL_MODE", "none").strip().lower(),
+                              self.values.get("OFFLINE_PACKAGE_DIR", ""))
+        engine, compose = COMMON.ensure_docker()
+        for path, mode in ((self.state, 0o755), (self.tls_input, 0o755)):
+            path.mkdir(parents=True, exist_ok=True, mode=mode)
+            path.chmod(mode)
+        # 秘密目录不在这里创建：prepare 要求它要么不存在（由 prepare 创建并交给服务账号），
+        # 要么已是服务账号所有；事先以运维用户创建会被判定为元数据异常。
+        for role in (*PUBLIC_ROLES, "blue"):
+            (self.tls_input / role).mkdir(exist_ok=True, mode=0o755)
+        self.ensure_workspace("keystore", "enrollment")
+        log(f"bootstrap complete: Docker Engine {engine}, Compose {compose}")
+        firewall = ", ".join(f"{port}/tcp ({role})" for role, port in self.ports.items())
+        log(f"open these inbound ports on the host firewall for the approved client networks: {firewall}")
+        log("outbound: the core container must reach the identity provider over HTTPS (443); "
+            "the updater needs the signature mirror")
+
+    # ---- certificates ----------------------------------------------------
+    @property
+    def entries(self):
+        return [(role, self.hostnames[role]) for role in PUBLIC_ROLES]
+
+    def certs_request(self, regenerate=False):
+        self.ensure_workspace("keystore", "enrollment")
+        if regenerate:
+            self.values["REGENERATE_KEYS"] = "1"
+        COMMON.adcs_request(self.enrollment / "outbox", self.keystore / "public", self.entries, self.values,
+                            "stack.sh --env <answers.env>",
+                            "把根 CA 与全部中间 CA 按签发顺序合并成一个 PEM 文件，路径填在应答文件的 `TRUSTED_CA_FILE`："
+                            f"`{self.ca_file or '<set TRUSTED_CA_FILE in the answers>'}`。核心容器据此信任身份源的 HTTPS 证书；"
+                            "导入证书时也用它验证证书链。")
+
+    def certs_import(self, inbox):
+        self.ensure_workspace("keystore", "enrollment")
+        staged = COMMON.adcs_import(inbox, self.keystore / "public", self.entries, self.ca_file,
+                                    int(self.values.get("MIN_CERT_DAYS", "14")))
+        step("安装到 TLS 输入目录")
+        summary = {}
+        for role, (pem, key, facts) in staged.items():
+            COMMON.install_server_certificate(self.tls_input / role, pem, key)
+            summary[role] = {"subject": facts["subject"], "issuer": facts["issuer"],
+                             "not_after": facts["not_after"].strftime("%Y-%m-%d"), "sha256": facts["fingerprint"]}
+        COMMON.write_private(self.enrollment / "imported.json", json.dumps(summary, indent=2) + "\n")
+        log("certificates installed: " + ", ".join(f"{role} (until {item['not_after']})" for role, item in summary.items()))
+
+    # ---- 内部 PKI --------------------------------------------------------
+    def internal_pki(self, renew_ca=False):
+        ca_days = int(self.values.get("INTERNAL_CA_DAYS", INTERNAL_DEFAULTS["ca_days"]))
+        leaf_days = int(self.values.get("INTERNAL_LEAF_DAYS", INTERNAL_DEFAULTS["leaf_days"]))
+        crl_days = int(self.values.get("INTERNAL_CRL_DAYS", INTERNAL_DEFAULTS["crl_days"]))
+        require(1 <= leaf_days < ca_days <= 36500 and leaf_days <= crl_days <= 36500,
+                "INTERNAL_CA_DAYS, INTERNAL_LEAF_DAYS and INTERNAL_CRL_DAYS must satisfy 1 <= leaf < ca and leaf <= crl")
+        store = self.keystore / "internal"
+        store.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # 由系统分配唯一目录名（0700）：同一秒内连续生成也不会撞名。
+        output = Path(tempfile.mkdtemp(prefix="pki-", dir=self.stack_dir))
+        step("内部 CA（蓝区 CA 与网关 CA 相互独立）")
+        cas = {}
+        for name in ("blue", "gateway"):
+            certificate_path, key_path = store / f"{name}-ca.pem", store / f"{name}-ca.key"
+            if renew_ca or not key_path.exists():
+                certificate_path.unlink(missing_ok=True)
+                COMMON.generate_key(key_path, "rsa-3072")
+                COMMON.openssl("req", "-x509", "-key", key_path, "-sha256", "-days", ca_days,
+                               "-subj", f"/CN=SFSS-{name}-CA/O=SFSS internal mTLS",
+                               "-addext", "basicConstraints=critical,CA:TRUE",
+                               "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", certificate_path)
+                certificate_path.chmod(0o644)
+                log(f"{name}-ca: created, valid {ca_days} days")
+            (store / f"{name}.index").touch()
+            if not (store / f"{name}.crlnumber").exists():
+                (store / f"{name}.crlnumber").write_text("1000\n")
+            (store / f"{name}.cnf").write_text(
+                "[ca]\ndefault_ca=defaults\n[defaults]\n"
+                f"database={store / (name + '.index')}\ncrlnumber={store / (name + '.crlnumber')}\n"
+                f"certificate={certificate_path}\nprivate_key={key_path}\ndefault_md=sha256\ndefault_crl_days={crl_days}\n")
+            cas[name] = (certificate_path, key_path)
+        step("签发内部服务端与网关客户端证书")
+        blue_key = output / "blue-server.key"
+        COMMON.generate_key(blue_key, "rsa-2048")
+        self.internal_issue(cas["blue"], BLUE_COMMON_NAME, blue_key, output / "blue-server.pem", leaf_days,
+                            "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                            "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:" + BLUE_COMMON_NAME + "\n")
+        for zone, common_name in GATEWAY_COMMON_NAMES.items():
+            key = output / f"{zone}-client.key"
+            COMMON.generate_key(key, "rsa-2048")
+            self.internal_issue(cas["gateway"], common_name, key, output / f"{zone}-client.pem", leaf_days,
+                                "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                                "extendedKeyUsage=clientAuth\n")
+        for name, (certificate_path, _key) in cas.items():
+            COMMON.openssl("ca", "-config", store / f"{name}.cnf", "-gencrl", "-out", output / f"{name}-ca.crl.pem")
+        step("整理为部署所需的目录结构")
+        return {
+            "blue": {"server.pem": output / "blue-server.pem", "server-key.pem": output / "blue-server.key",
+                     "client-ca.pem": cas["gateway"][0], "client-ca.crl.pem": output / "gateway-ca.crl.pem"},
+            **{zone: {"client.pem": output / f"{zone}-client.pem", "client-key.pem": output / f"{zone}-client.key",
+                      "blue-ca.pem": cas["blue"][0], "blue-ca.crl.pem": output / "blue-ca.crl.pem"} for zone in ZONE_ROLES}}
+
+    @staticmethod
+    def internal_issue(ca, common_name, key, target, days, extensions):
+        csr, extension_file = target.with_suffix(".csr"), target.with_suffix(".ext")
+        extension_file.write_text(extensions)
+        COMMON.openssl("req", "-new", "-sha256", "-key", key, "-subj", f"/CN={common_name}/O=SFSS internal mTLS", "-out", csr)
+        COMMON.openssl("x509", "-req", "-sha256", "-in", csr, "-CA", ca[0], "-CAkey", ca[1], "-CAcreateserial",
+                       "-days", days, "-extfile", extension_file, "-out", target)
+        csr.unlink()
+        extension_file.unlink()
+
+    def pki_init(self):
+        for role, names in INTERNAL_FILES.items():
+            for name in names:
+                require(not (self.tls_input / role / name).exists(),
+                        f"{role}/{name} already exists: use 'pki rotate' to replace internal certificates")
+        layout = self.internal_pki()
+        for role, files in layout.items():
+            target = self.tls_input / role
+            target.mkdir(parents=True, exist_ok=True, mode=0o755)
+            for name, source in files.items():
+                shutil.copyfile(source, target / name)
+                (target / name).chmod(0o600 if "key" in name else 0o644)
+        log("internal PKI installed into " + str(self.tls_input))
+        log(f"CA private keys are kept in {self.keystore / 'internal'}; back them up with the deployment secrets")
+
+    def pki_rotate(self, renew_ca=False):
+        self.ensure_workspace("keystore")
+        layout = self.internal_pki(renew_ca=renew_ca)
+        self.deploy_tls(layout, "internal-mtls")
+        for role, files in layout.items():
+            for name, source in files.items():
+                shutil.copyfile(source, self.tls_input / role / name)
+                (self.tls_input / role / name).chmod(0o600 if "key" in name else 0o644)
+
+    # ---- deploy ----------------------------------------------------------
+    def deploy(self, offline_images=False):
+        require(not (self.state / "data" / "sfss.db").exists(),
+                "this state directory already holds a database; use 'start' or the upgrade runbook instead of deploy")
+        missing = [f"{role}/{name}" for role, names in self.deployment.tls_files().items() for name in names
+                   if not (self.tls_input / role / name).is_file()]
+        require(not missing, "TLS input is incomplete; run 'certs import' and 'pki init' first. Missing: " + ", ".join(missing))
+        self.ensure_workspace()
+        flags = ["--offline-images"] if offline_images else []
+        for command in ("lock-images", "lock-s3"):
+            if command == "lock-s3" and not self.values.get("S3_IMAGE_SOURCE", "").strip():
+                continue
+            step(f"锁定镜像：{command}")
+            self.manage(command, *flags, output=True)
+        for command in ("prepare", "build"):
+            step(command)
+            self.manage(command, output=True)
+        step("初始化数据库与配置指纹" + ("，并创建对象存储桶" if self.values.get("SFSS_STORAGE_BACKEND") == "s3" else ""))
+        self.manage("initialize", output=True)
+        step("生产预检并启动")
+        self.manage("up", output=True)
+        self.wait_healthy()
+        self.verify()
+
+    def wait_healthy(self):
+        step("等待容器健康")
+        expected = self.expected_services()
+        deadline = time.monotonic() + 480
+        pending = [f"{name}:absent" for name in expected]
+        while time.monotonic() < deadline:
+            rows = self.containers()
+            pending = []
+            for name in expected:
+                row = rows.get(name)
+                if not row or row.get("State") != "running":
+                    pending.append(f"{name}:{(row or {}).get('State', 'absent')}")
+                elif row.get("Health") not in (None, "", "healthy"):
+                    pending.append(f"{name}:{row.get('Health')}")
+            if not pending:
+                log("all containers running and healthy")
+                return
+            time.sleep(5)
+        raise DeployError("containers did not become healthy in time: " + ", ".join(pending))
+
+    # ---- verify ----------------------------------------------------------
+    def identity_discovery(self):
+        """从本机访问独立身份源的发现文档：按 issuer 中的主机名校验证书。"""
+        issuer = urlparse(self.values["SFSS_SSO_ISSUER_URL"])
+        hostname, port = issuer.hostname, issuer.port or 443
+        try:
+            addresses = sorted({item[4][0] for item in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)})
+        except socket.gaierror as exc:
+            raise DeployError(f"the identity provider hostname {hostname} does not resolve on this host") from exc
+        failure = None
+        for address in addresses:
+            try:
+                return COMMON.https_request(address, port, hostname, issuer.path + "/.well-known/openid-configuration",
+                                            self.ca_file)
+            except OSError as exc:
+                failure = exc
+        raise DeployError(f"the identity provider {hostname}:{port} is unreachable from this host: {failure}")
+
+    def verify(self):
+        results = []
+
+        def record(ok, message):
+            results.append(ok)
+            print(f"{'PASS' if ok else 'FAIL'}: {message}", flush=True)
+
+        step("容器")
+        rows = self.containers()
+        for name in self.expected_services():
+            row = rows.get(name) or {}
+            record(row.get("State") == "running", f"container {name} is running ({row.get('Status', 'absent')})")
+        step("证书链（按主机名校验，连接到发布地址）")
+        for role in PUBLIC_ROLES:
+            hostname = self.hostnames[role]
+            try:
+                _status, _headers, _body, peer = COMMON.https_request(
+                    self.bind, self.ports[role], hostname, "/", self.ca_file)
+                remaining = COMMON.days_left(peer)
+                record(remaining >= 30, f"{role}: {hostname} presents a trusted certificate valid {remaining} more days")
+            except (OSError, ValueError) as exc:
+                record(False, f"{role}: TLS check failed for {hostname}: {exc}")
+        step("管理面与就绪")
+        ready = self.get("admin", "/ready")
+        report = json.loads(ready[2] or b"{}") if ready[0] == 200 else {}
+        record(report.get("status") == "ready", f"admin /ready reports ready (HTTP {ready[0]})")
+        metrics = self.get("admin", "/metrics")
+        record(metrics[0] == 200 and b"sfss_runtime_accepted 1" in metrics[2],
+               "runtime configuration is accepted (sfss_runtime_accepted 1)")
+        step("门户")
+        for role in ZONE_ROLES:
+            page = self.get(role, f"/{role}")
+            record(page[0] == 200 and "strict-transport-security" in page[1],
+                   f"{role} portal /{role} answers over HTTPS with HSTS (HTTP {page[0]})")
+        step("身份源对接（独立部署的 Keycloak）")
+        issuer = self.values["SFSS_SSO_ISSUER_URL"]
+        try:
+            status, _headers, body, _peer = self.identity_discovery()
+            record(status == 200 and json.loads(body or b"{}").get("issuer") == issuer,
+                   f"identity provider discovery is reachable with a trusted certificate (HTTP {status})")
+        except (OSError, ValueError) as exc:
+            record(False, f"identity provider check failed: {exc}")
+        for role in ZONE_ROLES:
+            probe = self.get(role, "/v1/auth/sso/login?probe=1")
+            record(probe[0] == 200 and probe[2] == b'{"sso": true}', f"{role} portal offers single sign-on")
+            start = self.get(role, "/v1/auth/sso/login")
+            location = start[1].get("location", "")
+            host = self.hostnames[role] if self.ports[role] == 443 else f"{self.hostnames[role]}:{self.ports[role]}"
+            callback = urlencode({"redirect_uri": f"https://{host}/v1/auth/sso/callback"})
+            record(start[0] == 302 and location.startswith(issuer + "/protocol/openid-connect/auth") and callback in location,
+                   f"{role} sign-in redirects to the identity provider with the registered callback "
+                   "(the core reached it over HTTPS)")
+        step("统一入口")
+        root = self.get("landing", "/")
+        admin = self.get("landing", "/admin")
+        # 本机的来源地址不属于任何区域网段：根路径必须 403；/admin 仅在管理网段内才是 302，否则 404。
+        record(root[0] == 403 and admin[0] in (302, 404),
+               f"landing entry answers this host as configured (/ -> {root[0]}, /admin -> {admin[0]})")
+        record("set-cookie" not in root[1] and "set-cookie" not in admin[1], "landing entry sets no cookie")
+        step("路由隔离（未登录探测）")
+        record(self.get("green", "/v1/admin/audit")[0] == 404, "admin API is absent at the green edge")
+        record(self.get("red", "/v1/uploads")[0] in (404, 405), "upload API is absent at the red edge")
+        record(self.get("green", "/v1/objects/00000000-0000-0000-0000-000000000000/download")[0] == 404,
+               "download API is absent at the green edge")
+        step("结果")
+        require(all(results), f"verify failed: {results.count(False)} of {len(results)} checks did not pass")
+        log(f"verify passed: {len(results)} checks")
+
+    def get(self, role, path):
+        return COMMON.https_request(self.bind, self.ports[role], self.hostnames[role], path, self.ca_file)
+
+    # ---- 运行维护 --------------------------------------------------------
+    def deploy_tls(self, files, label, history=None):
+        """停机更换状态目录中的证书文件，重新封存配置指纹后恢复服务。
+
+        `history` 是本次更换的留证目录：新文件的副本与被替换下来的旧文件都保存在这里。
+        """
+        history = history or Path(tempfile.mkdtemp(prefix=f"{label}-", dir=history_root(self, "tls-history")))
+        step("停止服务（更换证书需要停机）")
+        self.manage("down")
+        plan = {}
+        for role, entries in files.items():
+            for name, source in entries.items():
+                shutil.copyfile(source, history / f"{role}__{name}")
+                (history / f"{role}__{name}").chmod(0o600)
+                plan.setdefault(role, {})[name] = 0o400 if "key" in name else 0o444
+        installed = sh(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+                        "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
+                        "--security-opt", "no-new-privileges:true",
+                        "--mount", f"type=bind,src={history},dst=/change", "--mount", f"type=bind,src={self.state / 'tls'},dst=/tls",
+                        self.locked_python_image(), "python", "-c", INSTALL_SCRIPT, json.dumps(plan)], check=False)
+        if installed.returncode:
+            raise DeployError(f"{label} failed before any file changed; the service remains stopped. Details: "
+                              f"{installed.stderr.decode(errors='replace').strip()[-300:]}")
+        try:
+            step("重新封存配置指纹")
+            self.manage("fingerprint", output=True)
+            step("启动并预检")
+            self.manage("up", output=True)
+        except DeployError as exc:
+            raise DeployError(f"{label} failed and the service remains stopped; previous TLS files are kept in "
+                              f"{history}/previous. Fix the cause and run 'start'. Cause: {exc}") from exc
+        self.wait_healthy()
+        self.verify()
+
+    def locked_python_image(self):
+        return json.loads((self.config / "images.lock.json").read_text())["PYTHON_IMAGE"]
+
+    def renew(self, role, certificate_file, key_file):
+        require(role in PUBLIC_ROLES, f"--role must be one of {', '.join(PUBLIC_ROLES)}")
+        certificate_file, key_file = Path(certificate_file).absolute(), Path(key_file).absolute()
+        require(certificate_file.is_file() and key_file.is_file(), "--certificate and --private-key must exist")
+        min_days = int(self.values.get("MIN_CERT_DAYS", "14"))
+        leaf, returned = COMMON.leaf_matching(certificate_file, key_file)
+        COMMON.check_server_certificate(leaf, self.hostnames[role], key_file, self.ca_file, min_days)
+        self.ensure_workspace()
+        staging = Path(tempfile.mkdtemp(prefix=f"{role}-", dir=history_root(self, "renew")))
+        COMMON.install_server_certificate(staging, COMMON.full_chain(leaf, returned, self.ca_file), key_file)
+        self.deploy_tls({role: {"server.pem": staging / "server.pem", "server-key.pem": staging / "server-key.pem"}},
+                        f"renew-{role}", history=staging)
+        # 部署成功后同步 TLS 输入目录，避免以后重新部署时仍使用旧证书。
+        for name, mode in (("server.pem", 0o644), ("server-key.pem", 0o600)):
+            shutil.copyfile(staging / name, self.tls_input / role / name)
+            (self.tls_input / role / name).chmod(mode)
+
+    def start(self):
+        self.manage("up", output=True)
+        self.wait_healthy()
+        self.verify()
+
+    def stop(self, grace=300):
+        if self.containers():
+            sh(self.compose_command("stop", "-t", str(grace)))
+        log("services stopped; persistent data is preserved")
+
+    def offline_operation(self, command, *arguments):
+        if (self.containers().get("core") or {}).get("State") == "running":
+            self.stop()
+        result = self.manage(command, *arguments, output=True)
+        log(f"{command} finished while the service is stopped; run 'start' to resume")
+        return result
+
+    def status(self):
+        rows = self.containers()
+        if not rows:
+            log("no containers exist for this deployment")
+            return
+        for name in sorted(rows):
+            log(f"  {name:<10} {rows[name].get('State', '?'):<10} {rows[name].get('Status', '')}")
+        log("run 'verify' for the full post-deployment checks")
+
+    def admin_password(self):
+        log("the platform administrator must have signed in through the identity provider at least once before this step")
+        self.stop()
+        # 交互式：口令由 sfss-admin 在终端里提示输入，不经过命令行参数或文件。
+        completed = subprocess.run([str(item) for item in self.compose_command(
+            "run", "--rm", "--no-deps", "--entrypoint", "sfss-admin", "core", "init-admin", "--data-dir", "/srv/sfss-inbound")])
+        require(completed.returncode == 0,
+                "init-admin did not complete. If it reports that no global administrator exists, sign in through "
+                "the identity provider as the bootstrap administrator first, then retry.")
+        self.manage("up", output=True)
+        self.wait_healthy()
+
+
+COMMANDS = {
+    "check-host": "只读体检：应答文件、操作系统、Docker、目录、端口、DNS、部署输入",
+    "bootstrap": "安装 Docker 与 Compose（DOCKER_INSTALL_MODE 决定来源），创建部署目录；需要 root；可重复执行",
+    "certs request": "生成企业 CA（AD CS）证书的私钥与 CSR，并产出提交用的 submit.cmd 与说明",
+    "certs import": "校验 AD CS 签发的证书并安装到 TLS 输入目录（--inbox 目录）",
+    "pki init": "生成内部 mTLS 证书（蓝区入口与三个网关）并安装；CA 私钥保存在 STACK_DIR",
+    "deploy": "首次部署：锁定镜像、prepare、build、initialize、预检、启动、验证",
+    "verify": "部署后验证：容器、证书链、就绪、身份源对接、统一入口、路由隔离",
+    "status": "列出容器状态（完整检查请用 verify）",
+    "start": "预检后启动全部服务并验证",
+    "stop": "停止全部服务（保留容器与数据；--grace 秒）",
+    "backup": "停止服务后导出停机备份（--output 文件）；完成后保持停止",
+    "export-audit": "停止服务后导出审计（--output 文件）；完成后保持停止",
+    "restore-drill": "恢复演练（--archive、--expected-sha256、--output 新目录）",
+    "renew": "更换一张企业 CA 证书：--role green|red|admin|landing --certificate 文件 --private-key 文件",
+    "pki rotate": "轮换内部 mTLS 证书（--renew-ca 同时更换内部 CA）",
+    "admin-password": "为平台管理员设置本地应急口令（交互式；管理员须已通过身份源登录过一次）",
+}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="SFSS V1 inbound production deployment",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--env", required=True, help="literal answers file (see answers.production.env.example)")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    for name, help_text in COMMANDS.items():
+        sub = commands.add_parser(name, help=help_text, description=help_text)
+        if name == "certs request":
+            sub.add_argument("--regenerate-keys", action="store_true", help="discard existing private keys and generate new ones")
+        if name == "certs import":
+            sub.add_argument("--inbox", required=True, help="directory holding <role>.cer/.crt/.pem/.p7b returned by the CA")
+        if name == "deploy":
+            sub.add_argument("--offline-images", action="store_true", help="lock already imported images without pulling")
+        if name in ("backup", "export-audit"):
+            sub.add_argument("--output", required=True, help="new absolute path of the export file")
+        if name == "restore-drill":
+            sub.add_argument("--archive", required=True)
+            sub.add_argument("--expected-sha256", required=True)
+            sub.add_argument("--output", required=True, help="new absolute directory for the restored data")
+        if name == "renew":
+            sub.add_argument("--role", required=True, choices=PUBLIC_ROLES)
+            sub.add_argument("--certificate", required=True)
+            sub.add_argument("--private-key", required=True)
+        if name == "pki rotate":
+            sub.add_argument("--renew-ca", action="store_true", help="also replace the two internal CAs")
+        if name == "stop":
+            sub.add_argument("--grace", type=int, default=300, help="seconds to wait for in-flight transfers before stopping")
+    args = parser.parse_args(argv)
+    try:
+        stack = Stack(args.env)
+        if args.command == "check-host":
+            stack.check_host()
+        elif args.command == "bootstrap":
+            stack.bootstrap()
+        elif args.command == "certs request":
+            stack.certs_request(args.regenerate_keys)
+        elif args.command == "certs import":
+            stack.certs_import(Path(args.inbox).absolute())
+        elif args.command == "pki init":
+            stack.ensure_workspace("keystore")
+            stack.pki_init()
+        elif args.command == "pki rotate":
+            stack.pki_rotate(args.renew_ca)
+        elif args.command == "deploy":
+            stack.deploy(args.offline_images)
+        elif args.command == "verify":
+            stack.verify()
+        elif args.command == "status":
+            stack.status()
+        elif args.command == "start":
+            stack.start()
+        elif args.command == "stop":
+            stack.stop(args.grace)
+        elif args.command in ("backup", "export-audit"):
+            stack.offline_operation(args.command, "--output", args.output)
+        elif args.command == "restore-drill":
+            stack.offline_operation("restore", "--archive", args.archive, "--expected-sha256", args.expected_sha256,
+                                    "--output", args.output)
+        elif args.command == "renew":
+            stack.renew(args.role, args.certificate, args.private_key)
+        elif args.command == "admin-password":
+            stack.admin_password()
+    except DeployError as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"\nERROR: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

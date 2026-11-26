@@ -24,6 +24,8 @@ TLS_FILES = {
     **{role: ("server.pem", "server-key.pem", "client.pem", "client-key.pem", "blue-ca.pem", "blue-ca.crl.pem")
        for role in ("green", "red", "admin")},
 }
+# 这些文件只给宿主机上的 Compose/管理员工具读取，不挂载进任何容器。
+HOST_ONLY_CONFIG = {"core.env", "compose.env", "deployment.lock.json"}
 
 
 LANDING_TEMPLATE = REPO / "deploy" / "nginx" / "landing-inbound.conf"
@@ -87,6 +89,21 @@ def _landing_cidrs(value, label):
     if not networks:
         raise ValueError(f"{label} must list at least one source CIDR")
     return networks
+
+
+def _sso_issuer(values):
+    """校验对接所需的 issuer：独立部署的 Keycloak，只接受 HTTPS，域名、端口与 realm 名由对方决定。"""
+    issuer = urlparse((values.get("SFSS_SSO_ISSUER_URL") or "").strip())
+    try:
+        if (issuer.scheme != "https" or issuer.username is not None or issuer.password is not None
+                or issuer.query or issuer.fragment or issuer.params
+                or not re.fullmatch(r"/realms/[A-Za-z0-9_-]+", issuer.path)
+                or (issuer.port is not None and not 1 <= issuer.port <= 65535)):
+            raise ValueError("unexpected issuer shape")
+        return values["SFSS_SSO_ISSUER_URL"].strip(), _landing_hostname(issuer.hostname, "issuer hostname")
+    except ValueError as exc:
+        raise ValueError("SFSS_SSO_ISSUER_URL must be https://<dns-host>[:port]/realms/<name> "
+                         "of the independently deployed Keycloak") from exc
 
 
 def landing_config(values, admin_cidrs):
@@ -216,25 +233,31 @@ def configuration(values):
     values["COMPOSE_PROJECT_NAME"] = project
     for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT"):
         port = int(values.get(key, {"GREEN_PORT":8443, "RED_PORT":8444, "ADMIN_PORT":8445}[key]))
-        if not 1024 <= port <= 65535:
-            raise ValueError("gateway ports must be between1024 and65535")
+        # Docker 发布端口不需要宿主机特权：允许门户直接使用 443（同一地址上只能有一个服务占用）。
+        if not (port == 443 or 1024 <= port <= 65535):
+            raise ValueError("gateway ports must be 443 or between 1024 and 65535")
         values[key] = str(port)
     if len({values[key] for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT")}) != 3:
         raise ValueError("gateway host ports must be distinct")
     if values.get("LANDING_DOMAIN", "").strip():
         try:
-            port = int(values.get("LANDING_PORT", "8443"))
+            port = int(values.get("LANDING_PORT", "8446"))
         except (TypeError, ValueError) as exc:
             raise ValueError("LANDING_PORT must be an integer") from exc
-        if not 1024 <= port <= 65535:
-            raise ValueError("landing port must be between 1024 and 65535")
+        if not (port == 443 or 1024 <= port <= 65535):
+            raise ValueError("landing port must be 443 or between 1024 and 65535")
         values["LANDING_PORT"] = str(port)
         if values["LANDING_PORT"] in {values[key] for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT")}:
             raise ValueError("landing host port must be distinct from the gateway ports")
+    published = {key: values.get(key) for key in ("GREEN_PORT", "RED_PORT", "ADMIN_PORT", "LANDING_PORT")}
+    if values.get("SFSS_SSO_ISSUER_URL", "").strip():
+        _sso_issuer(values)
+    if len(set(published.values())) != len(published):
+        raise ValueError("published host ports must be distinct (green, red, admin, landing)")
     ipaddress.ip_address(values.get("BIND_ADDRESS", "127.0.0.1"))
-    for key in ("GATEWAY_SUBNET", "SCANNER_SUBNET", "IDENTITY_SUBNET"):
+    for key in ("GATEWAY_SUBNET", "SCANNER_SUBNET", "IDENTITY_SUBNET", "LANDING_SUBNET"):
         default = {"GATEWAY_SUBNET":"172.29.10.0/24", "SCANNER_SUBNET":"172.29.11.0/24",
-                   "IDENTITY_SUBNET":"172.29.12.0/24"}[key]
+                   "IDENTITY_SUBNET":"172.29.12.0/24", "LANDING_SUBNET":"172.29.13.0/24"}[key]
         network = ipaddress.ip_network(values.get(key, default))
         if network.version != 4 or network.num_addresses < 16:
             raise ValueError("deployment networks require IPv4 subnets with at least 16 addresses")
@@ -287,43 +310,25 @@ class Deployment:
         names = ["PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE"]
         if core: names += ["CORE_IMAGE", "UPDATER_IMAGE"]
         if "S3_IMAGE" in lock: names += ["S3_IMAGE"]
-        if "SSO_IMAGE" in lock: names += ["SSO_IMAGE"]
         for name in tuple(names):
             if not PIN.fullmatch(lock.get(name, "")):
                 raise ValueError(f"unlocked image: {name}; run lock-images/build explicitly")
             observed = run(["docker", "image", "inspect", lock[name], "--format", "{{.Id}}"], capture=True)
             if lock.get(name + "_ID") != observed:
                 raise ValueError(f"local image identity changed: {name}")
-        expected = {**self.values, **{key:value for key,value in lock.items() if key.endswith("_IMAGE")}}
-        expected = {key:value for key,value in expected.items() if not key.startswith("SFSS_")}
-        profiles = []
-        if "S3_IMAGE" in lock: profiles.append("s3")
-        if self.values.get("SFSS_AUTH_BACKEND") == "oidc": profiles.append("sso")
-        if self.landing_enabled(): profiles.append("landing")
-        if profiles: expected["COMPOSE_PROFILES"] = ",".join(profiles)
-        if parse_env(self.compose_env) != expected:
+        if parse_env(self.compose_env) != self.compose_items(lock):
             raise ValueError("compose.env differs from the reviewed answers and immutable image lock")
         if core:
             effective = json.loads(self.compose("config", "--format", "json", capture=True))
             for name, service in effective["services"].items():
                 expected_image = (lock["UPDATER_IMAGE"] if name == "updater" else lock["CORE_IMAGE"] if name == "core"
                                   else lock["CLAMAV_IMAGE"] if name == "clamav" else lock["S3_IMAGE"] if name == "minio"
-                                  else lock["SSO_IMAGE"] if name == "keycloak"
                                   else lock["NGINX_IMAGE"])
                 if service.get("image") != expected_image:
                     raise ValueError(f"effective service image differs from image lock: {name}")
                 if service.get("privileged") or service.get("cap_add") or service.get("devices") or service.get("pid") == "host" or service.get("ipc") == "host":
                     raise ValueError(f"effective service adds unreviewed host privileges: {name}")
-                if name == "keycloak":
-                    # Keycloak 需要写自身运行时目录并绑定低端口，采用 root + 只读根 +
-                    # drop ALL + no-new-privileges 的等价沙箱（数据/凭据均为只读挂载）。
-                    if service.get("user") not in (None, "0", "0:0", "root"):
-                        raise ValueError(f"keycloak sandbox user drifted: {name}")
-                    # Keycloak 的 Quarkus 构建需要写自身运行目录，不能 read_only；
-                    # 其数据在独立命名卷、凭据只读挂载，仍要求 drop ALL。
-                    if service.get("cap_drop") != ["ALL"]:
-                        raise ValueError(f"keycloak sandbox differs from reviewed baseline: {name}")
-                elif service.get("user") != "10001:10001" or not service.get("read_only") or service.get("cap_drop") != ["ALL"]:
+                if service.get("user") != "10001:10001" or not service.get("read_only") or service.get("cap_drop") != ["ALL"]:
                     raise ValueError(f"effective service sandbox differs from reviewed baseline: {name}")
                 for volume in service.get("volumes", []):
                     if volume.get("type") != "bind":
@@ -337,7 +342,8 @@ class Deployment:
                          (str(self.state / "updater-socket"), "/run/sfss-updater", True),
                          (str(self.config / "clamd.conf"), "/etc/sfss/clamd.conf", True),
                          (str(self.secrets), "/run/credentials/sfss-inbound", True),
-                         (str(self.config / "production.yar"), "/etc/sfss/rules/production.yar", True)},
+                         (str(self.config / "production.yar"), "/etc/sfss/rules/production.yar", True),
+                         (str(self.config / "core-ca-bundle.pem"), "/etc/sfss/core-ca-bundle.pem", True)},
                 "blue": {(str(self.config / "blue.conf"), "/etc/nginx/nginx.conf", True),
                          (str(self.state / "tls/blue"), "/etc/sfss/tls", True),
                          (str(self.state / "socket"), "/run/sfss-inbound", True)},
@@ -349,8 +355,6 @@ class Deployment:
                            (str(self.state / "scanner-tmp"), "/tmp", False)},
                 "minio": {(str(self.state / "s3-data"), "/data", False),
                           (str(self.secrets), "/run/credentials/sfss-inbound", True)},
-                "keycloak": {(str(self.config / "keycloak-realm.json"), "/opt/keycloak/data/import/realm.json", True),
-                             (str(self.state / "keycloak-data"), "/opt/keycloak/data", False)},
                 "landing": {(str(self.config / "landing.conf"), "/etc/nginx/nginx.conf", True),
                             (str(self.state / "tls" / "landing"), "/etc/sfss/tls", True)},
                 **{role: {(str(self.config / f"{role}.conf"), "/etc/nginx/nginx.conf", True),
@@ -377,7 +381,6 @@ class Deployment:
             expected_networks = {"updater":{"updates"}, "core":{"scanner","identity","s3"}, "clamav":{"scanner"}, "blue":{"gateway"},
                                  "green":{"gateway"}, "red":{"gateway"}, "admin":{"gateway"}}
             if "minio" in effective["services"]: expected_networks["minio"] = {"s3"}
-            if "keycloak" in effective["services"]: expected_networks["keycloak"] = {"identity"}
             if self.landing_enabled() and "landing" not in effective["services"]:
                 raise ValueError("landing entry is configured but not active; check COMPOSE_PROFILES")
             if "landing" in effective["services"]: expected_networks["landing"] = {"landing"}
@@ -395,8 +398,6 @@ class Deployment:
                 raise ValueError("scanner network must be private and internal")
             if "minio" in effective["services"] and not effective["networks"]["s3"].get("internal"):
                 raise ValueError("s3 network must be private and internal")
-            if "keycloak" in effective["services"] and not effective["services"]["keycloak"].get("ports"):
-                raise ValueError("keycloak must publish loopback 8080 for browser SSO flow")
             for name in ("core", "blue", "clamav", "updater"):
                 if effective["services"][name].get("ports"):
                     raise ValueError("core, blue ingress and scanner must have no host published ports")
@@ -407,16 +408,24 @@ class Deployment:
         self.lock_path.write_text(json.dumps(lock, sort_keys=True, indent=2) + "\n")
         self.write_compose_env(lock)
 
-    def write_compose_env(self, lock):
+    def compose_items(self, lock):
+        """compose.env 的完整内容：应答值、锁定的镜像引用与启用的 profile。"""
+        # 企业 CA 的宿主机路径只供管理工具使用，不进入 compose.env。
         items = {**self.values, **{key:value for key,value in lock.items() if key.endswith("_IMAGE")}}
+        items = {key:value for key,value in items.items() if not key.startswith("SFSS_") and key != "TRUSTED_CA_FILE"}
         profiles = []
         if "S3_IMAGE" in lock: profiles.append("s3")
-        if self.values.get("SFSS_AUTH_BACKEND") == "oidc": profiles.append("sso")
         if self.landing_enabled(): profiles.append("landing")
         if profiles: items["COMPOSE_PROFILES"] = ",".join(profiles)
+        return items
+
+    def write_compose_env(self, lock):
+        items = self.compose_items(lock)
         # Compose reads this literal file; input parser rejects interpolation metacharacters.
         self.compose_env.write_text("".join(f"{key}={value}\n" for key,value in sorted(items.items())
                                            if not key.startswith("SFSS_")))
+        # 只供宿主机上的管理工具读取。
+        os.chmod(self.compose_env, 0o600)
 
     def compose(self, *args, capture=False):
         return run(["docker", "compose", "--env-file", self.compose_env, "-f", HERE / "compose.yaml", *args], capture=capture)
@@ -609,7 +618,7 @@ for name in ('server.pem','server-key.pem'):
             lock[name] = selected
             lock[name + "_ID"] = document["Id"]
             lock[name + "_SOURCE"] = source
-        for prefix, key in (("S3", "S3_IMAGE_SOURCE"), ("SSO", "SSO_IMAGE_SOURCE")):
+        for prefix, key in (("S3", "S3_IMAGE_SOURCE"),):
             source = self.values.get(key, "").strip()
             if source:
                 self._pin_image(lock, source, offline, prefix)
@@ -641,7 +650,7 @@ for name in ('server.pem','server-key.pem'):
         lock[f"{prefix}_IMAGE_SOURCE"] = source
 
     def lock_image(self, offline=False, prefix="S3"):
-        """Pin an optional extra image (S3/SSO) on an existing deployment, keeping the rest of the lock."""
+        """Pin an optional extra image (S3) on an existing deployment, keeping the rest of the lock."""
         source = self.values.get(f"{prefix}_IMAGE_SOURCE", "").strip()
         if not source:
             raise ValueError(f"{prefix}_IMAGE_SOURCE must be set in the reviewed answers before locking")
@@ -674,24 +683,27 @@ for name in ('server.pem','server-key.pem'):
                  "SFSS_TRUSTED_ZONE_PROXY_CIDRS":"127.0.0.1/32,::1/128", "SFSS_SCANNERS":"clamav,yara",
                  "SFSS_CLAMAV_CONFIG_FILE":"/etc/sfss/clamd.conf",
                  "SFSS_DATA_DIR":"/srv/sfss-inbound", "SFSS_CLAMAV_HOST":self.values["CLAMAV_ADDRESS"],
-                 "SFSS_MANIFEST_HMAC_KEY_FILE":"/run/credentials/sfss-inbound/manifest-hmac"}
+                 "SFSS_MANIFEST_HMAC_KEY_FILE":"/run/credentials/sfss-inbound/manifest-hmac",
+                 # 核心只信任这一份信任包：锁定镜像的系统根证书 + 运维批准的企业 CA。
+                 "SSL_CERT_FILE":"/etc/sfss/core-ca-bundle.pem"}
         for key, value in fixed.items():
             if key in self.values and self.values[key] != value:
                 raise ValueError(f"deployment invariant cannot be overridden: {key}")
         source.update({key:value for key,value in self.values.items() if key.startswith("SFSS_")})
         source.update(fixed)
-        self.sso_redirect_uris(lock)
-        if str(source.get("SFSS_SSO_ISSUER_URL", "")).startswith("http://") and \
-                str(source.get("SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "")).lower() not in {"1", "true", "yes"}:
-            raise ValueError("a plaintext http:// Keycloak issuer requires SFSS_SSO_ALLOW_INSECURE_ENDPOINT=true "
-                             "(isolated internal identity network only)")
+        sso = self.sso_settings()
+        if str(source.get("SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "")).lower() in {"1", "true", "yes"}:
+            raise ValueError("SFSS_SSO_ALLOW_INSECURE_ENDPOINT must not be enabled: the identity provider must be reached over HTTPS")
         if source.get("SFSS_STORAGE_BACKEND") == "s3":
             for key in ("SFSS_S3_ENDPOINT_URL", "SFSS_S3_ACCESS_KEY_FILE", "SFSS_S3_SECRET_FILE"):
                 if not source.get(key):
                     raise ValueError(f"S3 storage backend requires {key}")
         yara = regular(self.values["SFSS_YARA_RULES"])
-        shutil.copyfile(yara, self.config / "production.yar")
-        os.chmod(self.config / "production.yar", 0o444)
+        # 原子替换：重复渲染时目标已是只读，直接覆盖会被拒绝。
+        staged = self.config / (".production-" + uuid.uuid4().hex)
+        shutil.copyfile(yara, staged)
+        os.chmod(staged, 0o444)
+        os.replace(staged, self.config / "production.yar")
         source.update({"SFSS_EXPECTED_PYTHON_VERSION":lock["python"], "SFSS_EXPECTED_CONFIG_SHA256":"0"*64,
                        "SFSS_YARA_RULES":"/etc/sfss/rules/production.yar", "SFSS_YARA_RULES_SHA256":sha(yara),
                        "SFSS_ADMIN_SOURCE_CIDRS":",".join(allowed_cidrs)})
@@ -700,12 +712,29 @@ for name in ('server.pem','server-key.pem'):
             if key.startswith("SFSS_APPROVAL_RELAY_") or key == "SFSS_MANIFEST_HMAC_KEY":
                 raise ValueError(f"unsupported inbound setting: {key}")
         self.write_core(source)
+        # 门户的对外域名（可选）：只改写 nginx 的 server_name；证书与 SSO 回调仍以 answers 为准。
+        callback_hosts = {urlparse(uri).hostname.lower() for uri in sso["redirect_uris"]}
+        hostnames = {}
+        for role in ("green", "red", "admin"):
+            hostname = self.values.get(role.upper() + "_HOSTNAME", "").strip().lower()
+            if hostname:
+                _landing_hostname(hostname, role.upper() + "_HOSTNAME")
+                if hostname not in callback_hosts:
+                    raise ValueError(f"{role.upper()}_HOSTNAME must be the host of one SFSS_SSO_REDIRECT_URIS entry")
+            hostnames[role] = hostname
+        if sso["issuer_host"] in set(hostnames.values()) | ({self.values.get("LANDING_DOMAIN", "").strip().lower()} - {""}):
+            raise ValueError("the identity provider hostname must differ from every portal and landing hostname")
         header = NGINX_HTTP_HEADER
         for role in ("blue", "green", "red", "admin"):
             original = "blue-core-inbound.conf" if role == "blue" else f"{role}-inbound.conf"
             content = (REPO / "deploy" / "nginx" / original).read_text()
             content = content.replace("listen 443 ssl http2;", "listen 8443 ssl http2;")
             content = content.replace("/run/sfss-inbound/sfss.sock", "/run/sfss-inbound/core.sock")
+            if hostnames.get(role):
+                content = content.replace(f"server_name {role}-in.sfss.example.internal;",
+                                          f"server_name {hostnames[role]};")
+                if f"server_name {hostnames[role]};" not in content:
+                    raise ValueError(f"gateway template no longer has a single expected server_name: {role}")
             replacements = {f"{role}-fullchain.pem":"server.pem", f"{role}-key.pem":"server-key.pem",
                             "blue-fullchain.pem":"server.pem", "blue-key.pem":"server-key.pem",
                             "zone-gateway-ca.pem":"client-ca.pem", "zone-gateway-ca.crl.pem":"client-ca.crl.pem"}
@@ -719,6 +748,11 @@ for name in ('server.pem','server-key.pem'):
                 inc = inc.replace("proxy_pass https://blue-in-sfss.internal:8443;",
                                   "proxy_pass https://" + self.values["BLUE_ADDRESS"] + ":8443;")
                 inc = inc.replace(f"{role}-gateway-client.pem", "client.pem").replace(f"{role}-gateway-client-key.pem", "client-key.pem")
+                # 门户可发布在任意宿主机端口：必须把浏览器的原始 Host（含端口）交给核心，
+                # 否则 SSO 回调地址会丢失端口，与登记的回调地址不一致，Keycloak 拒绝登录。
+                if inc.count("proxy_set_header X-Forwarded-Host $host;") != 1:
+                    raise ValueError(f"gateway template must forward the original Host exactly once: {role}")
+                inc = inc.replace("proxy_set_header X-Forwarded-Host $host;", "proxy_set_header X-Forwarded-Host $http_host;")
                 (self.config / f"sfss-in-{role}-proxy.inc").write_text(inc)
         self.render_landing()
         clamd = (REPO / "deploy" / "clamav" / "clamd.conf.example").read_text()
@@ -726,7 +760,7 @@ for name in ('server.pem','server-key.pem'):
         (self.config / "clamd.conf").write_text(clamd.replace("SelfCheck 600", "SelfCheck 30"))
         (self.config / "updater-freshclam.conf").write_text("DatabaseDirectory /var/lib/clamav\nDatabaseOwner sfss\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\nScriptedUpdates yes\nTestDatabases yes\nConnectTimeout 20\nReceiveTimeout 120\n")
         for path in self.config.iterdir():
-            if path.name != "core.env":
+            if path.name not in HOST_ONLY_CONFIG:
                 os.chmod(path, 0o644)
 
     def write_core(self, values):
@@ -745,6 +779,7 @@ for name in ('server.pem','server-key.pem'):
         for role, names in self.tls_files().items():
             destination = self.state / "tls" / role
             destination.mkdir(parents=True, mode=0o755)
+            destination.chmod(0o755)          # 网关以服务账号运行，必须能进入该目录；不受调用方文件掩码影响
             for name in names:
                 shutil.copyfile(regular(tls / role / name), destination / name)
         secrets_existed = self.secrets.exists()
@@ -753,8 +788,10 @@ for name in ('server.pem','server-key.pem'):
 from pathlib import Path
 for name,mode in (("data",0o700),("socket",0o750),("clamdb",0o700),("scanner-tmp",0o700),("updater-socket",0o700),("s3-data",0o700)):
  p=Path("/state")/name; p.mkdir(mode=mode); os.chown(p,10001,10001)
-for p in Path("/state/tls").rglob("*"):
- if p.is_file(): os.chown(p,10001,10001); p.chmod(0o400 if "key" in p.name else 0o444)
+for p in sorted(Path("/state/tls").rglob("*")):
+ # 目录必须能被以服务账号运行的网关进入：权限显式设置，不依赖调用方的文件掩码。
+ if p.is_dir(): os.chown(p,10001,10001); p.chmod(0o755)
+ elif p.is_file(): os.chown(p,10001,10001); p.chmod(0o400 if "key" in p.name else 0o444)
 p=Path("/secrets"); s=p.lstat()
 if not stat.S_ISDIR(s.st_mode): raise SystemExit("secret directory is not real")
 if SECRETS_EXISTED and (s.st_uid!=10001 or s.st_gid!=10001 or stat.S_IMODE(s.st_mode)!=0o700): raise SystemExit("existing secret directory metadata invalid; never repaired")
@@ -772,21 +809,62 @@ for name in ("s3-access-key","s3-secret"):
  except FileExistsError: continue
  os.write(fd,secrets.token_hex(32).encode()+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
 if not SECRETS_EXISTED: os.chown(p,10001,10001); p.chmod(0o700)
-k=Path("/state")/"keycloak-data"
-if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
+f=p/"sso-client-secret"
+secret=Path("/sso-client-secret-source").read_bytes().strip()
+try: fd=os.open(f,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
+except FileExistsError:
+ with open(f,"rb") as existing:
+  if existing.read().strip()!=secret: raise SystemExit("sso-client-secret differs from the reviewed answers; rotate it through change control")
+else:
+ os.write(fd,secret+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
 '''
+        secret_source = self.sso_settings()["secret_source"]
         script = script.replace("SECRETS_EXISTED", repr(secrets_existed))
         run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
              "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
              "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={self.state},dst=/state",
-             "--mount", f"type=bind,src={self.secrets},dst=/secrets", lock["PYTHON_IMAGE"], "python", "-c", script])
+             "--mount", f"type=bind,src={self.secrets},dst=/secrets",
+             "--mount", f"type=bind,src={secret_source},dst=/sso-client-secret-source,readonly",
+             lock["PYTHON_IMAGE"], "python", "-c", script])
         # Copy the reviewed image's bundled signatures once into the fresh persistent tree.
         run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
              "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE", "--entrypoint", "sh",
              "--mount", f"type=bind,src={self.state / 'clamdb'},dst=/signatures", lock["CLAMAV_IMAGE"], "-ec",
              "cp /var/lib/clamav/*.cvd* /signatures/; chown 10001:10001 /signatures/*; chmod 0600 /signatures/*"])
-        self.ensure_sso_bootstrap(lock)
+        self.write_ca_bundle(lock)
         return {"status":"ok", "operation":"prepare", "state":str(self.state), "fresh":True, "auth_backend":"oidc"}
+
+    def write_ca_bundle(self, lock):
+        """核心容器使用的唯一信任包：锁定镜像自带的系统根证书，加上运维批准的企业 CA。
+
+        企业 CA 由 TRUSTED_CA_FILE 指定（PEM，可含根与中间 CA），核心据此校验 Keycloak 的
+        HTTPS 证书。未指定时信任包与镜像默认完全一致。
+        """
+        base = run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", lock["PYTHON_IMAGE"],
+                    "cat", "/etc/ssl/certs/ca-certificates.crt"], capture=True)
+        certificates = base.count("-----BEGIN CERTIFICATE-----")
+        if certificates < 10 or base.count("-----END CERTIFICATE-----") != certificates:
+            raise ValueError("the locked Python image does not carry the expected system CA bundle")
+        parts = [base]
+        extra = self.values.get("TRUSTED_CA_FILE", "").strip()
+        if extra:
+            if not Path(extra).is_absolute():
+                raise ValueError("TRUSTED_CA_FILE must be an absolute path")
+            text = regular(Path(extra)).read_text()
+            count = text.count("-----BEGIN CERTIFICATE-----")
+            if not 1 <= count <= 50 or text.count("-----END CERTIFICATE-----") != count:
+                raise ValueError("TRUSTED_CA_FILE must be a PEM bundle of 1-50 certificates")
+            parts.append(text.strip())
+        target = self.config / "core-ca-bundle.pem"
+        temporary = self.config / (".core-ca-bundle-" + uuid.uuid4().hex)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write("\n".join(parts) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+        target.chmod(0o644)                 # 核心以服务账号读取；不受调用方文件掩码影响
 
     def build(self):
         lock = self.lock()
@@ -891,8 +969,16 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
             result["production_candidate"] = False
         return result
 
-    def sso_redirect_uris(self, lock):
-        """每个门户网关一条 https://<host>/v1/auth/sso/callback（逗号或空格分隔）；同时校验 issuer 与镜像锁定。"""
+    def sso_settings(self):
+        """对接独立部署的 Keycloak 所需的输入：issuer、精确的回调地址、客户端密钥文件。
+
+        Keycloak 不在本部署内运行。浏览器与核心经 issuer 访问它；客户端密钥由管理员在
+        Keycloak 中生成后导出为宿主机私有文件，prepare 把它复制进部署的秘密目录。
+        """
+        issuer, issuer_host = _sso_issuer(self.values)
+        client_id = self.values.get("SFSS_SSO_CLIENT_ID", "sfss-web").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", client_id):
+            raise ValueError("SFSS_SSO_CLIENT_ID is invalid")
         uris = [u.strip() for u in self.values.get("SFSS_SSO_REDIRECT_URIS", "").replace(" ", ",").split(",") if u.strip()]
         parsed = [urlparse(uri) for uri in uris]
         if (not parsed or len(uris) != len(set(uris)) or
@@ -900,70 +986,26 @@ if not k.exists(): k.mkdir(mode=0o700); os.chown(k,1000,0)
                     or url.path != "/v1/auth/sso/callback" or url.params or url.query or url.fragment
                     or "*" in url.netloc or not 0 < (url.port or 443) < 65536 for url in parsed)):
             raise ValueError("SFSS_SSO_REDIRECT_URIS requires distinct exact HTTPS portal callback URLs")
-        issuer = urlparse(self.values.get("SFSS_SSO_ISSUER_URL", ""))
-        if (issuer.scheme not in {"http", "https"} or not issuer.hostname or issuer.username is not None
-                or issuer.params or issuer.query or issuer.fragment or not issuer.path.rstrip("/").endswith("/realms/sfss")):
-            raise ValueError("oidc auth requires SFSS_SSO_ISSUER_URL")
-        if "SSO_IMAGE" not in lock:
-            raise ValueError("set SSO_IMAGE_SOURCE in the answers and run lock-sso before enabling SSO login")
-        return uris
-
-    @staticmethod
-    def sso_realm(client_secret, redirect_uris, client_id="sfss-web"):
-        """供 Keycloak --import-realm 导入的 realm：一个机密客户端（授权码流程），不含用户。"""
-        return {"realm": "sfss", "enabled": True, "sslRequired": "none",
-                "clients": [{"clientId": client_id, "enabled": True, "protocol": "openid-connect",
-                             "publicClient": False, "secret": client_secret, "redirectUris": redirect_uris,
-                             "directAccessGrantsEnabled": False, "standardFlowEnabled": True,
-                             "attributes": {"pkce.code.challenge.method": "S256"}}],
-                "users": []}
-
-    def ensure_sso_bootstrap(self, lock):
-        """客户端密钥只生成一次并写入 secrets；realm JSON 挂载给 Keycloak 的 --import-realm。
-
-        已存在的 realm 文件由运维管理；Keycloak 不会重新导入已有 realm。
-        """
-        realm_path = self.config / "keycloak-realm.json"
-        if realm_path.exists() or realm_path.is_symlink():
-            regular(realm_path)
-            return False
-        redirect_uris = self.sso_redirect_uris(lock)
-        # The host operator cannot traverse the core-owned secrets directory.
-        # Generate/reuse the secret inside the helper; never place it on the command line.
-        script = '''import os,secrets,stat
-from pathlib import Path
-p=Path("/secrets/sso-client-secret")
-try:
- fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
-except FileExistsError:
- fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
- with os.fdopen(fd) as stream:
-  s=os.fstat(stream.fileno())
-  if not stat.S_ISREG(s.st_mode) or (s.st_uid,s.st_gid)!=(10001,10001) or s.st_mode & 0o077:
-   raise SystemExit("invalid OIDC secret file metadata")
-  value=stream.read(4097).strip()
-else:
- value=secrets.token_hex(32)
- with os.fdopen(fd,"w") as stream:
-  stream.write(value+"\\n"); stream.flush(); os.fchown(stream.fileno(),10001,10001); os.fsync(stream.fileno())
-print(value)
-'''
-        client_secret = run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
-             "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "FOWNER",
-             "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges:true",
-             "--mount", f"type=bind,src={self.secrets},dst=/secrets",
-             lock["PYTHON_IMAGE"], "python", "-c", script], capture=True)
-        if not 32 <= len(client_secret) <= 4096 or any(not 33 <= ord(c) <= 126 for c in client_secret):
-            raise ValueError("invalid OIDC client secret file")
-        # Keycloak runs as UID 1000. It sees a file bind mount, while the
-        # host config directory prevents other local users reading the import.
-        self.config.chmod(0o700)
-        with realm_path.open("x") as stream:
-            json.dump(self.sso_realm(client_secret, redirect_uris,
-                                     self.values.get("SFSS_SSO_CLIENT_ID", "sfss-web")), stream, indent=2)
-            stream.write("\n")
-        realm_path.chmod(0o444)
-        return True
+        path = Path(self.values.get("SFSS_SSO_CLIENT_SECRET_SOURCE", "") or "")
+        if not path.is_absolute():
+            raise ValueError("SFSS_SSO_CLIENT_SECRET_SOURCE must be an absolute path to the client secret exported from Keycloak")
+        try:
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+        except OSError as exc:
+            raise ValueError("SFSS_SSO_CLIENT_SECRET_SOURCE is unavailable") from exc
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077 or not 32 <= info.st_size <= 4096:
+                raise ValueError("SFSS_SSO_CLIENT_SECRET_SOURCE must be a private regular file (mode 0600, 32-4096 bytes)")
+            raw = stream.read(4097)
+        try:
+            secret = raw.decode("ascii").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError("SFSS_SSO_CLIENT_SECRET_SOURCE must contain ASCII text") from exc
+        if len(secret) < 32 or any(not 33 <= ord(character) <= 126 for character in secret):
+            raise ValueError("SFSS_SSO_CLIENT_SECRET_SOURCE must hold at least 32 printable non-space ASCII characters")
+        return {"issuer": issuer, "issuer_host": issuer_host, "client_id": client_id,
+                "redirect_uris": uris, "secret_source": path}
 
     def enable_s3(self, compose_override=None):
         """Switch payload storage to the S3 backend with the full production gate.
@@ -974,7 +1016,6 @@ print(value)
         four functional buckets, reseals the fingerprint, preflights, then
         recreates core. Existing local payloads are NOT migrated.
         """
-        sso_mode = self.values.get("SFSS_AUTH_BACKEND") == "oidc"
         if self.values.get("SFSS_STORAGE_BACKEND") == "s3" and not self.values.get("S3_IMAGE_SOURCE", "").strip():
             raise ValueError("set S3_IMAGE_SOURCE in the answers and run lock-s3 before enabling S3 storage")
         if self.values.get("SFSS_STORAGE_BACKEND") != "s3":
@@ -993,8 +1034,6 @@ print(value)
             if not name:
                 raise ValueError(f"S3 credential file answer is required: {answer}")
         pinned = json.loads(regular(self.lock_path).read_text())
-        if sso_mode:
-            self.sso_redirect_uris(pinned)
         python_image = pinned.get("PYTHON_IMAGE")
         if not python_image:
             raise ValueError("base images must be locked first (lock-images/build)")
@@ -1037,10 +1076,10 @@ print(value)
                  "--mount", f"type=bind,src={self.state / 's3-data'},dst=/data",
                  lock["PYTHON_IMAGE"], "sh", "-c",
                  "chown 10001:10001 /data && chmod 0700 /data"])
+            # 预检与建桶都需要对象存储可达；切换前它通常还没启动。
+            run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio"])
             # 把 answers 中新增的 SFSS_S3_* / SFSS_SSO_* 重新渲染进 core.env（fingerprint 只重封既有值）
             self.render(lock)
-            if sso_mode:
-                self.ensure_sso_bootstrap(lock)
             fingerprint = self.fingerprint()
             # 失败重试：每次重试前确保 clamav 运行且病毒库装载完成（PING 3 连）
             preflight = {}
@@ -1057,8 +1096,6 @@ print(value)
                 raise ValueError("production preflight did not approve this configuration "
                                  f"after 3 attempts: {preflight.get('failed_checks')}")
             self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script_buckets)
-            if sso_mode:
-                run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360", "keycloak"])
             run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--no-deps", "--force-recreate",
                  "--wait", "--wait-timeout", "360", "core"])
             run([*prefix, "up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "360",
@@ -1076,6 +1113,30 @@ print(value)
                 "configuration_snapshot":str(snapshot),
                 "persistent_data_preserved":True, "existing_local_payloads_not_migrated":True}
 
+    def create_s3_buckets(self, lock):
+        """Start the pinned S3 server and create the functional buckets (idempotent)."""
+        if "S3_IMAGE" not in lock:
+            raise ValueError("run lock-s3 first so the S3 server image is pinned")
+        self.compose("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio")
+        run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+             "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
+             "--security-opt", "no-new-privileges:true",
+             "--mount", f"type=bind,src={self.state / 's3-data'},dst=/data",
+             lock["PYTHON_IMAGE"], "sh", "-c",
+             "chown 10001:10001 /data && chmod 0700 /data"])
+        script_buckets = (
+            "import os,boto3\n"
+            "s3=boto3.client('s3',endpoint_url=os.environ['SFSS_S3_ENDPOINT_URL'],"
+            "region_name=os.environ.get('SFSS_S3_REGION','us-east-1'),"
+            "aws_access_key_id=open(os.environ['SFSS_S3_ACCESS_KEY_FILE']).read().strip(),"
+            "aws_secret_access_key=open(os.environ['SFSS_S3_SECRET_FILE']).read().strip())\n"
+            "prefix=os.environ.get('SFSS_S3_BUCKET_PREFIX','sfss')\n"
+            "for c in ('inbound-isolation','inbound-released','outbound-isolation','outbound-released','archive'):\n"
+            "    try: s3.create_bucket(Bucket=prefix+'-'+c)\n"
+            "    except s3.exceptions.BucketAlreadyOwnedByYou: pass\n"
+            "print('functional buckets ready')\n")
+        self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script_buckets)
+
     def fingerprint(self):
         self.lock(core=True)
         self.offline()
@@ -1089,7 +1150,8 @@ print(value)
 
     def configuration_inventory(self):
         paths = [self.config / name for name in ("core.env", "production.yar", "blue.conf", "green.conf", "red.conf", "admin.conf",
-                 "sfss-in-green-proxy.inc", "sfss-in-red-proxy.inc", "sfss-in-admin-proxy.inc", "clamd.conf", "updater-freshclam.conf")]
+                 "sfss-in-green-proxy.inc", "sfss-in-red-proxy.inc", "sfss-in-admin-proxy.inc", "clamd.conf", "updater-freshclam.conf",
+                 "core-ca-bundle.pem")]
         if self.landing_enabled():
             paths.append(self.config / "landing.conf")
         inventory = {path.name:sha(regular(path)) for path in paths}
@@ -1184,8 +1246,13 @@ print(json.dumps(result,sort_keys=True))
         self.validate_configuration_seal()
         for role in ("blue", "green", "red", "admin") + (("landing",) if self.landing_enabled() else ()):
             self.check_nginx(role, lock)
+        # 数据校验会读取对象存储中的既有载荷：S3 部署必须先让 minio 就绪，否则任何一次
+        # down 之后的 up / renew / pki rotate 都会因对象存储不可达而预检失败。
+        s3 = "S3_IMAGE" in lock
         try:
             self.compose("up", "-d", "--force-recreate", "--pull", "never", "--wait", "--wait-timeout", "360", "clamav")
+            if s3:
+                self.compose("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio")
             result = self.admin("preflight")
         finally:
             self.compose("stop", "clamav")
@@ -1212,9 +1279,17 @@ print(json.dumps(result,sort_keys=True))
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         scratch = self.state / "exports" / uuid.uuid4().hex
         self.prepare_new_directory(scratch)
-        result = json.loads(run(["docker", "compose", "--env-file", self.compose_env, "-f", HERE / "compose.yaml", "run", "--rm", "--no-deps",
-                                 "--volume", f"{scratch}:/export", "--entrypoint", "sfss-admin", "core", command,
-                                 "--data-dir", "/srv/sfss-inbound", "--output", "/export/artifact"], capture=True))
+        # 备份前的数据校验会读取对象存储中的载荷：S3 部署必须让 minio 可达。
+        s3 = command == "backup" and "S3_IMAGE" in self.lock(core=True)
+        try:
+            if s3:
+                self.compose("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio")
+            result = json.loads(run(["docker", "compose", "--env-file", self.compose_env, "-f", HERE / "compose.yaml", "run", "--rm", "--no-deps",
+                                     "--volume", f"{scratch}:/export", "--entrypoint", "sfss-admin", "core", command,
+                                     "--data-dir", "/srv/sfss-inbound", "--output", "/export/artifact"], capture=True))
+        finally:
+            if s3:
+                self.compose("stop", "minio")
         descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "wb") as stream:
             subprocess.run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
@@ -1256,7 +1331,18 @@ print(json.dumps(result,sort_keys=True))
                 "--entrypoint", "sfss-admin", lock["CORE_IMAGE"]]
         result = json.loads(run([*args, "restore", "--archive", "/archive.tar", "--target", "/srv/sfss-inbound",
                                  "--expected-sha256", expected_sha256], capture=True))
-        verification = json.loads(run([*args, "verify", "--data-dir", "/srv/sfss-inbound"], capture=True))
+        if "S3_IMAGE" in lock:
+            # S3 部署的备份只含数据库与本地状态；载荷仍在对象存储里。恢复演练必须在能访问
+            # 该对象存储的部署网络上校验，否则会把“存储不可达”误判成备份损坏。
+            self.compose("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio")
+            try:
+                verification = json.loads(self.compose(
+                    "run", "--rm", "--no-deps", "--volume", f"{destination}:/restore:ro", "--entrypoint", "sfss-admin",
+                    "core", "verify", "--data-dir", "/restore/sfss-inbound", capture=True))
+            finally:
+                self.compose("stop", "minio")
+        else:
+            verification = json.loads(run([*args, "verify", "--data-dir", "/srv/sfss-inbound"], capture=True))
         return {**result, "output":str(destination / "sfss-inbound"), "verification":verification,
                 "source_data_preserved":True, "source_archive_sha256":sha(source)}
 
@@ -1266,14 +1352,16 @@ print(json.dumps(result,sort_keys=True))
         if command == "apply-clamav": return self.apply_clamav(compose_override)
         if command == "enable-s3": return self.enable_s3(compose_override)
         if command == "lock-images": return self.lock_images(offline=offline_images)
-        if command in ("lock-s3", "lock-sso"):
-            return self.lock_image(offline=offline_images, prefix="S3" if command == "lock-s3" else "SSO")
+        if command == "lock-s3":
+            return self.lock_image(offline=offline_images, prefix="S3")
         if command == "prepare": return self.prepare()
         if command == "build": return self.build()
         self.lock(core=True)
         if command == "initialize":
             self.offline()
             result = self.admin("initialize", "--data-dir", "/srv/sfss-inbound")
+            if self.values.get("SFSS_STORAGE_BACKEND") == "s3":
+                self.create_s3_buckets(self.lock(core=True))
             return {**result, "fingerprint":self.fingerprint()}
         if command == "fingerprint": return self.fingerprint()
         if command == "refresh-signatures": return self.refresh_signatures()
@@ -1302,7 +1390,7 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "lock-s3", "lock-sso", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
+    parser.add_argument("command", choices=("lock-images", "lock-s3", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
@@ -1314,8 +1402,8 @@ def main():
     parser.add_argument("--offline-images", action="store_true", help="lock existing reviewed registry-digest images without pulling (lock-images only)")
     args = parser.parse_args()
     try:
-        if args.offline_images and args.command not in ("lock-images", "lock-s3", "lock-sso"):
-            raise ValueError("--offline-images is available only with lock-images/lock-s3/lock-sso")
+        if args.offline_images and args.command not in ("lock-images", "lock-s3"):
+            raise ValueError("--offline-images is available only with lock-images/lock-s3")
         if args.compose_override and args.command not in ("apply-clamav", "enable-s3", "update-domain"):
             raise ValueError("--compose-override is available only with apply-clamav, enable-s3 or update-domain")
         if args.command != "update-domain" and any((args.zone, args.domain, args.certificate, args.private_key)):
