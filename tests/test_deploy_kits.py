@@ -490,29 +490,92 @@ class StackTests(unittest.TestCase):
             self.assertEqual(0, STACK.main(["--env", "answers", "pki", "init"]))
             factory.return_value.pki_init.assert_called_once()
 
-    def test_prebuilt_release_checks_digest_sources_and_local_ids_before_saving(self):
-        sources = {key + "_IMAGE_SOURCE": key.lower() + ":1" for key in ("PYTHON", "NGINX", "CLAMAV")}
+    @staticmethod
+    def release_image(reference, layer):
+        """`docker image inspect` 的返回文档：每个镜像的内容不同。"""
+        return {"Id": "sha256:" + reference[-1] * 64, "Os": "linux", "Architecture": "amd64", "Created": "2026-01-01T00:00:00Z",
+                "Config": {"Env": ["RELEASE=" + reference]}, "RootFS": {"Type": "layers", "Layers": ["sha256:" + layer * 32]}}
+
+    def test_export_release_tags_every_image_and_records_content_fingerprints(self):
+        deployment = stack_fixture(self.root).deployment
+        names = ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE", "CORE_IMAGE", "UPDATER_IMAGE", "S3_IMAGE")
+        lock = {name: "sha256:" + str(n) * 64 for n, name in enumerate(names)}
+        lock.update({name + "_ID": lock[name] for name in names})
+        calls = []
+
+        def fake_run(args, **keywords):
+            calls.append([str(item) for item in args])
+            if args[1:3] == ["image", "inspect"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps([self.release_image(args[3], args[3][-4:])]))
+            return subprocess.CompletedProcess(args, 0, "")
+
+        output = self.root / "release"
+        with patch.object(STACK.MANAGE.Deployment, "lock", return_value=lock), \
+             patch.object(STACK.MANAGE.subprocess, "run", side_effect=fake_run):
+            result = deployment.export_release(output)
+            with self.assertRaisesRegex(ValueError, "already holds a release"):
+                deployment.export_release(output)
+        references = ["sfss-release/" + name[:-len("_IMAGE")].lower() + ":rel-1" for name in names]
+        self.assertEqual([["docker", "tag", lock[name], reference] for name, reference in zip(names, references)],
+                         [call for call in calls if call[1] == "tag"])
+        self.assertEqual([["docker", "save", "-o", str(output / "images.tar"), *references]], [call for call in calls if call[1] == "save"])
+        exported = json.loads((output / "images.lock.json").read_text())
+        for name, reference in zip(names, references):
+            self.assertEqual(reference, exported[name + "_REF"])
+            self.assertEqual(STACK.MANAGE.Deployment.image_fingerprint(self.release_image(lock[name], lock[name][-4:])),
+                             exported[name + "_FINGERPRINT"])
+        self.assertEqual(hashlib.sha256((output / "images.lock.json").read_bytes()).hexdigest(), result["lock_sha256"])
+
+    def test_prebuilt_release_verifies_loaded_content_then_pins_this_hosts_image_ids(self):
+        sources = {key + "_IMAGE_SOURCE": key.lower() + ":1" for key in ("PYTHON", "NGINX", "CLAMAV", "S3")}
         deployment = stack_fixture(self.root, **sources).deployment
+        names = ("PYTHON", "NGINX", "CLAMAV", "CORE", "UPDATER", "S3")
+        documents = {name: self.release_image("sha256:" + str(n) * 64, str(n) * 4) for n, name in enumerate(names)}
         lock = {"format": 1, "source_sha256": deployment.build_source_sha256(),
                 "release_id": deployment.values["SFSS_RELEASE_ID"], "python": "3.12.12", **sources}
-        for n, name in enumerate(("PYTHON", "NGINX", "CLAMAV", "CORE", "UPDATER")):
-            lock[name + "_IMAGE_ID"] = f"sha256:{n:064x}"
-            lock[name + "_IMAGE"] = "registry@" + lock[name + "_IMAGE_ID"]
-        path = self.root / "built.json"
-        path.write_text(json.dumps(lock))
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        with patch.object(STACK.MANAGE, "run", side_effect=lambda args, **kw: args[3]) as inspect:
+        for name, document in documents.items():
+            lock[name + "_IMAGE"] = lock[name + "_IMAGE_ID"] = "sha256:" + "f" * 64        # 构建机眼中的镜像 ID
+            lock[name + "_IMAGE_REF"] = "sfss-release/" + name.lower() + ":rel-1"
+            lock[name + "_IMAGE_FINGERPRINT"] = STACK.MANAGE.Deployment.image_fingerprint(document)
+        path = self.root / "release" / "images.lock.json"
+        path.parent.mkdir()
+        loaded = {lock[name + "_IMAGE_REF"]: document for name, document in documents.items()}
+
+        def fake_run(args, **keywords):
+            if args[3] in loaded:
+                return subprocess.CompletedProcess(args, 0, json.dumps([loaded[args[3]]]))
+            return subprocess.CompletedProcess(args, 1, "")
+
+        def write(**changes):
+            lock.update(changes)
+            path.write_text(json.dumps(lock))
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        digest = write()
+        with patch.object(STACK.MANAGE.subprocess, "run", side_effect=fake_run):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 deployment.import_image_lock(path, "0" * 64)
-            inspect.assert_not_called()
             deployment.values["PYTHON_IMAGE_SOURCE"] = "other:1"
             with self.assertRaisesRegex(ValueError, "SOURCE differs"):
                 deployment.import_image_lock(path, digest)
             deployment.values.update(sources)
-            deployment.import_image_lock(path, digest)
+            approved = lock["CORE_IMAGE_FINGERPRINT"]
+            with self.assertRaisesRegex(ValueError, "content differs from the release: CORE_IMAGE"):
+                deployment.import_image_lock(path, write(CORE_IMAGE_FINGERPRINT="0" * 64))
+            self.assertFalse(deployment.lock_path.exists(), "a tampered image must leave no lock behind")
+            digest = write(CORE_IMAGE_FINGERPRINT=approved)
+            loaded.pop("sfss-release/nginx:rel-1")
+            with self.assertRaisesRegex(ValueError, "not available locally: sfss-release/nginx:rel-1"):
+                deployment.import_image_lock(path, digest)
+            self.assertFalse(deployment.lock_path.exists(), "a missing image must leave no lock behind")
+            loaded["sfss-release/nginx:rel-1"] = documents["NGINX"]
+            result = deployment.import_image_lock(path, digest)
         saved = json.loads(deployment.lock_path.read_text())
-        self.assertEqual(saved["CORE_IMAGE"], lock["CORE_IMAGE_ID"])
-        self.assertEqual(5, inspect.call_count)
+        for name, document in documents.items():
+            self.assertEqual(document["Id"], saved[name + "_IMAGE"])          # 本机的不可变 ID，而不是构建机的
+            self.assertEqual(document["Id"], saved[name + "_IMAGE_ID"])
+            self.assertEqual("sha256:" + "f" * 64, saved[name + "_IMAGE_RELEASE_ID"])
+        self.assertEqual("REL-1", result["release_id"])
 
     def test_example_answers_are_accepted_and_agree_with_the_keycloak_example(self):
         sfss_answers = self.root / "sfss.env"

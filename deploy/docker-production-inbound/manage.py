@@ -906,6 +906,55 @@ else:
         return hashlib.sha256(b"".join(path.relative_to(REPO).as_posix().encode() + bytes.fromhex(sha(path))
             for path in sorted(artifacts))).hexdigest()
 
+    RELEASE_TAGS = "sfss-release"       # 打包时给每个镜像加的唯一标签前缀，导入后按它找到镜像
+
+    @staticmethod
+    def image_fingerprint(document):
+        """镜像的内容指纹：系统、架构、构建时间、配置与各层摘要。镜像 ID 的含义随存储引擎而变
+        （传统存储取配置摘要，containerd 镜像存储取清单摘要），跨主机只能按内容比对。"""
+        content = {key: document.get(key) for key in ("Os", "Architecture", "Created", "Config", "RootFS")}
+        return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def inspected(self, reference):
+        result = subprocess.run(["docker", "image", "inspect", str(reference)], capture_output=True, text=True, env=docker_environment())
+        if result.returncode:
+            raise ValueError(f"image is not available locally: {reference}")
+        return json.loads(result.stdout)[0]
+
+    @classmethod
+    def release_images(cls, lock):
+        names = ["PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE", "CORE_IMAGE", "UPDATER_IMAGE"]
+        return names + (["S3_IMAGE"] if "S3_IMAGE" in lock else [])
+
+    def export_release(self, output):
+        """构建机：导出已批准的镜像锁与全部镜像的归档。按标签导出——没有标签的镜像在归档的 OCI 索引里
+        无法区分，对方的导入器只会导入其中一个。"""
+        # prepare 尚未在构建机上运行（core.env 不存在），不能做渲染整个编排文件的核对；构建产物在这里单独检查。
+        lock = self.lock()
+        for name in ("CORE_IMAGE", "UPDATER_IMAGE"):
+            if not PIN.fullmatch(lock.get(name, "")):
+                raise ValueError(f"unlocked image: {name}; run build first")
+        output = Path(output)
+        if (not output.is_absolute() or output.resolve() != output or not outside(output, self.state)
+                or not outside(output, self.secrets) or not outside(output, REPO)):
+            raise ValueError("--output must be an absolute directory outside the state, secrets and source trees")
+        if (output / "images.lock.json").exists() or (output / "images.tar").exists():
+            raise ValueError("--output already holds a release; use a new directory")
+        output.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in self.release_images(lock):
+            document = self.inspected(lock[name])
+            if document["Id"] != lock.get(name + "_ID"):
+                raise ValueError(f"local image identity changed: {name}")
+            reference = f"{self.RELEASE_TAGS}/{name[:-len('_IMAGE')].lower()}:{self.values['SFSS_RELEASE_ID'].lower()}"
+            run(["docker", "tag", document["Id"], reference])
+            lock[name + "_REF"] = reference
+            lock[name + "_FINGERPRINT"] = self.image_fingerprint(document)
+        run(["docker", "save", "-o", str(output / "images.tar"), *(lock[name + "_REF"] for name in self.release_images(lock))])
+        (output / "images.lock.json").write_text(json.dumps(lock, sort_keys=True, indent=2) + "\n")
+        return {"status":"ok", "operation":"export-release", "output":str(output),
+                "images":{name: lock[name + "_REF"] for name in self.release_images(lock)},
+                "lock_sha256":sha(output / "images.lock.json")}
+
     def import_image_lock(self, path, expected_sha256):
         if (self.state / "data").exists():
             raise ValueError("image lock import requires a fresh state tree")
@@ -919,24 +968,28 @@ else:
             raise ValueError("release ID or build inputs differ from the approved image lock")
         if not re.fullmatch(r"\d+\.\d+\.\d+", str(lock.get("python", ""))):
             raise ValueError("release image lock has no exact Python version")
-        images = ["PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE", "CORE_IMAGE", "UPDATER_IMAGE"]
+        images = self.release_images(lock)
         if bool(self.values.get("S3_IMAGE_SOURCE")) != ("S3_IMAGE" in lock):
             raise ValueError("S3 image selection differs from the approved image lock")
-        if "S3_IMAGE" in lock:
-            images.append("S3_IMAGE")
+        loaded = {}
         for name in images:
             if name not in ("CORE_IMAGE", "UPDATER_IMAGE") and (not lock.get(name + "_SOURCE") or
                     lock[name + "_SOURCE"] != self.values.get(name + "_SOURCE")):
                 raise ValueError(f"{name}_SOURCE differs from the approved image lock")
-            image_id = lock.get(name + "_ID")
-            if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
-                raise ValueError(f"invalid released image ID: {name}")
-            if run(["docker", "image", "inspect", image_id, "--format", "{{.Id}}"], capture=True) != image_id:
-                raise ValueError(f"loaded image ID differs from release: {name}")
-            # docker save/load need not preserve registry RepoDigests.
-            lock[name] = image_id
+            reference, fingerprint = lock.get(name + "_REF"), lock.get(name + "_FINGERPRINT")
+            if not isinstance(reference, str) or not reference or not re.fullmatch(r"[0-9a-f]{64}", str(fingerprint)):
+                raise ValueError(f"release image lock has no fingerprint for {name}")
+            document = self.inspected(reference)
+            if self.image_fingerprint(document) != fingerprint:
+                raise ValueError(f"loaded image content differs from the release: {name}")
+            loaded[name] = document
+        # 全部核对通过后才改写：本机的镜像 ID 是本机的不可变引用，运行期据此发现镜像被替换。
+        for name, document in loaded.items():
+            lock[name + "_RELEASE_ID"] = lock.get(name + "_ID")
+            lock[name] = lock[name + "_ID"] = document["Id"]
         self.save_lock(lock)
-        return {"status":"ok", "operation":"import-image-lock", "release_id":lock["release_id"]}
+        return {"status":"ok", "operation":"import-image-lock", "release_id":lock["release_id"],
+                "images":{name: document["Id"] for name, document in loaded.items()}}
 
     def apply_pending_scanner_policy(self):
         script = "import sqlite3,json; c=sqlite3.connect('file:/srv/sfss-inbound/sfss.db?mode=ro',uri=True); r=c.execute(\"SELECT value FROM system_config WHERE key='clamav_max_files'\").fetchone(); print(json.dumps({'max_files':int(r[0]) if r else None}))"
@@ -1426,14 +1479,14 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
+    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
     parser.add_argument("--image-lock")
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
     parser.add_argument("--certificate", help="new PEM server certificate chain")
     parser.add_argument("--private-key", help="matching unencrypted PEM private key")
-    parser.add_argument("--output")
+    parser.add_argument("--output", help="new absolute path of the export file (backup/export-audit) or of the release directory (export-release)")
     parser.add_argument("--archive")
     parser.add_argument("--expected-sha256")
     parser.add_argument("--offline-images", action="store_true", help="lock existing reviewed registry-digest images without pulling (lock-images only)")
@@ -1455,6 +1508,10 @@ def main():
                 if not args.image_lock or not args.expected_sha256:
                     raise ValueError("import-image-lock requires --image-lock and --expected-sha256")
                 result = deployment.import_image_lock(args.image_lock, args.expected_sha256)
+            elif args.command == "export-release":
+                if not args.output:
+                    raise ValueError("export-release requires --output <new absolute directory>")
+                result = deployment.export_release(args.output)
             elif args.command == "update-domain":
                 result = deployment.update_domain(args.zone, args.domain, args.certificate, args.private_key, args.compose_override)
             else:

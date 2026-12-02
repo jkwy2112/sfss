@@ -24,16 +24,13 @@ chmod 600 "$work/build.env"
 ```bash
 ./manage.sh --env "$work/build.env" lock-images
 ./manage.sh --env "$work/build.env" build
-cp "$work/state/config/images.lock.json" "$OUT/images.lock.json"
-python3 - "$OUT" <<'PY'
-import json, pathlib, subprocess, sys
-out = pathlib.Path(sys.argv[1])
-lock = json.loads((out / "images.lock.json").read_text())
-ids = sorted({value for key, value in lock.items() if key.endswith("_IMAGE_ID")})
-subprocess.run(["docker", "save", "-o", str(out / "images.tar"), *ids], check=True)
-PY
+./manage.sh --env "$work/build.env" export-release --output "$OUT"
 (cd "$OUT" && sha256sum source.tar.gz images.lock.json images.tar > SHA256SUMS)
 ```
+
+`export-release` 给每个镜像加上带发布编号的标签（`sfss-release/<名称>:<发布编号>`）后按标签导出，并在锁文件里
+记录每个镜像的内容指纹（层与配置的摘要）。标签必须唯一：没有标签的镜像在归档的索引里无法区分，对方的导入器
+只会导入其中一个。这些标签会留在构建机的本地镜像列表里。
 
 如果目标主机没有 Docker，还须另附目标 Ubuntu 版本及架构的 `.deb` 安装集（含所有依赖），将这些文件也纳入
 发布签名/摘要清单。在同一平台的干净验收机上按下节装包、走完部署及上传用例后再签发。随包提供版本号、架构、
@@ -65,8 +62,10 @@ docker load --input /root/sfss-release/images.tar
 ```
 
 继续主手册的 `certs request/import`、`pki init`，然后执行带 `--image-lock` 与 `--expected-sha256 "$LOCK_SHA256"`
-的 `deploy`。更换终端后须重新验证发布摘要并设置变量。导入路径按**镜像 ID**逐一检查，允许 `docker load` 不保留
-registry digest；不匹配时不会开始 `prepare`。不要用重新拉取浮动标签、修改锁文件或跳过预检来处理失败。
+的 `deploy`。更换终端后须重新验证发布摘要并设置变量。导入时按**内容指纹**（层与配置的摘要）逐一核对已加载的
+镜像，因此两台主机的 Docker 存储引擎可以不同（镜像 ID 的含义随之不同）；全部核对通过后，才把锁文件里的镜像
+引用改写为本机的不可变 ID。任何不匹配都不会写入锁文件，也不会开始 `prepare`。不要用重新拉取浮动标签、
+修改锁文件或跳过预检来处理失败。
 
 ## 签收条件
 
