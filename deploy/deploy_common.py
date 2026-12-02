@@ -582,23 +582,26 @@ def host_audit(values, paths, ports, hostnames, bind, minimum_free):
         record("WARN", "not running as root: bootstrap needs root; the other commands need read access to the answers and to Docker")
     step("Docker")
     if shutil.which("docker"):
-        server = sh(["docker", "version", "--format", "{{.Server.Version}}"], check=False)
-        compose = sh(["docker", "compose", "version", "--short"], check=False)
-        record("PASS" if server.returncode == 0 else "FAIL",
-               f"Docker Engine {server.stdout.decode().strip() or 'unreachable'} "
-               + ("reachable" if server.returncode == 0 else "not reachable: run bootstrap or check the docker service"))
-        compose = sh(["docker", "compose", "version", "--short"], check=False)
-        version = compose.stdout.decode().strip() if compose.returncode == 0 else ""
-        record("PASS" if compose_plugin_supported(version) else "FAIL",
-               f"Docker Compose {version or 'missing'} (plugin v2 or newer required)")
+        try:
+            server = sh(["docker", "version", "--format", "{{.Server.Version}}"], check=False)
+            record("PASS" if server.returncode == 0 else "FAIL",
+                   f"Docker Engine {server.stdout.decode().strip() or 'unreachable'} "
+                   + ("reachable" if server.returncode == 0 else "not reachable: run bootstrap or check the docker service"))
+            version = compose_plugin_version()
+            record("PASS" if compose_plugin_supported(version) else "FAIL",
+                   f"Docker Compose {version or 'missing'} (plugin v2 or newer required)")
+        except OSError as exc:
+            record("FAIL", f"cannot execute Docker: {exc}")
     else:
         record("FAIL", "Docker is not installed: run 'bootstrap'")
     step("目录与容量")
     for label, path in paths:
         record("PASS", f"{label} directory {path} {'exists' if path.exists() else 'will be created by bootstrap'}")
-    anchor = next((path.parent for _, path in paths if path.exists()), None)
-    usage = shutil.disk_usage(anchor) if anchor else None
-    if usage:
+    if paths:
+        anchor = paths[0][1]  # state/data filesystem, including a separately mounted data disk
+        while not anchor.exists() and anchor != anchor.parent:
+            anchor = anchor.parent
+        usage = shutil.disk_usage(anchor)
         record("PASS" if usage.free >= minimum_free else "FAIL",
                f"free space {usage.free / 2**30:.0f} GiB next to {anchor} (minimum {minimum_free / 2**30:.0f} GiB)")
     step("时间同步")

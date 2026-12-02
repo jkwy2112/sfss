@@ -60,7 +60,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 
 ## 部署物料（deploy/）
 
-- 两个独立部署包：`deploy/docker-production-inbound/`（SFSS 入站）与 `deploy/keycloak-standalone/`（身份服务）。运行时互不依赖，只通过标准 OIDC 对接；共用 `deploy/deploy_common.py`（证书、主机初始化、HTTPS 工具），分发时带上整个 `deploy/`。
+- 两个独立部署包：`deploy/docker-production-inbound/`（SFSS 入站）与 `deploy/keycloak-standalone/`（身份服务）。运行时互不依赖，只通过标准 OIDC 对接；共用 `deploy/deploy_common.py`。入站交付必须带完整版本源码；目标机免构建交付另带预构建镜像与经批准的锁摘要，见 `deploy/docker-production-inbound/RELEASE-HANDOFF.md`。
 - Keycloak **不在** SFSS 部署里运行，不要把它加回 `compose.yaml`（`tests/test_docker_production.py` 有守护测试）。SFSS 只需要 issuer、客户端 ID、回调地址、客户端密钥文件和企业 CA 信任包。
 - 入口是 `stack.sh` / `keycloak.sh`，形式都是 `--env <应答文件> <命令>`；逐参数说明在 `answers.production.env.example` / `keycloak.env.example`，流程在 `PRODUCTION-DEPLOY.md` / `keycloak-standalone/README.md`。
 - 应答文件是字面量 KEY=value：值里不能有 `$`、反引号、引号。口令、私钥、客户端密钥只放私有文件（0600），应答里只写路径。

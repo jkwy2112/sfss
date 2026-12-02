@@ -349,20 +349,23 @@ class Stack:
                 (self.tls_input / role / name).chmod(0o600 if "key" in name else 0o644)
 
     # ---- deploy ----------------------------------------------------------
-    def deploy(self, offline_images=False):
+    def deploy(self, offline_images=False, image_lock=None, expected_sha256=None):
         require(not (self.state / "data" / "sfss.db").exists(),
                 "this state directory already holds a database; use 'start' or the upgrade runbook instead of deploy")
         missing = [f"{role}/{name}" for role, names in self.deployment.tls_files().items() for name in names
                    if not (self.tls_input / role / name).is_file()]
         require(not missing, "TLS input is incomplete; run 'certs import' and 'pki init' first. Missing: " + ", ".join(missing))
         self.ensure_workspace()
-        flags = ["--offline-images"] if offline_images else []
-        for command in ("lock-images", "lock-s3"):
-            if command == "lock-s3" and not self.values.get("S3_IMAGE_SOURCE", "").strip():
-                continue
-            step(f"锁定镜像：{command}")
-            self.manage(command, *flags, output=True)
-        for command in ("prepare", "build"):
+        if image_lock:
+            self.manage("import-image-lock", "--image-lock", image_lock, "--expected-sha256", expected_sha256, output=True)
+            commands = ("prepare",)
+        else:
+            flags = ["--offline-images"] if offline_images else []
+            self.manage("lock-images", *flags, output=True)
+            if self.values.get("S3_IMAGE_SOURCE", "").strip():
+                self.manage("lock-s3", *flags, output=True)
+            commands = ("prepare", "build")
+        for command in commands:
             step(command)
             self.manage(command, output=True)
         step("初始化数据库与配置指纹" + ("，并创建对象存储桶" if self.values.get("SFSS_STORAGE_BACKEND") == "s3" else ""))
@@ -549,6 +552,7 @@ class Stack:
         if (self.containers().get("core") or {}).get("State") == "running":
             self.stop()
         result = self.manage(command, *arguments, output=True)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
         log(f"{command} finished while the service is stopped; run 'start' to resume")
         return result
 
@@ -599,6 +603,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--env", required=True, help="literal answers file (see answers.production.env.example)")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    groups = {}
     for name, help_text in COMMANDS.items():
         sub = commands.add_parser(name, help=help_text, description=help_text)
         if name == "certs request":
@@ -606,7 +611,10 @@ def main(argv=None):
         if name == "certs import":
             sub.add_argument("--inbox", required=True, help="directory holding <role>.cer/.crt/.pem/.p7b returned by the CA")
         if name == "deploy":
-            sub.add_argument("--offline-images", action="store_true", help="lock already imported images without pulling")
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--offline-images", action="store_true", help="reuse local base images; build still needs package sources")
+            mode.add_argument("--image-lock", help="use approved prebuilt images loaded with docker load; no target build")
+            sub.add_argument("--expected-sha256", help="independently approved SHA-256 of the build host image lock")
         if name in ("backup", "export-audit"):
             sub.add_argument("--output", required=True, help="new absolute path of the export file")
         if name == "restore-drill":
@@ -621,6 +629,13 @@ def main(argv=None):
             sub.add_argument("--renew-ca", action="store_true", help="also replace the two internal CAs")
         if name == "stop":
             sub.add_argument("--grace", type=int, default=300, help="seconds to wait for in-flight transfers before stopping")
+        if " " in name:
+            group, action = name.split()
+            if group not in groups:
+                groups[group] = commands.add_parser(group).add_subparsers(required=True)
+            # Also retain the original single-token spelling for existing scripts.
+            nested = groups[group].add_parser(action, parents=[sub], add_help=False, help=help_text)
+            nested.set_defaults(command=name)
     args = parser.parse_args(argv)
     try:
         stack = Stack(args.env)
@@ -638,7 +653,9 @@ def main(argv=None):
         elif args.command == "pki rotate":
             stack.pki_rotate(args.renew_ca)
         elif args.command == "deploy":
-            stack.deploy(args.offline_images)
+            if bool(args.image_lock) != bool(args.expected_sha256):
+                parser.error("--image-lock and --expected-sha256 must be specified together")
+            stack.deploy(args.offline_images, args.image_lock, args.expected_sha256)
         elif args.command == "verify":
             stack.verify()
         elif args.command == "status":

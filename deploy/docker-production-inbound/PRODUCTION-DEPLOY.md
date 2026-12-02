@@ -19,8 +19,8 @@
 | 步骤 | 命令 | 做什么 | 产出 |
 |---|---|---|---|
 | 0 | （手工） | 准备主机、域名、防火墙、身份源对接信息、规则文件 | 一份应答文件和几个私有文件 |
-| 1 | `check-host` | 只读体检，任何一项 FAIL 都不要往下走 | 体检报告 |
-| 2 | `bootstrap` | 安装 Docker 与 Compose，创建目录 | 可用的 Docker 与目录结构 |
+| 1 | `check-host` | 只读体检；首次裸机检查若仅缺 Docker，可进入初始化 | 初检报告 |
+| 2 | `bootstrap` → `check-host` | 安装 Docker 与 Compose，创建目录，再次体检；仍有 FAIL 则停止 | 可用的 Docker 与目录结构 |
 | 3 | `certs request` → AD CS → `certs import` | 生成私钥与 CSR，校验并安装签发的证书 | 四张对外证书 |
 | 4 | `pki init` | 生成内部 mTLS 证书 | 蓝区入口与网关之间的信任 |
 | 5 | `deploy` | 锁定镜像、准备、构建、初始化、预检、启动、验证 | 运行中的系统 |
@@ -51,8 +51,11 @@ cd deploy/docker-production-inbound
 
 ### 0.2 身份服务
 
-SFSS 不运行身份服务。先按 [Keycloak 部署说明](../keycloak-standalone/README.md) 把 Keycloak 部署好，
-执行它的 `sfss-client` 命令，会得到四项对接信息：
+SFSS 不运行身份服务。已有企业 Keycloak 时，向 IAM 团队申请一个**机密 OIDC 客户端**：启用标准授权码流、
+PKCE S256 和客户端密钥表单认证；请求 `openid` 时 UserInfo 须返回 `preferred_username`。分别登记绿区、红区、
+管理台的精确 HTTPS 回调地址（含非默认端口和 `/v1/auth/sso/callback`，不用通配符）。浏览器和核心必须能解析、
+访问同一个 issuer 并信任其证书。无需在 SFSS 主机安装 Keycloak。若 IAM 使用仓库提供的
+[独立部署包](../keycloak-standalone/README.md)，可用其 `sfss-client` 命令开通。两种方式均交付以下参数：
 
 | 应答文件里的参数 | 来源 |
 |---|---|
@@ -69,7 +72,7 @@ SFSS 不运行身份服务。先按 [Keycloak 部署说明](../keycloak-standalo
 | `/root/sfss-provision/sso-client-secret` | 身份服务导出的客户端密钥（至少 32 位） | 0600 |
 | `/etc/sfss-inbound-production/enterprise-ca.pem` | 企业 CA 证书包：中间 CA 在前，根 CA 在后 | 0644 |
 | `/root/sfss-provision/rules/production.yar` | 经安全审查的 YARA 规则 | 0644 |
-| 整个 `deploy/` 目录 | 发布包（两个部署包共用 `deploy_common.py`） | — |
+| 完整版本源码归档、镜像归档、构建锁及独立批准的摘要 | 见下节；不要只复制 `deploy/`。保留 `src/`、`requirements-production.txt`、`deploy/` 和 `docs/` 的相对位置 | — |
 
 ### 0.4 AD CS 证书模板
 
@@ -83,8 +86,13 @@ SFSS 不运行身份服务。先按 [Keycloak 部署说明](../keycloak-standalo
 
 ### 0.5 镜像
 
-主机能访问镜像仓库时，`deploy` 会自动拉取并锁定。不能访问时，先在联网机器上导出四个镜像
-（Python、Nginx、ClamAV、MinIO，版本与应答文件一致），在本机 `docker load`，然后 `deploy` 加 `--offline-images`。
+**推荐交付预构建镜像**：[发布方制包与目标机收件步骤](RELEASE-HANDOFF.md)。目标机不需要 Git、镜像仓库、
+APT/APK/PyPI 构建源，也不需要开发者的工作区。完全离线安装 Docker 时仍需随包提供与目标系统/架构匹配的
+Docker、Compose 及其依赖 `.deb`；基础 OS 需已有 Bash、Python 3（参考 Ubuntu 24.04 自带版本）、OpenSSL 和 coreutils。
+这里的离线指不连接公网；正式服务仍需内网 DNS、NTP、Keycloak，以及批准的病毒库维护渠道。
+
+仅当目标机构建器可访问批准的软件源时才选现场构建：`deploy` 会拉取镜像并构建；
+`deploy --offline-images` 仅跳过基础镜像拉取，仍要求 Python/Nginx/ClamAV 有 registry digest 且可访问构建软件源。
 
 ## 第 1 步：体检
 
@@ -94,12 +102,14 @@ SFSS 不运行身份服务。先按 [Keycloak 部署说明](../keycloak-standalo
 
 只读，不修改任何东西。检查应答文件、操作系统、Docker、目录与磁盘、时间同步、端口占用、DNS 解析，
 以及客户端密钥文件、企业 CA 证书包、YARA 规则文件。输出里每一行标 PASS / WARN / FAIL：
-FAIL 必须解决；WARN 需要逐条确认是否可接受（例如本机不做 DNS 解析、Docker 尚未安装）。
+除首次裸机尚未安装/启动 Docker 而准备执行 `bootstrap` 外，FAIL 必须解决。WARN 须逐项核实，
+尤其是端口占用与 DNS；正式部署前从主机、客户端分别验证解析。身份源应解析到独立的 IAM 地址。
 
 ## 第 2 步：初始化主机
 
 ```bash
 ./stack.sh --env /root/sfss-answers.env bootstrap
+./stack.sh --env /root/sfss-answers.env check-host
 ```
 
 需要 root，可重复执行。按应答文件 `DOCKER_INSTALL_MODE` 安装 Docker Engine 与 Compose 插件
@@ -141,20 +151,25 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 ## 第 5 步：部署
 
 ```bash
-./stack.sh --env /root/sfss-answers.env deploy            # 镜像已事先导入时加 --offline-images
+# 预构建交付：先按 RELEASE-HANDOFF.md 校验、解包和 docker load
+./stack.sh --env /root/sfss-answers.env deploy \
+  --image-lock /root/sfss-release/images.lock.json --expected-sha256 "$LOCK_SHA256"
+# 或选择现场构建（不要两种都运行）：./stack.sh --env /root/sfss-answers.env deploy
 ```
 
 依次执行并逐项检查：
 
 1. 锁定镜像：来源解析为不可变摘要，之后任何替换都会被拒绝；
 2. `prepare`：全新的状态目录——渲染配置、复制证书、生成核心的信任包（镜像系统根证书加企业 CA）、生成秘密并复制客户端密钥；
-3. `build`：构建核心与更新器镜像；
+3. 现场构建时执行 `build`；预构建路径先核对构建锁、源码、版本、镜像来源与所有本地镜像 ID，跳过构建；
 4. `initialize`：新数据库、配置指纹、创建对象存储的功能桶；
 5. 严格预检通过后启动；
 6. 等待全部容器健康；
 7. 自动执行一遍 `verify`（见下）。
 
-任一步失败都会停下并说明原因；系统不会带着未通过的检查对外服务。
+失败时保留输出并停止切流。`verify` 在容器启动后运行，失败不表示服务已停止；必要时用 `stop` 隔离。
+`prepare` 和 `deploy` 仅用于新状态目录，不要删除已有数据后重试。若已完成初始化，排除 DNS、证书、路由等原因后用
+`start` / `verify` 复验；若首次初始化未完成，保留失败目录和日志，由变更负责人批准使用新的空目录重新部署。
 
 ## 第 6 步：首次登录
 
@@ -176,6 +191,20 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 ## 第 8 步：目标环境验收
 
 以下必须人工执行并留存证据，本工具不代替：
+
+在工单记录发布 ID、主机、执行时间、实际来源网段、操作人和结果；在管理主机保存 `check-host`、`deploy`、
+`verify` 输出（Bash 用 `set -o pipefail` 再 `命令 2>&1 | tee 日志`，避免忽略失败）。不要截取令牌、Cookie 或口令。
+准备引导管理员及两个有传输权限的普通账号 A/B，两个客户端分别位于真实绿区、红区。按以下顺序执行：
+
+| 操作 | 通过标准及留证 |
+|---|---|
+| 管理网段登录管理台，设置实际绿区上传 CIDR，核对文件类型策略、病毒库版本与更新时间 | 保存策略、扫描引擎/规则版本；绿区、红区不能访问管理面 |
+| 绿区 A 登录；选用策略允许的无敏感内容文件（大小超过一个分片且不超过上限），执行 `sha256sum 文件名`；从绿区门户上传 | 记录原始 SHA-256、大小、对象 ID；观察扫描完成变为 `released`。上传完成或 HTTP 202 只表示排队 |
+| 红区以 A 重新登录并下载，执行 `sha256sum 下载文件名`；再用 B 登录查看 | 两端摘要逐字相同；B 无法查看或下载 A 的对象。红区无上传入口，绿区不能下载放行文件 |
+| 在批准的测试窗口，从绿区上传安全团队提供的 EICAR 测试样本；用红区 A 核查 | 扫描详情表明由扫描器拒绝，红区取不到文件；仅前端扩展名拦截不算通过。记录对象 ID、时间与对应审计事件 |
+| 在绿区中断多分片传输并恢复；在不允许的来源尝试上传；在隔离验收环境模拟扫描器不可用 | 续传后的全文件摘要不变；来源策略拒绝；扫描未成功的对象不能下载。记录策略判定和最终对象状态 |
+
+任何预期不符，记为未通过，不开放业务流量。继续完成下列现场项目：
 
 - 用真实企业账号（经身份服务的目录联邦）从**真实的绿区网段**打开 `https://sfss.cddk.cn`，确认被跳转到绿区门户；
   从红区网段打开，确认被跳转到红区门户；从其它网段打开，确认得到 403。

@@ -6,6 +6,7 @@ which drives the client-provisioning logic end to end.
 """
 import base64
 import datetime
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -143,12 +144,15 @@ class AnswersAndFiles(unittest.TestCase):
     def test_host_audit_is_read_only_and_reports_findings(self):
         before = sorted(self.root.rglob("*"))
         values = {"A": "1"}
-        findings = COMMON.host_audit(values, [("state", self.root / "state" / "deep")], [("HTTPS", 443)],
-                                     [("sso", "sso.example.invalid")], "127.0.0.1", 2 ** 30)
+        which = shutil.which
+        with patch.object(COMMON.shutil, "which", side_effect=lambda name: None if name == "docker" else which(name)), \
+             patch.object(COMMON, "port_in_use", return_value=False):
+            findings = COMMON.host_audit(values, [("state", self.root / "state" / "deep")], [("HTTPS", 443)],
+                                         [("sso", "sso.example.invalid")], "127.0.0.1", 0)
         self.assertIn(("PASS", "port 443 (HTTPS) is free"), findings)
         self.assertTrue(any(level == "WARN" and "does not resolve" in message for level, message in findings))
-        self.assertFalse(COMMON.report(findings))
-        self.assertTrue(COMMON.report(findings + [("FAIL", "x")]))
+        self.assertIn(("FAIL", "Docker is not installed: run 'bootstrap'"), findings)
+        self.assertTrue(COMMON.report(findings))
         self.assertEqual(before, sorted(self.root.rglob("*")))          # 体检不创建任何东西
 
 
@@ -467,12 +471,48 @@ class StackTests(unittest.TestCase):
         self.assertEqual(["lock-images", "lock-s3", "prepare", "build", "initialize", "up"], [command for command, _ in calls])
         self.assertEqual([("--offline-images",), ("--offline-images",), (), (), (), ()], [args for _, args in calls])
         verify.assert_called_once()
+        calls.clear()
+        with patch.object(STACK.Stack, "manage", side_effect=lambda command, *args, **kw: calls.append((command, args))), \
+             patch.object(STACK.Stack, "wait_healthy"), patch.object(STACK.Stack, "verify"):
+            stack.deploy(image_lock="/release/lock.json", expected_sha256="a" * 64)
+        self.assertEqual(["import-image-lock", "prepare", "initialize", "up"], [command for command, _ in calls])
         # 秘密目录只能由 prepare 创建并交给服务账号：部署前后总入口都不得预先创建它
         self.assertFalse(stack.secrets.exists())
         with self.assertRaisesRegex(COMMON.DeployError, "already holds a database"):
             (stack.state / "data").mkdir(parents=True)
             (stack.state / "data" / "sfss.db").write_text("")
             stack.deploy()
+
+    def test_documented_two_word_cli_commands(self):
+        with patch.object(STACK, "Stack") as factory:
+            self.assertEqual(0, STACK.main(["--env", "answers", "certs", "request"]))
+            factory.return_value.certs_request.assert_called_once_with(False)
+            self.assertEqual(0, STACK.main(["--env", "answers", "pki", "init"]))
+            factory.return_value.pki_init.assert_called_once()
+
+    def test_prebuilt_release_checks_digest_sources_and_local_ids_before_saving(self):
+        sources = {key + "_IMAGE_SOURCE": key.lower() + ":1" for key in ("PYTHON", "NGINX", "CLAMAV")}
+        deployment = stack_fixture(self.root, **sources).deployment
+        lock = {"format": 1, "source_sha256": deployment.build_source_sha256(),
+                "release_id": deployment.values["SFSS_RELEASE_ID"], "python": "3.12.12", **sources}
+        for n, name in enumerate(("PYTHON", "NGINX", "CLAMAV", "CORE", "UPDATER")):
+            lock[name + "_IMAGE_ID"] = f"sha256:{n:064x}"
+            lock[name + "_IMAGE"] = "registry@" + lock[name + "_IMAGE_ID"]
+        path = self.root / "built.json"
+        path.write_text(json.dumps(lock))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with patch.object(STACK.MANAGE, "run", side_effect=lambda args, **kw: args[3]) as inspect:
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                deployment.import_image_lock(path, "0" * 64)
+            inspect.assert_not_called()
+            deployment.values["PYTHON_IMAGE_SOURCE"] = "other:1"
+            with self.assertRaisesRegex(ValueError, "SOURCE differs"):
+                deployment.import_image_lock(path, digest)
+            deployment.values.update(sources)
+            deployment.import_image_lock(path, digest)
+        saved = json.loads(deployment.lock_path.read_text())
+        self.assertEqual(saved["CORE_IMAGE"], lock["CORE_IMAGE_ID"])
+        self.assertEqual(5, inspect.call_count)
 
     def test_example_answers_are_accepted_and_agree_with_the_keycloak_example(self):
         sfss_answers = self.root / "sfss.env"

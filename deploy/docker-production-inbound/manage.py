@@ -894,13 +894,49 @@ else:
         finally:
             updater_iid.unlink(missing_ok=True)
         lock["release_id"] = release
-        artifacts = [path for path in (REPO / "src").rglob("*") if path.is_file() and "__pycache__" not in path.parts]
-        artifacts += [REPO / "requirements-production.txt", HERE / "Dockerfile.core", HERE / "core-entrypoint.py",
-                      HERE / "Dockerfile.updater", HERE / "Dockerfile.updater.dockerignore"]
-        lock["source_sha256"] = hashlib.sha256(b"".join(path.relative_to(REPO).as_posix().encode() + bytes.fromhex(sha(path))
-            for path in sorted(artifacts))).hexdigest()
+        lock["source_sha256"] = self.build_source_sha256()
         self.save_lock(lock)
         return {"status":"ok", "operation":"build", "image":lock["CORE_IMAGE"], "updater_image":lock["UPDATER_IMAGE"], "python":lock["python"]}
+
+    @staticmethod
+    def build_source_sha256():
+        artifacts = [path for path in (REPO / "src").rglob("*") if path.is_file() and "__pycache__" not in path.parts]
+        artifacts += [REPO / "requirements-production.txt", HERE / "Dockerfile.core", HERE / "core-entrypoint.py",
+                      HERE / "Dockerfile.core.dockerignore", HERE / "Dockerfile.updater", HERE / "Dockerfile.updater.dockerignore"]
+        return hashlib.sha256(b"".join(path.relative_to(REPO).as_posix().encode() + bytes.fromhex(sha(path))
+            for path in sorted(artifacts))).hexdigest()
+
+    def import_image_lock(self, path, expected_sha256):
+        if (self.state / "data").exists():
+            raise ValueError("image lock import requires a fresh state tree")
+        content = regular(path).read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected_sha256:
+            raise ValueError("release image lock SHA-256 mismatch")
+        lock = json.loads(content)
+        if not isinstance(lock, dict) or lock.get("format") != 1:
+            raise ValueError("unsupported release image lock format")
+        if lock.get("release_id") != self.values["SFSS_RELEASE_ID"] or lock.get("source_sha256") != self.build_source_sha256():
+            raise ValueError("release ID or build inputs differ from the approved image lock")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", str(lock.get("python", ""))):
+            raise ValueError("release image lock has no exact Python version")
+        images = ["PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE", "CORE_IMAGE", "UPDATER_IMAGE"]
+        if bool(self.values.get("S3_IMAGE_SOURCE")) != ("S3_IMAGE" in lock):
+            raise ValueError("S3 image selection differs from the approved image lock")
+        if "S3_IMAGE" in lock:
+            images.append("S3_IMAGE")
+        for name in images:
+            if name not in ("CORE_IMAGE", "UPDATER_IMAGE") and (not lock.get(name + "_SOURCE") or
+                    lock[name + "_SOURCE"] != self.values.get(name + "_SOURCE")):
+                raise ValueError(f"{name}_SOURCE differs from the approved image lock")
+            image_id = lock.get(name + "_ID")
+            if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+                raise ValueError(f"invalid released image ID: {name}")
+            if run(["docker", "image", "inspect", image_id, "--format", "{{.Id}}"], capture=True) != image_id:
+                raise ValueError(f"loaded image ID differs from release: {name}")
+            # docker save/load need not preserve registry RepoDigests.
+            lock[name] = image_id
+        self.save_lock(lock)
+        return {"status":"ok", "operation":"import-image-lock", "release_id":lock["release_id"]}
 
     def apply_pending_scanner_policy(self):
         script = "import sqlite3,json; c=sqlite3.connect('file:/srv/sfss-inbound/sfss.db?mode=ro',uri=True); r=c.execute(\"SELECT value FROM system_config WHERE key='clamav_max_files'\").fetchone(); print(json.dumps({'max_files':int(r[0]) if r else None}))"
@@ -1390,7 +1426,8 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "lock-s3", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
+    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
+    parser.add_argument("--image-lock")
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
@@ -1414,7 +1451,11 @@ def main():
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+") as guard:
             fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if args.command == "update-domain":
+            if args.command == "import-image-lock":
+                if not args.image_lock or not args.expected_sha256:
+                    raise ValueError("import-image-lock requires --image-lock and --expected-sha256")
+                result = deployment.import_image_lock(args.image_lock, args.expected_sha256)
+            elif args.command == "update-domain":
                 result = deployment.update_domain(args.zone, args.domain, args.certificate, args.private_key, args.compose_override)
             else:
                 result = (deployment.restore(args.archive, args.expected_sha256, args.output) if args.command == "restore" else
