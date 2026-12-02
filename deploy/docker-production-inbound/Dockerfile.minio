@@ -2,6 +2,8 @@
 # 二进制必须来自官方渠道并通过 .sha256sum 校验：
 #   https://dl.minio.org.cn/server/minio/release/linux-amd64/minio.RELEASE.<tag>
 # 构建产物以本地镜像 ID 锁定（manage.py lock-s3 对离线导入无 RepoDigests 的回退路径）。
+# 注意：compose.yaml 的 minio 健康检查调用镜像内的 `mc ready local`；用本文件构建的镜像不含 mc，
+# 需一并加入 mc（同样取自官方发布并校验摘要），否则容器永远不会被判定为健康。
 # 基础镜像与核心镜像同源（PYTHON_IMAGE 锁定的 python:3.12-slim-bookworm），复用已审查的层。
 FROM python:3.12-slim-bookworm
 COPY --chmod=0755 minio /usr/bin/minio

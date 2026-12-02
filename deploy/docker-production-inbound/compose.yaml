@@ -221,8 +221,8 @@ services:
     mem_limit: 1g
     cpus: 1.0
     healthcheck:
-      # 镜像基于 slim 基座（无 curl），用 python 探活
-      test: [CMD, "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/minio/health/live', timeout=3)"]
+      # 官方 minio/minio 镜像基于 UBI，没有 python；用镜像自带的 mc 做就绪探活（MinIO 文档推荐的写法）。
+      test: [CMD, "mc", "ready", "local"]
       interval: 15s
       timeout: 5s
       retries: 20
