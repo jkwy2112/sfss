@@ -574,6 +574,9 @@ class Stack:
         require(completed.returncode == 0,
                 "init-admin did not complete. If it reports that no global administrator exists, sign in through "
                 "the identity provider as the bootstrap administrator first, then retry.")
+        # init-admin 写入的 admin_initialized 属于 system_config，计入配置指纹；不重新封存，预检会拒绝启动。
+        step("重新封存配置指纹")
+        self.manage("fingerprint", output=True)
         self.manage("up", output=True)
         self.wait_healthy()
 

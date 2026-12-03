@@ -490,6 +490,23 @@ class StackTests(unittest.TestCase):
             self.assertEqual(0, STACK.main(["--env", "answers", "pki", "init"]))
             factory.return_value.pki_init.assert_called_once()
 
+    def test_admin_password_reseals_the_configuration_before_starting(self):
+        """init-admin 写入 system_config（admin_initialized），会改变配置指纹；不重新封存，预检会拒绝启动。"""
+        stack = stack_fixture(self.root)
+        command = ["docker", "compose", "run", "--rm", "--no-deps", "--entrypoint", "sfss-admin", "core",
+                   "init-admin", "--data-dir", "/srv/sfss-inbound"]
+        with patch.object(STACK.Stack, "stop"), patch.object(STACK.Stack, "wait_healthy"), \
+             patch.object(STACK.Stack, "compose_command", return_value=command), \
+             patch.object(STACK.subprocess, "run", return_value=subprocess.CompletedProcess(command, 0)) as init, \
+             patch.object(STACK.Stack, "manage") as manage:
+            stack.admin_password()
+            self.assertEqual(["fingerprint", "up"], [call.args[0] for call in manage.call_args_list])
+            manage.reset_mock()
+            init.return_value = subprocess.CompletedProcess(command, 1)       # 口令太短或输入被取消
+            with self.assertRaisesRegex(COMMON.DeployError, "init-admin did not complete"):
+                stack.admin_password()
+            manage.assert_not_called()
+
     @staticmethod
     def release_image(reference, layer):
         """`docker image inspect` 的返回文档：每个镜像的内容不同。"""
