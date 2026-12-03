@@ -181,3 +181,60 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.ok(button>panelStart && button<panelEnd, 'add button must live inside the panel');
   console.log('Content type allowlist UI: platform-admin only, drawer add/save/delete, structure guards OK');
 })().catch(error => { console.error(error); process.exitCode=1; });
+
+// ---- 登录页与账号管理（SSO 部署）----
+// SSO 可用时默认只引导 SSO：账号口令框隐藏，经“应急登录”手动切换后才出现；登录页不出现开发账号提示。
+// 普通账号用登录框登录被拒（403 sso_required）时提示改用 SSO；管理台不提供创建本地账号和设置口令的操作。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  assert.doesNotMatch(html, /开发测试账号|本地兜底管理员/, 'the login page must not advertise development credentials');
+  assert.match(html, /<h1>安全跨域，<br>数据有序流转。<\/h1>/);
+  assert.match(html, /统一管理跨区域文件传输，让每一次数据交换安全、可控、可追溯。/);
+  assert.match(html, /<strong>区域隔离 · 策略管控 · 安全审批 · 全程审计<\/strong>/);
+  assert.match(html, /<div id="local-login" hidden>/, 'the password form is hidden until the user switches to it');
+  assert.match(code, /response\.status===403 && path==="\/v1\/auth\/login"/);
+  assert.match(code, /data\.code==="sso_required"\?"请使用企业 SSO 登录":"用户名或密码错误"/);
+  assert.match(code, /if\(err\.ssoRequired\) showLocalLogin\(false\)/);
+
+  const elements = new Map(), handlers = {}, ready = [];
+  const login = {$:id => { if(!elements.has(id)) elements.set(id, {hidden:false, focus(){}, addEventListener(type, listener){ handlers[id] = listener; }});
+                               return elements.get(id); },
+    state:{}, fetch:async () => ({status:200}), document:{addEventListener:(type, listener) => ready.push(listener)}};
+  vm.createContext(login);
+  vm.runInContext(code.slice(code.indexOf('let ssoLoginAvailable='), code.indexOf('function showApp(){')), login);
+  await ready[0]();
+  assert.equal(elements.get('#sso-login').hidden, false);
+  assert.equal(elements.get('#sso-hint').hidden, false);
+  assert.equal(elements.get('#local-login').hidden, true, 'an SSO deployment hides the password form by default');
+  assert.equal(elements.get('#sso-switch-local').hidden, false);
+  handlers['#sso-switch-local']();                                  // 手动切换后才出现
+  assert.equal(elements.get('#local-login').hidden, false);
+  assert.equal(elements.get('#sso-switch-local').hidden, true);
+  login.showLocalLogin(false);                                       // 被提示改用 SSO 后回到默认引导
+  assert.equal(elements.get('#local-login').hidden, true);
+  assert.equal(elements.get('#sso-switch-local').hidden, false);
+  login.fetch = async () => ({status:404});                          // 未启用 SSO 的部署：登录框直接可用
+  await ready[0]();
+  assert.equal(elements.get('#local-login').hidden, false);
+  assert.equal(elements.get('#sso-login').hidden, true);
+  assert.equal(elements.get('#sso-switch-local').hidden, true);
+  login.applyAuthBackend('oidc');
+  assert.equal(elements.get('#user-add-btn').hidden, true, 'an SSO deployment cannot create local accounts from the console');
+  login.applyAuthBackend('local');
+  assert.equal(elements.get('#user-add-btn').hidden, false);
+
+  const label = {hidden:false}, input = {hidden:false, required:true, value:'typed'};
+  const fields = {'user-form-desc':{textContent:''}, 'user-form-password-label':label, 'user-form-password':input};
+  const drawer = {state:{authBackend:'oidc'}, editing:{user:'wangwei1'}, roleById:() => ({principal_type:'human'}),
+    document:{getElementById:id => fields[id]}};
+  vm.createContext(drawer);
+  vm.runInContext(code.slice(code.indexOf('function updateRoleDescription('),
+                             code.indexOf('document.getElementById("user-form-role")?.addEventListener')), drawer);
+  drawer.updateRoleDescription('user');
+  assert.deepEqual([label.hidden, input.required, input.value], [true, false, ''], 'an SSO deployment must not offer a password field');
+  drawer.state.authBackend = 'local';
+  drawer.updateRoleDescription('user');
+  assert.equal(label.hidden, false, 'a local deployment keeps the password field');
+  assert.match(code, /user\.local_account===1\|\|user\.local_account===true/, 'the emergency administrator is recognised from the integer flag');
+  console.log('Login and account UI: SSO-first sign-in, hidden password form, no development credentials, no console password management in SSO deployments OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });

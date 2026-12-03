@@ -74,7 +74,7 @@ if [[ "$SYS" == "inbound" ]]; then
   if [[ "$ZONE" == "green" ]]; then
     ROUTES='    location = /v1/auth/login { limit_except POST { deny all; } limit_req zone=sfss_login burst=5 nodelay; include $UPSTREAM_INC; }
     location = /v1/auth/logout { limit_except POST { deny all; } include $UPSTREAM_INC; }
-    location ~ ^/(green|app\.js|styles\.css|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
+    location ~ ^/(green|app\.js|styles\.css|theme-init\.js|assets/[a-z0-9-]+\.(?:png|svg|ico|webp)|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/(me|objects)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/uploads { proxy_pass_request_headers on; include $UPSTREAM_INC; }
     location ~ ^/v1/objects/[^/]+$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
@@ -83,7 +83,7 @@ if [[ "$SYS" == "inbound" ]]; then
   else
     ROUTES='    location = /v1/auth/login { limit_except POST { deny all; } limit_req zone=sfss_login burst=5 nodelay; include $UPSTREAM_INC; }
     location = /v1/auth/logout { limit_except POST { deny all; } include $UPSTREAM_INC; }
-    location ~ ^/(red|app\.js|styles\.css|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
+    location ~ ^/(red|app\.js|styles\.css|theme-init\.js|assets/[a-z0-9-]+\.(?:png|svg|ico|webp)|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/(me|objects)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/objects/[^/]+/download$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location / { return 404; }'
@@ -93,7 +93,7 @@ else
   if [[ "$ZONE" == "red" ]]; then
     ROUTES='    location = /v1/auth/login { limit_except POST { deny all; } limit_req zone=sfss_login burst=5 nodelay; include $UPSTREAM_INC; }
     location = /v1/auth/logout { limit_except POST { deny all; } include $UPSTREAM_INC; }
-    location ~ ^/(red|app\.js|styles\.css|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
+    location ~ ^/(red|app\.js|styles\.css|theme-init\.js|assets/[a-z0-9-]+\.(?:png|svg|ico|webp)|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/(me|outbound)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/uploads { include $UPSTREAM_INC; }
     location ~ ^/v1/outbound/[^/]+$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
@@ -102,7 +102,7 @@ else
   else
     ROUTES='    location = /v1/auth/login { limit_except POST { deny all; } limit_req zone=sfss_login burst=5 nodelay; include $UPSTREAM_INC; }
     location = /v1/auth/logout { limit_except POST { deny all; } include $UPSTREAM_INC; }
-    location ~ ^/(green|app\.js|styles\.css|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
+    location ~ ^/(green|app\.js|styles\.css|theme-init\.js|assets/[a-z0-9-]+\.(?:png|svg|ico|webp)|favicon\.ico|health)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/(me|outbound)$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location ~ ^/v1/outbound/[^/]+/download$ { limit_except GET { deny all; } include $UPSTREAM_INC; }
     location / { return 404; }'

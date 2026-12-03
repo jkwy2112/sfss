@@ -991,6 +991,14 @@ else:
         return {"status":"ok", "operation":"import-image-lock", "release_id":lock["release_id"],
                 "images":{name: document["Id"] for name, document in loaded.items()}}
 
+    def revoke_local_password(self, username):
+        """撤销一个账号的本地口令（此后只能经企业 SSO 登录）。口令表不计入配置指纹，无需重新封存。"""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}", username or ""):
+            raise ValueError("--username must be a single account name")
+        self.lock(core=True)
+        self.offline()
+        return self.admin("revoke-local-password", "--data-dir", "/srv/sfss-inbound", "--username", username)
+
     def apply_pending_scanner_policy(self):
         script = "import sqlite3,json; c=sqlite3.connect('file:/srv/sfss-inbound/sfss.db?mode=ro',uri=True); r=c.execute(\"SELECT value FROM system_config WHERE key='clamav_max_files'\").fetchone(); print(json.dumps({'max_files':int(r[0]) if r else None}))"
         result = json.loads(self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script, capture=True))
@@ -1479,8 +1487,9 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
+    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "revoke-local-password", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
     parser.add_argument("--image-lock")
+    parser.add_argument("--username", help="account whose local password is removed (revoke-local-password)")
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
@@ -1512,6 +1521,10 @@ def main():
                 if not args.output:
                     raise ValueError("export-release requires --output <new absolute directory>")
                 result = deployment.export_release(args.output)
+            elif args.command == "revoke-local-password":
+                if not args.username:
+                    raise ValueError("revoke-local-password requires --username")
+                result = deployment.revoke_local_password(args.username)
             elif args.command == "update-domain":
                 result = deployment.update_domain(args.zone, args.domain, args.certificate, args.private_key, args.compose_override)
             else:

@@ -19,22 +19,25 @@
       <img class="brand-logo logo-for-light" src="/assets/logo-horizontal-color.png" alt="星拓微电子">
       <img class="brand-logo logo-for-dark" src="/assets/logo-horizontal-white.png" alt="星拓微电子">
       <p class="eyebrow">ZONE-BASED SECURE FILE SHUTTLE</p>
-      <h1>以区域为核心，<br>默认拒绝放行。</h1>
-      <p class="subtle">类似防火墙的区域模型：每个隔离区经专属网关接入，跨区传输必须命中显式通道策略——扫描、分类、审批全部通过才放行，其余一律隔离。</p>
-      <ul class="brand-points">
-        <li><strong>区域 = 信任边界</strong>：由接入网关 mTLS 证书识别，客户端不能自报区域。</li>
-        <li><strong>通道策略 = 显式规则</strong>：区域之间默认不互通，放行必须是配置出来的。</li>
-        <li><strong>全程审计</strong>：每次传输、扫描与审批构成不可抵赖的审计链。</li>
+      <h1>安全跨域，<br>数据有序流转。</h1>
+      <p class="subtle">统一管理跨区域文件传输，让每一次数据交换安全、可控、可追溯。</p>
+      <ul class="brand-points brand-tagline">
+        <li><strong>区域隔离 · 策略管控 · 安全审批 · 全程审计</strong></li>
       </ul>
     </div>
     <form id="login-form" class="card login-card" autocomplete="off" name="sfss-login-v2">
       <p class="eyebrow">控制台登录</p>
       <h2 id="portal-login-title">登录控制台</h2>
-      <label>用户名<input id="username" name="login-user" autocomplete="off" placeholder="请输入账号" required></label>
-      <label>密码<input id="password" name="login-pass" type="password" autocomplete="new-password" placeholder="请输入密码" required></label>
-      <button type="submit" class="primary">登录</button>
-      <a id="sso-login" class="secondary sso-link" href="/v1/auth/sso/login" hidden>使用企业 SSO 登录</a>
-      <p class="hint">开发测试账号：<code>admin / 123456</code>（本地兜底管理员）</p>
+      <!-- SSO 可用时默认只引导 SSO；账号口令框只留给本机应急管理员，须经“应急登录”手动切换后才出现 -->
+      <a id="sso-login" class="primary sso-link" href="/v1/auth/sso/login" hidden>使用企业 SSO 登录</a>
+      <p id="sso-hint" class="hint" hidden>请使用企业账号经统一认证登录。</p>
+      <button type="button" id="sso-switch-local" class="ghost sso-switch" hidden>应急登录（仅本机管理员）</button>
+      <div id="local-login" hidden>
+        <label>用户名<input id="username" name="login-user" autocomplete="off" placeholder="请输入账号" required></label>
+        <label>密码<input id="password" name="login-pass" type="password" autocomplete="new-password" placeholder="请输入密码" required></label>
+        <button type="submit" class="primary">登录</button>
+        <p class="hint local-hint">账号口令登录仅限本机应急管理员，在身份服务不可用时使用。</p>
+      </div>
       <p id="login-error" class="error" hidden></p>
     </form>
   </section>

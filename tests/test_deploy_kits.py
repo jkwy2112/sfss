@@ -11,6 +11,7 @@ import http.server
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import ssl
@@ -506,6 +507,32 @@ class StackTests(unittest.TestCase):
             with self.assertRaisesRegex(COMMON.DeployError, "init-admin did not complete"):
                 stack.admin_password()
             manage.assert_not_called()
+
+    def test_revoke_local_password_stops_runs_the_command_and_restarts_without_resealing(self):
+        """口令表不计入配置指纹：撤销本地口令后直接启动，不需要 fingerprint。"""
+        stack = stack_fixture(self.root)
+        calls = []
+        with patch.object(STACK.Stack, "stop"), patch.object(STACK.Stack, "wait_healthy"), \
+             patch.object(STACK.Stack, "manage", side_effect=lambda command, *args, **kw: calls.append((command, args)) or {}):
+            stack.revoke_local_password("wangwei1")
+            with self.assertRaisesRegex(COMMON.DeployError, "single account name"):
+                stack.revoke_local_password("wang wei")
+        self.assertEqual([("revoke-local-password", ("--username", "wangwei1")), ("up", ())], calls)
+
+    def test_gateways_serve_brand_assets_and_the_theme_script_as_static_files(self):
+        """登录页引用 /assets/*.png 与 /theme-init.js。网关白名单不放行时，请求在网关就被 404，logo 显示不出来。"""
+        for role in ("green", "red", "admin"):
+            template = (ROOT / f"deploy/nginx/{role}-inbound.conf").read_text()
+            pattern = re.search(r"location ~ (\^/\(.*\)\$) \{ limit_except GET", template).group(1)
+            rule = re.compile(pattern)
+            for served in (f"/{role}", "/app.js", "/styles.css", "/theme-init.js",
+                           "/assets/logo-horizontal-color.png", "/assets/logo-horizontal-white.png"):
+                self.assertIsNotNone(rule.fullmatch(served), (role, served))
+            for refused in ("/assets/../server.py", "/assets/notes.txt", "/assets/sub/logo.png",
+                            "/assets/logo.png/x", "/admin.js", "/assets/Logo.png"):
+                self.assertIsNone(rule.fullmatch(refused), (role, refused))
+        for name in ("logo-horizontal-color.png", "logo-horizontal-white.png", "theme-init.js"):
+            self.assertTrue((ROOT / "src/sfss/web" / name).is_file() or (ROOT / "src/sfss/web/assets" / name).is_file(), name)
 
     @staticmethod
     def release_image(reference, layer):

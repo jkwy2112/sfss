@@ -10,8 +10,9 @@ from sfss.config import Settings
 from sfss.db import Store
 from sfss.jobs import InlineJobQueue
 from sfss.operations import (OperationError, acquire_runtime_lock, backup, config_fingerprint,
-                             export_audit, initialize_data, migrate_data, preflight, release_manifest,
-                             restore, verify_audit_export, verify_data)
+                             export_audit, init_admin, initialize_data, migrate_data, preflight, release_manifest,
+                             restore, revoke_local_password, verify_audit_export, verify_data)
+from sfss.auth import AuthenticationError, LocalAuthenticator
 from sfss.scanners import MockScanner
 from sfss.service import SFSSService
 
@@ -322,6 +323,68 @@ class OperationsTest(unittest.TestCase):
         self.service.store.execute("UPDATE schema_metadata SET version=999 WHERE id=1")
         with self.assertRaisesRegex(RuntimeError, "newer than supported"):
             Store(self.root / "sfss.db")
+
+
+class EmergencyAdministratorTest(unittest.TestCase):
+    """本机应急管理员：口令只能在主机上用 sfss-admin 设置或撤销；登录框只留给持有本地口令的账号。"""
+    PASSWORD = "emergency-passphrase-1"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "data"
+        initialize_data(self.root)
+        self.store = Store(self.root / "sfss.db")
+        self.password_file = Path(self.temp.name) / "password"
+        self.password_file.write_text(self.PASSWORD + "\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_init_admin_creates_a_dedicated_local_emergency_administrator(self):
+        result = init_admin(str(self.root), str(self.password_file))
+        self.assertEqual(("initialized", "admin", True), (result["status"], result["username"], result["created"]))
+        row = self.store.one("SELECT global_admin,enabled,principal_type,role FROM users WHERE username='admin'")
+        self.assertEqual((1, 1, "human", "admin"), (row["global_admin"], row["enabled"], row["principal_type"], row["role"]))
+        self.assertEqual("1", self.store.get_config("admin_initialized", ""))
+        auth = LocalAuthenticator({}, None, self.store)
+        self.assertTrue(auth.login("admin", self.PASSWORD, "admin"))           # 登录框对应急管理员可用
+        with self.assertRaisesRegex(AuthenticationError, "invalid username or password"):
+            auth.login("wangwei1", self.PASSWORD, "admin")                     # 经 SSO 创建的账号没有本地口令
+        self.assertFalse(init_admin(str(self.root), str(self.password_file))["created"])   # 再次执行即重置
+
+    def test_init_admin_never_promotes_an_existing_ordinary_account(self):
+        self.store.ensure_user("ops")                                           # 例如经 SSO 自动创建的普通账号
+        with self.assertRaisesRegex(ValueError, "不是在用的平台管理员"):
+            init_admin(str(self.root), str(self.password_file), "ops")
+        self.assertIsNone(self.store.one("SELECT username FROM local_accounts WHERE username='ops'"))
+        self.store.ensure_user("wangwei1", global_admin=True, role="admin")     # 已有的平台管理员可以被指定
+        result = init_admin(str(self.root), str(self.password_file), "wangwei1")
+        self.assertEqual(("wangwei1", False), (result["username"], result["created"]))
+        self.password_file.write_text("short\n")
+        with self.assertRaisesRegex(ValueError, "至少 8 位"):
+            init_admin(str(self.root), str(self.password_file))
+
+    def test_revoke_local_password_leaves_the_account_to_single_sign_on(self):
+        init_admin(str(self.root), str(self.password_file))
+        self.store.ensure_user("ops")
+        with self.assertRaisesRegex(ValueError, "没有本地口令"):
+            revoke_local_password(str(self.root), "ops")
+        with self.assertRaisesRegex(ValueError, "至少保留一个"):
+            revoke_local_password(str(self.root), "admin")                      # 此时它是唯一持有口令的管理员，不能撤
+        init_admin(str(self.root), str(self.password_file), "wangwei1")
+        auth = LocalAuthenticator({}, None, self.store)
+        token = auth.login("wangwei1", self.PASSWORD, "admin")
+        result = revoke_local_password(str(self.root), "wangwei1")
+        self.assertEqual(("revoked", "wangwei1"), (result["status"], result["username"]))
+        self.assertIsNone(self.store.one("SELECT username FROM local_accounts WHERE username='wangwei1'"))
+        self.assertTrue(self.store.is_global_admin("wangwei1"))                 # SSO 平台管理员身份不受影响
+        with self.assertRaisesRegex(AuthenticationError, "invalid username or password"):
+            auth.login("wangwei1", self.PASSWORD, "admin")
+        with self.assertRaises(AuthenticationError):
+            auth.sessions.authenticate(token, "admin")                          # 已签发的本地会话随之失效
+        self.assertTrue(auth.login("admin", self.PASSWORD, "admin"))
+        event = self.store.one("SELECT actor,details FROM audit_events WHERE action='admin.local_password_revoked'")
+        self.assertEqual("system", event["actor"]); self.assertIn("wangwei1", event["details"])
 
 
 if __name__ == "__main__": unittest.main()

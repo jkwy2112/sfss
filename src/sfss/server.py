@@ -840,6 +840,14 @@ def make_handler(service: SFSSService, authenticator):
             row = service.store.one("SELECT role FROM users WHERE username=?", (username,))
             return row["role"] if row else "user"
 
+        def _local_passwords_managed_on_host(self):
+            """SSO 部署里，本地账号的口令只能在主机上用 sfss-admin 设置或重置；网页只管理角色与状态。"""
+            return service.settings.auth_backend != "local"
+
+        def _is_emergency_administrator(self, username):
+            """持有本地口令的账号，即能从登录框进入的本机应急管理员。"""
+            return bool(service.store.one("SELECT 1 AS ok FROM local_accounts WHERE username=?", (username,)))
+
         def _handle_user_delete(self, username):
             import json as _json
             actor = self.identity()
@@ -847,6 +855,8 @@ def make_handler(service: SFSSService, authenticator):
                 raise ServiceError(403, "platform administrator required")
             if username == actor:
                 raise ServiceError(409, "cannot delete yourself")
+            if self._local_passwords_managed_on_host() and self._is_emergency_administrator(username):
+                raise ServiceError(403, "the emergency administrator is managed on the host with sfss-admin")
             remaining = service.store.one(
                 "SELECT COUNT(*) AS n FROM users WHERE global_admin=1 AND enabled=1 AND username<>?",
                 (username,))
@@ -964,6 +974,12 @@ def make_handler(service: SFSSService, authenticator):
                 data = self.read_json()
                 username = str(data.get("username", ""))
                 if not valid_username(username): raise AuthenticationError("invalid username or password")
+                if service.settings.auth_backend != "local" and not service.store.one(
+                        "SELECT 1 AS ok FROM local_accounts WHERE username=?", (username,)):
+                    # SSO 部署里，登录框只留给本机应急管理员（持有本地口令的账号）。其余账号一律经企业
+                    # SSO 登录：这里不校验任何口令、不计入失败次数，只提示改用 SSO。
+                    self.audit(username, "session.login", "denied", details={"sso_required": True})
+                    return self.respond(403, {"error": "sign in with the company SSO", "code": "sso_required"})
                 login_key = (self.client_ip(), username)
                 now = int(time.time())
                 with failed_login_lock:
@@ -1032,6 +1048,7 @@ def make_handler(service: SFSSService, authenticator):
                                               "capabilities": _role.get("capabilities", []),
                                           },
                                           "deployment_mode":service.settings.deployment_mode,
+                                          "auth_backend":service.settings.auth_backend,
                                           "zones": service.settings.zone_registry.as_public_list()})
 
             # ---- F6/F7/F8：区域容器 / 托管区域 / 通道策略 / 企微工作流 CRUD ----
@@ -1208,6 +1225,7 @@ def make_handler(service: SFSSService, authenticator):
                 users = service.store.all("""
                     SELECT u.username,u.global_admin,u.approver,u.principal_type,u.role,u.allowed_zones,
                            (u.enabled AND COALESCE(a.enabled,1)) AS enabled,
+                           (a.username IS NOT NULL) AS local_account,
                            (SELECT COUNT(*) FROM objects o WHERE o.uploader=u.username) +
                            (SELECT COUNT(*) FROM outbound_transfers t WHERE t.uploader=u.username) AS object_count
                     FROM users u LEFT JOIN local_accounts a ON a.username=u.username
@@ -1540,6 +1558,10 @@ def make_handler(service: SFSSService, authenticator):
             if method == "POST" and path == ["v1", "admin", "users"]:
                 if not service.store.is_global_admin(actor) or not isinstance(authenticator, LocalAuthenticator):
                     raise ServiceError(403, "local platform administrator required")
+                if self._local_passwords_managed_on_host():
+                    # 人员账号由企业 SSO 首次登录时自动创建；应急管理员只能在主机上用 sfss-admin 设置。
+                    raise ServiceError(403, "local accounts are created by the company SSO; the emergency administrator "
+                                            "is set up on the host with sfss-admin init-admin")
                 data = self.read_json(); username = str(data.get("username", "")).strip(); password = str(data.get("password", ""))
                 if not username or len(username) > 64 or not username.replace("-", "").replace("_", "").isalnum():
                     raise ServiceError(400, "invalid username")
@@ -1564,16 +1586,25 @@ def make_handler(service: SFSSService, authenticator):
                 if not service.store.is_global_admin(actor) or not isinstance(authenticator, LocalAuthenticator):
                     raise ServiceError(403, "local platform administrator required")
                 username = path[3]; data = self.read_json()
-                account = service.store.one("SELECT u.global_admin,a.enabled FROM users u JOIN local_accounts a ON a.username=u.username WHERE u.username=?", (username,))
-                if not account: raise ServiceError(404, "local account not found")
+                # LEFT JOIN：SSO 部署里人员账号由身份服务自动创建，没有本地口令记录，也必须能管理角色与状态。
+                account = service.store.one(
+                    "SELECT u.global_admin,COALESCE(a.enabled,1) AS enabled FROM users u "
+                    "LEFT JOIN local_accounts a ON a.username=u.username WHERE u.username=?", (username,))
+                if not account: raise ServiceError(404, "user not found")
                 if username == actor and (data.get("enabled") is False or data.get("global_admin") is False):
                     raise ServiceError(409, "cannot disable or demote the current administrator")
+                on_host = self._local_passwords_managed_on_host()
+                if on_host and "password" in data:
+                    raise ServiceError(403, "passwords are set or reset on the host with sfss-admin init-admin")
                 # 角色变更：role 优先于 global_admin 布尔值
                 role = str(data.get("role", "")).strip()
                 if role:
-                    from .roles import ROLES as ROLE_DEFS
-                    if role not in ROLE_DEFS:
+                    # 角色定义存在数据库里（前端经 /v1/admin/roles 动态渲染），按库校验。
+                    # 此前这里导入一个早已不存在的 ROLES 常量，角色变更一律以 ImportError 变成 500。
+                    if not get_role(service.store, role):
                         raise ServiceError(400, f"invalid role: {role}")
+                    if on_host and self._is_emergency_administrator(username) and role != "admin":
+                        raise ServiceError(403, "the emergency administrator is managed on the host with sfss-admin")
                     service.store.transaction([(
                         "UPDATE users SET role=?, global_admin=?, approver=? WHERE username=?",
                         (role, 1 if role=="admin" else 0,
@@ -1592,6 +1623,9 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(400, "enabled must be boolean")
                 if "global_admin" in data and not isinstance(data["global_admin"], bool):
                     raise ServiceError(400, "global_admin must be boolean")
+                if on_host and self._is_emergency_administrator(username) and (
+                        data.get("enabled") is False or data.get("global_admin") is False):
+                    raise ServiceError(403, "the emergency administrator is managed on the host with sfss-admin")
                 try:
                     authenticator.mutate_account(
                         username, password=(str(data["password"]) if "password" in data else None),

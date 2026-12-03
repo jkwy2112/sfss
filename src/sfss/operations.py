@@ -673,10 +673,21 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
         shutil.rmtree(temporary, ignore_errors=True)
 
 
-def init_admin(data_dir: str, password_file: str = "") -> dict:
-    """F9：初始化本地管理员密码（系统创建后强制执行）。"""
+EMERGENCY_ADMIN = "admin"     # 本机应急管理员的默认账号；口令只能在主机上用 sfss-admin 设置
+
+
+def init_admin(data_dir: str, password_file: str = "", username: str = EMERGENCY_ADMIN) -> dict:
+    """F9：设置或重置本机应急管理员的口令，只能在主机上执行。
+
+    账号不存在时创建为平台管理员；已存在时必须已是平台管理员——不把现有的普通账号（例如经 SSO
+    自动创建的账号）悄悄提升为应急管理员。SSO 部署里，登录框只留给持有本地口令的账号。
+    """
     import getpass
+    from .auth import valid_username
     from pathlib import Path as _P
+    username = (username or EMERGENCY_ADMIN).strip()
+    if not valid_username(username):
+        raise ValueError("应急管理员用户名不合法")
     password = _P(password_file).read_text().strip() if password_file else getpass.getpass("管理员密码: ")
     if len(password) < 8:
         raise ValueError("密码至少 8 位")
@@ -684,18 +695,44 @@ def init_admin(data_dir: str, password_file: str = "") -> dict:
     if not db_path.is_file():
         raise ValueError(f"数据库不存在: {db_path}")
     store = Store(db_path)
-    admin = store.one("SELECT username FROM users WHERE global_admin=1 AND enabled=1 LIMIT 1")
-    if not admin:
-        raise ValueError("数据库中没有已启用的全局管理员用户")
-    username = admin["username"]
-    auth = LocalAuthenticator({}, {username: password}, store)
-    auth.set_password(username, password)
+    existing = store.one("SELECT global_admin,enabled,principal_type FROM users WHERE username=?", (username,))
+    if existing and (existing["principal_type"] != "human" or not existing["enabled"] or not existing["global_admin"]):
+        raise ValueError(f"{username} 已存在且不是在用的平台管理员；应急管理员不能是已有的普通账号")
+    store.ensure_user(username, global_admin=True, role="admin")
+    LocalAuthenticator({}, {username: password}, store).set_password(username, password)
     store.mark_admin_initialized()
-    import time
     store.audit(request_id=f"init-admin-{int(time.time())}", actor=username,
                 action="admin.initialized", object_id=None, outcome="success",
-                source_zone="local", remote_addr="local", details={})
-    return {"status": "initialized", "username": username, "data_dir": data_dir}
+                source_zone="local", remote_addr="local",
+                details={"username": username, "created": existing is None})
+    return {"status": "initialized", "username": username, "data_dir": data_dir, "created": existing is None}
+
+
+def revoke_local_password(data_dir: str, username: str) -> dict:
+    """撤销一个账号的本地口令：此后它只能经企业 SSO 登录。至少保留一个持有本地口令的平台管理员。"""
+    from .auth import valid_username
+    from pathlib import Path as _P
+    username = (username or "").strip()
+    if not valid_username(username):
+        raise ValueError("用户名不合法")
+    db_path = _P(data_dir) / "sfss.db"
+    if not db_path.is_file():
+        raise ValueError(f"数据库不存在: {db_path}")
+    store = Store(db_path)
+    if not store.one("SELECT 1 AS ok FROM local_accounts WHERE username=?", (username,)):
+        raise ValueError(f"{username} 没有本地口令")
+    keep = store.one(
+        "SELECT COUNT(*) AS n FROM local_accounts a JOIN users u ON u.username=a.username "
+        "WHERE a.username<>? AND a.enabled=1 AND u.enabled=1 AND u.global_admin=1", (username,))
+    if not keep["n"]:
+        raise ValueError("至少保留一个持有本地口令的平台管理员；请先为应急管理员设置口令")
+    store.execute_audited(
+        "DELETE FROM local_accounts WHERE username=?", (username,), error="local password disappeared while being revoked",
+        audit={"request_id":f"revoke-password-{int(time.time())}", "actor":"system",
+               "action":"admin.local_password_revoked", "object_id":None, "outcome":"success",
+               "source_zone":"local", "remote_addr":"local", "details":{"username":username}})
+    store.execute("UPDATE auth_sessions SET revoked=1 WHERE username=? AND revoked=0", (username,))
+    return {"status": "revoked", "username": username, "data_dir": data_dir}
 
 
 def main():
@@ -705,6 +742,9 @@ def main():
     init_parser = commands.add_parser("initialize"); init_parser.add_argument("--data-dir", required=True)
     admin_init_parser = commands.add_parser("init-admin"); admin_init_parser.add_argument("--data-dir", required=True)
     admin_init_parser.add_argument("--password-file", default="")
+    admin_init_parser.add_argument("--username", default=EMERGENCY_ADMIN)
+    revoke_password_parser = commands.add_parser("revoke-local-password")
+    revoke_password_parser.add_argument("--data-dir", required=True); revoke_password_parser.add_argument("--username", required=True)
     fingerprint_parser = commands.add_parser("config-fingerprint"); fingerprint_parser.add_argument("--data-dir")
     migrate_parser = commands.add_parser("migrate"); migrate_parser.add_argument("--data-dir", required=True)
     backup_parser = commands.add_parser("backup"); backup_parser.add_argument("--data-dir", required=True); backup_parser.add_argument("--output", required=True)
@@ -728,7 +768,11 @@ def main():
         elif args.command == "initialize": result = initialize_data(Path(args.data_dir))
         elif args.command == "init-admin":
             lock = acquire_runtime_lock(Path(args.data_dir))
-            try: result = init_admin(args.data_dir, args.password_file)
+            try: result = init_admin(args.data_dir, args.password_file, args.username)
+            finally: lock.close()
+        elif args.command == "revoke-local-password":
+            lock = acquire_runtime_lock(Path(args.data_dir))
+            try: result = revoke_local_password(args.data_dir, args.username)
             finally: lock.close()
         elif args.command == "migrate": result = migrate_data(Path(args.data_dir))
         elif args.command == "config-fingerprint":

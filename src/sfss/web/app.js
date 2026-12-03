@@ -124,6 +124,12 @@ async function api(path, options={}){
     }
     logout(); throw new Error("登录已失效,请重新登录");
   }
+  if(response.status===403 && path==="/v1/auth/login"){
+    // SSO 部署里登录框只留给本机应急管理员：其余账号一律提示改用企业 SSO（服务端不校验口令）。
+    let data={}; try{data=await response.json()}catch{}
+    const error=new Error(data.code==="sso_required"?"请使用企业 SSO 登录":"用户名或密码错误");
+    error.ssoRequired=data.code==="sso_required"; logout(); throw error;
+  }
   if(!response.ok){ let data={}; try{data=await response.json()}catch{} throw new Error(data.error || `请求失败 (${response.status})`); }
   return response.status===204 ? null : response.json();
 }
@@ -172,11 +178,25 @@ function clearLoginForm(){ const form=$("#login-form"); if(form){ $("#username")
 document.addEventListener("DOMContentLoaded",()=>{ const u=$("#username"); if(u){ u.setAttribute("autocomplete","off"); } });
 // SSO 可用性探测：未登录时 GET /v1/auth/sso/login?probe=1 —— 带 probe 时服务端只回答“是否启用”
 // （oidc 部署 200，未启用 404），不登记待完成登录、不写审计。不带 probe 的访问才是真正发起 SSO。
+// SSO 可用时登录页默认只引导 SSO：账号口令框只留给本机应急管理员，须经“应急登录”手动切换才显示。
+let ssoLoginAvailable=false;
+function showLocalLogin(show){
+  const local=$("#local-login"), toggle=$("#sso-switch-local"); if(!local||!toggle) return;
+  local.hidden=!show; toggle.hidden=show||!ssoLoginAvailable;
+}
+function applyAuthBackend(backend){
+  // SSO 部署：人员账号由身份服务自动创建，本地口令只能在主机上用 sfss-admin 设置，网页不提供这两项操作。
+  state.authBackend=backend==="oidc"?"oidc":"local";
+  const add=$("#user-add-btn"); if(add) add.hidden=(state.authBackend==="oidc");
+}
 document.addEventListener("DOMContentLoaded",async()=>{
   const link=$("#sso-login"); if(!link) return;
-  try{ const r=await fetch("/v1/auth/sso/login?probe=1",{redirect:"manual"}); link.hidden=(r.status===404);
-  }catch{ link.hidden=false; }
+  try{ ssoLoginAvailable=(await fetch("/v1/auth/sso/login?probe=1",{redirect:"manual"})).status!==404; }
+  catch{ ssoLoginAvailable=true; }
+  link.hidden=!ssoLoginAvailable; $("#sso-hint").hidden=!ssoLoginAvailable;
+  showLocalLogin(!ssoLoginAvailable);
 });
+$("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
 function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; sessionStorage.removeItem("sfss_token"); showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
@@ -216,13 +236,13 @@ applyPortalLayout();
 
 $("#login-form")?.addEventListener("submit",async event=>{
   event.preventDefault(); const error=$("#login-error"); error.hidden=true;
-  try{ const result=await api("/v1/auth/login",{method:"POST",json:{username:$("#username").value,password:$("#password").value}}); state.sessionGeneration++;clearLoginForm(); state.token=result.token||"";state.cookieSession=result.session_transport==="cookie";if(state.token)sessionStorage.setItem("sfss_token",state.token);else sessionStorage.removeItem("sfss_token"); const me=await api("/v1/me");state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
+  try{ const result=await api("/v1/auth/login",{method:"POST",json:{username:$("#username").value,password:$("#password").value}}); state.sessionGeneration++;clearLoginForm(); state.token=result.token||"";state.cookieSession=result.session_transport==="cookie";if(state.token)sessionStorage.setItem("sfss_token",state.token);else sessionStorage.removeItem("sfss_token"); const me=await api("/v1/me");applyAuthBackend(me.auth_backend);state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
     if(me.role_permissions){var _rp=me.role_permissions;
       state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
         can_approve:Boolean(_rp.can_approve),
         can_transfer:_rp.can_transfer===1||_rp.can_transfer===true};}
     state.userRole=me.role||"user";applyServerZones(me.zones);toast(`已登录:${state.user}${me.global_admin?"(平台管理员)":""}`);showApp(); await loadHealth(); await renderConsole(); }
-  catch(err){ error.textContent=err.message; error.hidden=false; }
+  catch(err){ if(err.ssoRequired) showLocalLogin(false); error.textContent=err.message; error.hidden=false; }
 });
 $("#logout")?.addEventListener("click",performLogout);
 
@@ -489,8 +509,10 @@ data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
       updateRoleDescription(user.role||"user");
       openDrawer("user-form");
     }));
-    actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));
-    if(user.username!==state.user){
+    // SSO 部署：口令只能在主机上用命令设置；持有本地口令的本机应急管理员不能在网页上停用或删除
+    const emergency=state.authBackend==="oidc"&&(user.local_account===1||user.local_account===true);
+    if(state.authBackend!=="oidc") actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));
+    if(user.username!==state.user&&!emergency){
       actions.append(actionButton(user.enabled?"停用":"启用",()=>updateUser(user.username,{enabled:!user.enabled}),user.enabled));
           actions.append(actionButton("删除",()=>deleteUser(user.username),true));
     }
@@ -805,7 +827,7 @@ async function downloadOutbound(transfer){if(adminTransferGuard())return;try{awa
       location.replace(entrance==="admin"?"/admin":`/${entrance}`); return;
     }
   }
-  try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
+  try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;applyAuthBackend(me.auth_backend);state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
     if(me.role_permissions){var _rp=me.role_permissions;
       state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
         can_approve:Boolean(_rp.can_approve),
@@ -1224,7 +1246,8 @@ function updateRoleDescription(role){
   const pwInput=document.getElementById("user-form-password");
   const isService=role==="service"||Boolean(meta&&meta.principal_type==="service");
   if(pwLabel&&pwInput){
-    if(isService){pwLabel.hidden=true;pwInput.required=false;pwInput.value="";}
+    // SSO 部署里口令只能在主机上用 sfss-admin 设置：抽屉不提供口令输入
+    if(isService||state.authBackend==="oidc"){pwLabel.hidden=true;pwInput.required=false;pwInput.value="";}
     else{pwLabel.hidden=false;pwInput.required=!editing.user;}
   }
 }
@@ -1250,6 +1273,7 @@ document.getElementById("user-form-save")?.addEventListener("click",async functi
   var role=document.getElementById("user-form-role")?.value;
   var password=document.getElementById("user-form-password")?.value;
   if(!username){toast("用户名必填");return}
+  if(!editing.user&&state.authBackend==="oidc"){toast("人员账号由企业 SSO 自动创建；应急管理员请在主机上用命令设置");return}
   if(!editing.user&&role!=="service"&&(!password||password.length<8)){
     toast("人员账号密码至少8位");return;
   }

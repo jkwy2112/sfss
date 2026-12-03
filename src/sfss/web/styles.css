@@ -209,6 +209,7 @@ tbody tr:hover { background: var(--tbl-hover) }
 .brand-points li { color: var(--xt-text); font-size: 13px; line-height: 1.7; padding-left: 26px; position: relative }
 .brand-points li:before { content: "⛨"; position: absolute; left: 0; top: 0;
                           color: var(--xt-brand-text); font-size: 14px }
+.brand-points.brand-tagline li { font-size: 16px; letter-spacing: .02em }
 .login-card { align-self: center; width: min(430px, 84%); margin: auto; padding: 40px;
               background: var(--xt-surface); border: 1px solid var(--xt-card-border);
               border-radius: var(--xt-radius-card); box-shadow: var(--shadow) }
@@ -219,6 +220,13 @@ tbody tr:hover { background: var(--tbl-hover) }
                     background: var(--xt-surface); color: var(--xt-text) }
 .login-card input:focus { border-color: var(--xt-accent-strong) }
 .login-card .primary { width: 100%; margin-top: 14px }
+/* SSO 可用时默认只引导 SSO：主按钮是链接；账号口令框经“应急登录”切换后才出现 */
+.login-card .primary.sso-link { display: inline-flex; align-items: center; justify-content: center;
+  text-decoration: none; border-radius: var(--xt-radius-standard); font-weight: 600 }
+.login-card .sso-switch { width: 100%; margin-top: 12px; min-height: var(--xt-touch);
+  border-radius: var(--xt-radius-standard); color: var(--xt-text-muted) }
+.login-card .sso-switch:hover { color: var(--xt-text) }
+.login-card #local-login { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--xt-border) }
 .hint { font-size: 13px; text-align: center; margin: 16px 0 0 }
 
 /* ---------- 顶栏（随主题切换；浅色=彩色 Logo / 深色=白色 Logo） ---------- */

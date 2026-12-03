@@ -221,6 +221,69 @@ class SSORouteTest(unittest.TestCase):
         handler.handle_method("GET")
         self.assertEqual(captured["status"], 400)
 
+    def _json_request(self, method, path, payload=None, token=None):
+        """以管理网关身份发起一次 JSON 请求，返回 (状态码, 解析后的 JSON 正文)。"""
+        handler, captured = self._handler()                 # 来源 127.0.0.1：在管理面允许的来源网段内
+        body = json.dumps(payload).encode() if payload is not None else b""
+        handler.rfile = io.BytesIO(body)
+        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "admin-in.sfss.example.internal",
+                   "X-SFSS-Gateway-Role": "admin"}
+        if payload is not None:
+            headers.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
+        if token: headers["Authorization"] = f"Bearer {token}"
+        for key, value in headers.items(): handler.headers[key] = value
+        handler.path = path
+        handler.handle_method(method)
+        raw = handler.wfile.getvalue()
+        return captured["status"], (json.loads(raw) if raw[:1] in (b"{", b"[") else raw)
+
+    def test_login_form_is_reserved_for_the_emergency_administrator(self):
+        """SSO 部署：登录框只留给持有本地口令的本机应急管理员；其余账号一律提示改用 SSO，不校验口令。"""
+        self.store.ensure_user("qa-alice")                   # 经 SSO 自动创建的普通账号
+        for username in ("qa-alice", "nobody-here"):
+            for _ in range(7):                              # 不计入失败次数，因此不会被限流成 429
+                status, payload = self._json_request("POST", "/v1/auth/login", {"username": username, "password": "anything"})
+                self.assertEqual((403, "sso_required"), (status, payload["code"]), username)
+        denied = self.store.one("SELECT outcome,details FROM audit_events WHERE action='session.login' "
+                                "AND actor='qa-alice' ORDER BY id DESC LIMIT 1")
+        self.assertEqual(("denied", True), (denied["outcome"], "sso_required" in denied["details"]))
+        status, payload = self._json_request("POST", "/v1/auth/login", {"username": "admin", "password": "admin123"})
+        self.assertEqual(200, status); self.assertTrue(payload["token"])
+        status, me = self._json_request("GET", "/v1/me", token=payload["token"])
+        self.assertEqual((200, "oidc"), (status, me["auth_backend"]))
+
+    def test_web_console_manages_roles_but_never_local_passwords(self):
+        """SSO 部署：本地账号和口令只能在主机上用 sfss-admin 管理；应急管理员不能在网页上被停用、降级或删除。"""
+        status, payload = self._json_request("POST", "/v1/auth/login", {"username": "admin", "password": "admin123"})
+        token = payload["token"]
+        status, _ = self._json_request("POST", "/v1/admin/users", {"username": "bob", "password": "bob-passphrase-1"}, token)
+        self.assertEqual(403, status)
+        self.assertIsNone(self.store.one("SELECT username FROM users WHERE username='bob'"))
+        # 另一位平台管理员（经 SSO 登录）也不能在网页上改动应急管理员
+        self.store.ensure_user("ops-admin", global_admin=True, role="admin")
+        other = self.auth.sessions.issue("ops-admin", "admin")
+        for change in ({"password": "another-passphrase-1"}, {"enabled": False}, {"global_admin": False}, {"role": "user"}):
+            status, _ = self._json_request("PUT", "/v1/admin/users/admin", change, other)
+            self.assertEqual(403, status, change)
+        status, _ = self._json_request("DELETE", "/v1/admin/users/admin", None, other)
+        self.assertEqual(403, status)
+        # 应急管理员自己：改口令同样只能在主机上做；停用自己命中的是既有的“当前管理员”规则
+        status, _ = self._json_request("PUT", "/v1/admin/users/admin", {"password": "another-passphrase-1"}, token)
+        self.assertEqual(403, status)
+        status, _ = self._json_request("PUT", "/v1/admin/users/admin", {"enabled": False}, token)
+        self.assertEqual(409, status)
+        status, _ = self._json_request("POST", "/v1/auth/login", {"username": "admin", "password": "admin123"})
+        self.assertEqual(200, status)                       # 口令、状态与角色都没有变
+        # 经 SSO 创建的账号没有本地口令记录，平台管理员仍可在网页上管理它的角色与状态
+        self.store.ensure_user("qa-alice")
+        status, _ = self._json_request("PUT", "/v1/admin/users/qa-alice", {"role": "approver"}, token)
+        self.assertEqual(200, status)
+        status, _ = self._json_request("PUT", "/v1/admin/users/qa-alice", {"enabled": False}, token)
+        self.assertEqual(200, status)
+        status, _ = self._json_request("PUT", "/v1/admin/users/qa-alice", {"password": "alice-passphrase-1"}, token)
+        self.assertEqual(403, status)
+        self.assertIsNone(self.store.one("SELECT username FROM local_accounts WHERE username='qa-alice'"))
+
 
 if __name__ == "__main__":
     unittest.main()

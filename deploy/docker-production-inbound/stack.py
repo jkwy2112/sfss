@@ -16,7 +16,8 @@
   status | start | stop | backup | export-audit | restore-drill
   renew             更换一张企业 CA 签发的证书（门户 / 统一入口）
   pki rotate        轮换内部 mTLS 证书
-  admin-password    为平台管理员设置本地应急口令（交互式）
+  admin-password    设置或重置本地应急管理员 admin 的口令（只能在主机上执行，交互式输入）
+  revoke-local-password  撤销一个账号的本地口令（--username；此后只能经企业 SSO 登录）
 
 设计约束：本部署不运行身份服务——登录对接独立部署的 Keycloak（标准 OIDC）；证书私钥在本机
 生成、不出主机；口令与客户端密钥只从私有文件读取；任何校验失败都停止并保留现场。
@@ -566,17 +567,28 @@ class Stack:
         log("run 'verify' for the full post-deployment checks")
 
     def admin_password(self):
-        log("the platform administrator must have signed in through the identity provider at least once before this step")
+        log("sets or resets the password of the local emergency administrator 'admin' on this host; "
+            "the web console can neither create local accounts nor set passwords")
         self.stop()
         # 交互式：口令由 sfss-admin 在终端里提示输入，不经过命令行参数或文件。
         completed = subprocess.run([str(item) for item in self.compose_command(
             "run", "--rm", "--no-deps", "--entrypoint", "sfss-admin", "core", "init-admin", "--data-dir", "/srv/sfss-inbound")])
         require(completed.returncode == 0,
-                "init-admin did not complete. If it reports that no global administrator exists, sign in through "
-                "the identity provider as the bootstrap administrator first, then retry.")
+                "init-admin did not complete (the password needs at least 8 characters, and an existing account "
+                "named admin must already be a platform administrator).")
         # init-admin 写入的 admin_initialized 属于 system_config，计入配置指纹；不重新封存，预检会拒绝启动。
         step("重新封存配置指纹")
         self.manage("fingerprint", output=True)
+        self.manage("up", output=True)
+        self.wait_healthy()
+
+    def revoke_local_password(self, username):
+        """撤销一个账号的本地口令（此后只能经企业 SSO 登录）。口令表不计入配置指纹，无需重新封存。"""
+        require(username and " " not in username, "--username must be a single account name")
+        log(f"removing the local password of {username}; at least one platform administrator must keep one")
+        self.stop()
+        # sfss-admin 需要独占数据目录：核心必须处于停止状态，因此经由一次性容器执行。
+        self.manage("revoke-local-password", "--username", username, output=True)
         self.manage("up", output=True)
         self.wait_healthy()
 
@@ -597,7 +609,8 @@ COMMANDS = {
     "restore-drill": "恢复演练（--archive、--expected-sha256、--output 新目录）",
     "renew": "更换一张企业 CA 证书：--role green|red|admin|landing --certificate 文件 --private-key 文件",
     "pki rotate": "轮换内部 mTLS 证书（--renew-ca 同时更换内部 CA）",
-    "admin-password": "为平台管理员设置本地应急口令（交互式；管理员须已通过身份源登录过一次）",
+    "admin-password": "设置或重置本地应急管理员 admin 的口令（只能在主机上执行；交互式输入；不存在时创建该账号）",
+    "revoke-local-password": "撤销一个账号的本地口令：--username <账号>（此后只能经企业 SSO 登录）",
 }
 
 
@@ -632,6 +645,8 @@ def main(argv=None):
             sub.add_argument("--renew-ca", action="store_true", help="also replace the two internal CAs")
         if name == "stop":
             sub.add_argument("--grace", type=int, default=300, help="seconds to wait for in-flight transfers before stopping")
+        if name == "revoke-local-password":
+            sub.add_argument("--username", required=True, help="account whose local password is removed")
         if " " in name:
             group, action = name.split()
             if group not in groups:
@@ -676,6 +691,8 @@ def main(argv=None):
             stack.renew(args.role, args.certificate, args.private_key)
         elif args.command == "admin-password":
             stack.admin_password()
+        elif args.command == "revoke-local-password":
+            stack.revoke_local_password(args.username)
     except DeployError as exc:
         print(f"\nERROR: {exc}", file=sys.stderr, flush=True)
         return 1
