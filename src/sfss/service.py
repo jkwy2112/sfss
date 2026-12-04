@@ -15,6 +15,7 @@ from typing import BinaryIO, Dict, Optional
 
 from .config import Settings
 from .db import MutationConflictError, Store
+from . import access_policy
 from .jobs import JobQueue
 from .payload_store import StorageError, StorageIntegrityError, build_payload_store
 from .scanners import Scanner
@@ -55,6 +56,10 @@ class ServiceError(Exception):
 class SFSSService:
     def __init__(self, settings: Settings, store: Store, scanners, queue: JobQueue):
         self.settings, self.store, self.scanners, self.queue = settings, store, scanners, queue
+        # 网络访问白名单以数据库记录为准（只能在主机上用命令写入，网页只读）；没有记录时回落到部署配置。
+        # 启动时读取一次：修改后必须重启才生效，与网关配置的生效方式一致。
+        self.access_policy = access_policy.effective(store, settings)
+        self.management_source_cidrs = ",".join(self.access_policy["management_source_cidrs"])
         self.isolation = settings.data_dir / "objects" / "isolation"
         self.released = settings.data_dir / "objects" / "released"
         self.outbound_isolation = settings.data_dir / "outbound" / "isolation"

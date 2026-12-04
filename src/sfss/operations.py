@@ -22,6 +22,7 @@ from .db import Store
 from .auth import LocalAuthenticator
 from .scanners import build_scanners
 from . import __version__
+from . import access_policy
 
 
 class OperationError(RuntimeError):
@@ -449,6 +450,28 @@ def preflight(settings: Settings, require_production: bool = True):
                 identity_errors.append("the enabled platform outbound policy still uses local approval")
             record("identity_policy", {"status":"error" if identity_errors else "ok",
                                        "detail":"; ".join(identity_errors) if identity_errors else "persisted identity and approval policy accepted"})
+            # 网络访问白名单：生产环境必须记录在数据库里（只能在主机上用命令写入，网页只读），
+            # 并且要与渲染进核心配置的管理来源网段一致——不一致说明改完没有重新渲染，拒绝启动。
+            access_errors, policy = [], None
+            try:
+                policy = access_policy.effective(store, settings)
+                if settings.environment == "production" and not policy["recorded"]:
+                    access_errors.append("the access policy is not recorded in the database; "
+                                         "record it on the host with stack.sh set-access-policy")
+                if policy["recorded"]:
+                    rendered = access_policy.normalize_networks(
+                        [value for value in (item.strip() for item in settings.admin_source_cidrs.split(",")) if value],
+                        "management source networks")
+                    if sorted(rendered) != sorted(policy["management_source_cidrs"]):
+                        access_errors.append("the rendered core configuration disagrees with the access policy recorded in the database; "
+                                             "run stack.sh set-access-policy again to re-render the gateways")
+            except access_policy.AccessPolicyError as exc:
+                access_errors.append(f"the recorded access policy is invalid: {exc}")
+            record("access_policy", {"status": "error" if access_errors else "ok",
+                                     "recorded": bool(policy and policy["recorded"]),
+                                     "detail": "; ".join(access_errors) if access_errors else
+                                               "management source networks come from the database record" if policy["recorded"] else
+                                               "no database record: management source networks come from the deployment configuration"})
 
             relay_required = bool(store.one(
                 "SELECT id FROM outbound_policy WHERE enabled=1 AND approval_provider='wecom' LIMIT 1"))
@@ -735,6 +758,59 @@ def revoke_local_password(data_dir: str, username: str) -> dict:
     return {"status": "revoked", "username": username, "data_dir": data_dir}
 
 
+def show_access_policy(data_dir: str, settings: Settings = None) -> dict:
+    """读取生效的网络访问白名单（只读）：数据库记录优先，没有记录时管理来源网段取部署配置。"""
+    db_path = Path(data_dir) / "sfss.db"
+    if not db_path.is_file():
+        raise OperationError(f"数据库不存在: {db_path}")
+    return access_policy.effective(Store(db_path, read_only=True), settings or Settings.from_env())
+
+
+def set_access_policy(data_dir: str, management: str = None, landing_green: str = None,
+                      landing_red: str = None, initial: bool = False) -> dict:
+    """在主机上写入网络访问白名单（管理台与统一入口的来源网段）。
+
+    网页上没有写入接口：这是唯一的写入途径，操作入口是部署包的 ``stack.sh set-access-policy``（root）。
+    没有给出的列表保持不变；``initial`` 只在还没有记录时写入部署时的初始值，绝不覆盖已有记录。
+    只能在核心停止时执行：必须拿到数据目录的运行锁，因此改完要重新渲染配置并重启才生效。
+    """
+    def split(text):
+        return None if text is None else [value.strip() for value in text.split(",") if value.strip()]
+
+    root = Path(data_dir)
+    db_path = root / "sfss.db"
+    if not db_path.is_file():
+        raise OperationError(f"数据库不存在: {db_path}")
+    if not initial and management is None and landing_green is None and landing_red is None:
+        raise OperationError("没有要修改的内容：至少给出管理来源网段、绿区来源网段、红区来源网段之一")
+    lock = acquire_runtime_lock(root)
+    try:
+        store = Store(db_path)
+        before = access_policy.read(store)
+        if initial and before is not None:
+            return {"status": "unchanged", "before": before, "access_policy": before, "data_dir": str(root)}
+        if management is None and before is None:
+            raise OperationError("数据库里还没有访问白名单记录：必须给出管理来源网段")
+        merged = {
+            access_policy.MANAGEMENT: split(management) if management is not None else before[access_policy.MANAGEMENT],
+            access_policy.LANDING_GREEN: (split(landing_green) if landing_green is not None
+                                          else before.get(access_policy.LANDING_GREEN, [])),
+            access_policy.LANDING_RED: (split(landing_red) if landing_red is not None
+                                        else before.get(access_policy.LANDING_RED, [])),
+        }
+        try:
+            written = access_policy.write(
+                store, merged[access_policy.MANAGEMENT], merged[access_policy.LANDING_GREEN], merged[access_policy.LANDING_RED],
+                action="admin.access_policy.initialized" if initial else "admin.access_policy.updated", before=before)
+        except access_policy.AccessPolicyError as exc:
+            raise OperationError(f"访问白名单被拒绝：{exc}") from exc
+    finally:
+        lock.close()
+    return {"status": "initialized" if initial else "updated", "data_dir": str(root),
+            "before": {field: before[field] for field in access_policy.FIELDS} if before else None,
+            "access_policy": written}
+
+
 def main():
     parser = argparse.ArgumentParser(description="SFSS offline integrity and backup operations")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -745,6 +821,12 @@ def main():
     admin_init_parser.add_argument("--username", default=EMERGENCY_ADMIN)
     revoke_password_parser = commands.add_parser("revoke-local-password")
     revoke_password_parser.add_argument("--data-dir", required=True); revoke_password_parser.add_argument("--username", required=True)
+    access_show_parser = commands.add_parser("show-access-policy"); access_show_parser.add_argument("--data-dir", required=True)
+    access_set_parser = commands.add_parser("set-access-policy"); access_set_parser.add_argument("--data-dir", required=True)
+    access_set_parser.add_argument("--management-cidrs", help="comma-separated networks allowed to reach the management console")
+    access_set_parser.add_argument("--landing-green-cidrs", help="comma-separated source networks the landing entry sends to the green portal")
+    access_set_parser.add_argument("--landing-red-cidrs", help="comma-separated source networks the landing entry sends to the red portal")
+    access_set_parser.add_argument("--initial", action="store_true", help="record the deployment values only when no record exists; never overwrite")
     fingerprint_parser = commands.add_parser("config-fingerprint"); fingerprint_parser.add_argument("--data-dir")
     migrate_parser = commands.add_parser("migrate"); migrate_parser.add_argument("--data-dir", required=True)
     backup_parser = commands.add_parser("backup"); backup_parser.add_argument("--data-dir", required=True); backup_parser.add_argument("--output", required=True)
@@ -774,6 +856,10 @@ def main():
             lock = acquire_runtime_lock(Path(args.data_dir))
             try: result = revoke_local_password(args.data_dir, args.username)
             finally: lock.close()
+        elif args.command == "show-access-policy": result = show_access_policy(args.data_dir)
+        elif args.command == "set-access-policy":
+            result = set_access_policy(args.data_dir, args.management_cidrs, args.landing_green_cidrs,
+                                       args.landing_red_cidrs, args.initial)
         elif args.command == "migrate": result = migrate_data(Path(args.data_dir))
         elif args.command == "config-fingerprint":
             settings = Settings.from_env()

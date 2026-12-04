@@ -233,8 +233,11 @@ class Smoke:
                    "SSO availability probe answers without starting a sign-in")
         self.check(self.sso_login("green", "qa-alice", "intentionally-incorrect") is None,
                    "Keycloak rejects an incorrect password and no SFSS session is issued")
-        self.check(self.request("green", "/v1/auth/login", "POST", {"username":"qa-alice", "password": self.accounts["qa-alice"]})["status"] == 401,
-                   "no password sign-in path: accounts authenticate only through Keycloak")
+        # SSO 部署里没有账号口令登录这条路：对没有本地口令的账号不校验口令，直接 403 sso_required（不是 401）。
+        for zone in ("green", "admin"):
+            refused = self.request(zone, "/v1/auth/login", "POST", {"username":"qa-alice", "password": self.accounts["qa-alice"]})
+            self.check(refused["status"] == 403 and refused["json"].get("code") == "sso_required",
+                       f"no password sign-in path at the {zone} entrance: SSO accounts are told to use Keycloak (sso_required)")
         alice_green = self.login("green", "qa-alice")
         alice_red = self.login("red", "qa-alice")
         bob_red = self.login("red", "qa-bob")
@@ -244,6 +247,19 @@ class Smoke:
         self.check(self.request("admin", "/v1/admin/network-policy", "PUT", {
             "inbound_upload_cidrs": self.settings["upload_cidrs"]}, cookie=admin)["status"] == 200,
             "synthetic isolated green source policy provisioned")
+        # 网络访问白名单（管理台与统一入口的来源网段）记录在数据库里：控制台只读，没有写入接口；只能在主机上用命令修改。
+        policy = self.request("admin", "/v1/admin/access-policy", cookie=admin)
+        shown = policy["json"]
+        self.check(policy["status"] == 200 and shown.get("recorded") is True and
+                   shown.get("management_source_cidrs") == self.settings["management_cidrs"],
+                   "console shows the access policy as recorded in the database by deploy")
+        self.check(self.request("admin", "/v1/admin/access-policy", "PUT", {"management_source_cidrs": ["0.0.0.0/0"]},
+                                cookie=admin)["status"] in (404, 405) and
+                   self.request("admin", "/v1/admin/access-policy", cookie=admin)["json"].get("management_source_cidrs")
+                   == self.settings["management_cidrs"],
+                   "console cannot write the access policy: no write route and the record is unchanged")
+        self.check(self.request("green", "/v1/admin/access-policy", cookie=alice_green)["status"] == 404,
+                   "access policy route absent at the green edge")
         self.landing_checks()
         args = {"direction":"inbound", "filename":"csrf.txt", "total_size":1}
         self.check(self.request("green", "/v1/uploads", "POST", args, cookie=alice_green, csrf=False)["status"] == 403,

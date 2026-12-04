@@ -940,11 +940,16 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(403, self.request("GET", f"/v1/outbound/{other['id']}", headers={
             "Authorization":"Bearer r", "X-SFSS-Gateway-Role":"admin"})[0])
 
+    def restart_with(self, settings):
+        """相当于按给定配置重启服务：管理来源网段在启动时读取一次（数据库记录优先，没有记录时取部署配置）。"""
+        self.service = SFSSService(settings, self.service.store, self.service.scanners, self.service.queue)
+        self.handler_type = make_handler(self.service, self.auth)
+
     def test_outbound_metadata_management_route_obeys_admin_source_network_policy(self):
         other = self.service.upload_outbound("reader.txt", io.BytesIO(b"reader"), 6, "reader")
-        self.service.settings = replace(
+        self.restart_with(replace(
             self.service.settings, require_trusted_proxy=True,
-            trusted_zone_proxy_cidrs="127.0.0.1/32", admin_source_cidrs="10.0.0.0/8")
+            trusted_zone_proxy_cidrs="127.0.0.1/32", admin_source_cidrs="10.0.0.0/8"))
         common = {"Authorization":"Bearer p", "X-SFSS-Gateway-Role":"admin"}
         self.assertEqual(403, self.request("GET", f"/v1/outbound/{other['id']}", headers={
             **common, "X-Forwarded-For":"192.168.1.2"})[0])
@@ -953,6 +958,52 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(403, self.request("GET", f"/v1/outbound/{other['id']}", headers={
             "Authorization":"Bearer a", "X-SFSS-Gateway-Role":"admin",
             "X-Forwarded-For":"10.23.1.2"})[0])
+
+    def test_management_source_networks_come_from_the_database_record(self):
+        """谁能访问管理面以数据库里的记录为准：部署配置只是没有记录时的回落值。"""
+        from sfss import access_policy
+        other = self.service.upload_outbound("reader.txt", io.BytesIO(b"reader"), 6, "reader")
+        access_policy.write(self.service.store, ["10.11.70.0/24"], [], [], actor="root")
+        self.restart_with(replace(self.service.settings, require_trusted_proxy=True,
+                                  trusted_zone_proxy_cidrs="127.0.0.1/32", admin_source_cidrs="10.0.0.0/8"))
+        common = {"Authorization":"Bearer p", "X-SFSS-Gateway-Role":"admin"}
+        self.assertEqual(200, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+            **common, "X-Forwarded-For":"10.11.70.9"})[0])
+        for address in ("10.23.1.2", "192.168.1.2"):        # 在部署配置里、但不在记录里：一律拒绝
+            self.assertEqual(403, self.request("GET", f"/v1/outbound/{other['id']}", headers={
+                **common, "X-Forwarded-For":address})[0])
+        self.assertEqual("10.11.70.0/24", self.service.management_source_cidrs)
+
+    def test_access_policy_api_is_read_only_and_platform_admin_only(self):
+        """控制台只读显示访问白名单：平台管理员可读，其他账号不可读，任何写入方法都不存在。"""
+        from sfss import access_policy
+        status, _, payload = self.request("GET", "/v1/admin/access-policy", headers={"Authorization": f"Bearer {self.admin_token()}"})
+        self.assertEqual(200, status)
+        self.assertEqual((False, ["127.0.0.1/32", "::1/128"]),
+                         (json.loads(payload)["recorded"], json.loads(payload)["management_source_cidrs"]))
+        access_policy.write(self.service.store, ["10.11.70.0/24", "10.13.70.0/24", "127.0.0.1/32"],
+                            ["10.11.14.0/24"], ["10.13.24.0/24"], actor="root")
+        self.restart_with(self.service.settings)
+        token = self.admin_token()
+        status, _, payload = self.request("GET", "/v1/admin/access-policy", headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(200, status)
+        policy = json.loads(payload)
+        self.assertEqual((True, ["10.11.70.0/24", "10.13.70.0/24", "127.0.0.1/32"], ["10.11.14.0/24"], ["10.13.24.0/24"], "root"),
+                         (policy["recorded"], policy["management_source_cidrs"], policy["landing_green_cidrs"],
+                          policy["landing_red_cidrs"], policy["updated_by"]))
+        self.assertEqual(403, self.request("GET", "/v1/admin/access-policy", headers={"Authorization":"Bearer a"})[0])
+        self.assertIn(self.request("GET", "/v1/admin/access-policy", headers={
+            "Authorization": f"Bearer {token}", "X-SFSS-Zone":"green"})[0], (401, 403, 404))   # 数据区入口拿不到管理接口
+        for method in ("PUT", "POST", "DELETE"):
+            body = json.dumps({"management_source_cidrs": ["0.0.0.0/0"]}).encode()
+            status, _, _ = self.request(method, "/v1/admin/access-policy", body, {
+                "Authorization": f"Bearer {token}", "Content-Type":"application/json", "Content-Length":str(len(body))})
+            self.assertIn(status, (404, 405), method)            # 没有写入接口：网页改不了白名单
+        self.assertEqual(["10.11.70.0/24", "10.13.70.0/24", "127.0.0.1/32"],
+                         access_policy.read(self.service.store)["management_source_cidrs"])
+        recorded = self.service.store.one("SELECT actor, action FROM audit_events WHERE action='admin.access_policy.updated' "
+                                          "ORDER BY id DESC LIMIT 1")
+        self.assertEqual(("root", "admin.access_policy.updated"), (recorded["actor"], recorded["action"]))
 
     def test_outbound_metadata_service_token_keeps_zone_permission_and_owner_scope(self):
         self.service.store.execute(

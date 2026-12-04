@@ -91,6 +91,24 @@ def _landing_cidrs(value, label):
     return networks
 
 
+def _access_networks(text, label, *, required=True):
+    """命令行上的逗号分隔网段列表 → 规范化列表。None 表示“这一项不修改”。"""
+    if text is None: return None
+    items = [value.strip() for value in text.split(",") if value.strip()]
+    if required and not items: raise ValueError(f"{label} must list at least one network")
+    if len(items) > 100: raise ValueError(f"{label} must list at most 100 networks")
+    networks = []
+    for item in items:
+        try:
+            network = ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"{label} contains an invalid network: {item}") from exc
+        if network.prefixlen == 0:
+            raise ValueError(f"{label} must not include all IPv4 or IPv6 sources")
+        if str(network) not in networks: networks.append(str(network))
+    return networks
+
+
 def _sso_issuer(values):
     """校验对接所需的 issuer：独立部署的 Keycloak，只接受 HTTPS，域名、端口与 realm 名由对方决定。"""
     issuer = urlparse((values.get("SFSS_SSO_ISSUER_URL") or "").strip())
@@ -595,6 +613,106 @@ for name in ('server.pem','server-key.pem'):
         output = self.compose("run", "--rm", "--no-deps", "--entrypoint", "sfss-admin", "core", *args, capture=True)
         return json.loads(output)
 
+    # ---- 网络访问白名单（管理台与统一入口的来源网段）------------------------------------------
+    # 记录保存在数据库里（system_config.access_policy，计入配置指纹），网页只读；只能在主机上以 root 经
+    # stack.sh set-access-policy 修改。渲染网关与核心配置时以这条记录为准，应答文件里的值只是全新部署的初始值。
+
+    def recorded_access_policy(self):
+        """数据库里生效的记录；全新部署（还没有数据目录）时返回 None。
+
+        只看数据目录是否存在：目录本身对管理用户可见，而里面的数据库文件只对服务账号和 root 可读。
+        部署完成后如果读不到记录，就让错误如实暴露，不悄悄回落到应答文件里的旧值。
+        """
+        if not (self.state / "data").is_dir(): return None
+        return self.admin("show-access-policy", "--data-dir", "/srv/sfss-inbound")
+
+    @staticmethod
+    def _apply_access_policy(values, policy):
+        """把记录写回应答值的对应键：此后渲染与校验一律以数据库记录为准。"""
+        values["SFSS_ADMIN_SOURCE_CIDRS"] = ",".join(policy["management_source_cidrs"])
+        if policy.get("landing_green_cidrs") or policy.get("landing_red_cidrs"):
+            values["LANDING_GREEN_CIDRS"] = ",".join(policy["landing_green_cidrs"])
+            values["LANDING_RED_CIDRS"] = ",".join(policy["landing_red_cidrs"])
+
+    def show_access_policy(self):
+        policy = self.recorded_access_policy()
+        if policy is None: raise ValueError("this state directory holds no database: deploy first")
+        return {"status":"ok", "operation":"show-access-policy", **policy}
+
+    def seed_access_policy(self):
+        """全新部署：把应答文件里的来源网段记入数据库。只在还没有记录时写入，绝不覆盖已有记录。"""
+        landing = self.landing_enabled()
+        return self.admin("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--initial",
+                          "--management-cidrs", ",".join(self.admin_source_cidrs()),
+                          "--landing-green-cidrs", self.values.get("LANDING_GREEN_CIDRS", "").strip() if landing else "",
+                          "--landing-red-cidrs", self.values.get("LANDING_RED_CIDRS", "").strip() if landing else "")
+
+    def set_access_policy(self, management=None, landing_green=None, landing_red=None):
+        """修改网络访问白名单：写入数据库，并用数据库里的记录重新渲染网关与核心配置。
+
+        调用方（stack.sh set-access-policy）负责停服、确认，以及之后的 fingerprint 与 up；核心此时必须已停止。
+        """
+        changes = {
+            "--management-cidrs": _access_networks(management, "management source networks") if management is not None else None,
+            "--landing-green-cidrs": (_access_networks(landing_green, "landing green source networks", required=False)
+                                      if landing_green is not None else None),
+            "--landing-red-cidrs": (_access_networks(landing_red, "landing red source networks", required=False)
+                                    if landing_red is not None else None),
+        }
+        if all(value is None for value in changes.values()):
+            raise ValueError("nothing to change: pass --management-cidrs and/or both --landing-green-cidrs and --landing-red-cidrs")
+        if (changes["--landing-green-cidrs"] is None) != (changes["--landing-red-cidrs"] is None):
+            raise ValueError("the landing source networks change together: pass both --landing-green-cidrs and --landing-red-cidrs")
+        lock = self.lock(core=True)
+        self.offline()
+        current = self.admin("show-access-policy", "--data-dir", "/srv/sfss-inbound")
+        if not current.get("recorded"):
+            raise ValueError("no access policy is recorded in the database; deploy first (initialize records the deployment values)")
+        fields = ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")
+        before = {field: list(current[field]) for field in fields}
+        merged = {"management_source_cidrs": changes["--management-cidrs"] or before["management_source_cidrs"],
+                  "landing_green_cidrs": (before["landing_green_cidrs"] if changes["--landing-green-cidrs"] is None
+                                          else changes["--landing-green-cidrs"]),
+                  "landing_red_cidrs": (before["landing_red_cidrs"] if changes["--landing-red-cidrs"] is None
+                                        else changes["--landing-red-cidrs"])}
+        # 先在内存里用合并后的值过一遍部署包的全部校验（与全新部署相同）；不通过就不碰数据库。
+        probe = dict(self.values)
+        self._apply_access_policy(probe, merged)
+        if self.landing_enabled(): landing_config(probe, merged["management_source_cidrs"])
+        snapshot = self.state / "changes" / ("access-" + uuid.uuid4().hex)
+        snapshot.mkdir(parents=True, mode=0o700)
+        shutil.copytree(self.config, snapshot / "config")
+        arguments = ["set-access-policy", "--data-dir", "/srv/sfss-inbound"]
+        for flag, value in changes.items():
+            if value is not None: arguments += [flag, ",".join(value)]
+        written = False
+        try:
+            result = self.admin(*arguments)
+            written = True
+            self.render(lock)                 # 渲染时读取数据库记录：网关与核心配置随之更新
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            self._restore_access_policy(snapshot, before, written, exc)
+        return {**result, "operation":"set-access-policy", "before":before, "snapshot":str(snapshot)}
+
+    def _restore_access_policy(self, snapshot, before, written, cause):
+        """失败回滚：数据库记录恢复原值，配置目录恢复快照。回滚本身的问题如实报告，不吞掉。"""
+        problems = []
+        if written:
+            try:
+                self.admin("set-access-policy", "--data-dir", "/srv/sfss-inbound",
+                           "--management-cidrs", ",".join(before["management_source_cidrs"]),
+                           "--landing-green-cidrs", ",".join(before["landing_green_cidrs"]),
+                           "--landing-red-cidrs", ",".join(before["landing_red_cidrs"]))
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                problems.append(f"database rollback failed: {exc}")
+        try:
+            for path in (snapshot / "config").iterdir():
+                if path.is_file(): shutil.copyfile(path, self.config / path.name)
+        except OSError as exc:
+            problems.append(f"configuration rollback failed: {exc}")
+        state = "; ".join(problems) if problems else "database record and rendered configuration restored"
+        raise ValueError(f"access policy change failed and was rolled back ({state}); snapshot: {snapshot}; cause: {cause}") from cause
+
     def lock_images(self, offline=False):
         defaults = {"PYTHON_IMAGE":"python:3.12-slim-bookworm", "NGINX_IMAGE":"nginx:stable-alpine",
                     "CLAMAV_IMAGE":"clamav/clamav:1.5.4"}
@@ -664,6 +782,10 @@ for name in ('server.pem','server-key.pem'):
         return {"status":"ok", "operation":f"lock-{prefix.lower()}", "image":lock[f"{prefix}_IMAGE"]}
 
     def render(self, lock):
+        # 网络访问白名单以数据库记录为准（只能在主机上用 set-access-policy 修改）；应答文件里的值只是
+        # 全新部署的初始值。全新部署此时还没有数据库，直接使用应答文件。
+        recorded = self.recorded_access_policy()
+        if recorded and recorded.get("recorded"): self._apply_access_policy(self.values, recorded)
         required = ("SFSS_RELEASE_ID", "SFSS_ADMIN_SOURCE_CIDRS", "SFSS_YARA_RULES")
         for name in required:
             if not self.values.get(name) or re.search(r"CHANGE-ME|REPLACE_WITH", self.values[name]):
@@ -1464,6 +1586,8 @@ print(json.dumps(result,sort_keys=True))
             result = self.admin("initialize", "--data-dir", "/srv/sfss-inbound")
             if self.values.get("SFSS_STORAGE_BACKEND") == "s3":
                 self.create_s3_buckets(self.lock(core=True))
+            # 全新部署：把应答文件里的来源网段记入数据库，再封存指纹（这条记录计入配置指纹）。
+            result["access_policy"] = self.seed_access_policy()
             return {**result, "fingerprint":self.fingerprint()}
         if command == "fingerprint": return self.fingerprint()
         if command == "refresh-signatures": return self.refresh_signatures()
@@ -1492,9 +1616,12 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "revoke-local-password", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain"))
+    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "revoke-local-password", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain", "show-access-policy", "set-access-policy"))
     parser.add_argument("--image-lock")
     parser.add_argument("--username", help="account whose local password is removed (revoke-local-password)")
+    parser.add_argument("--management-cidrs", help="networks allowed to reach the management console (set-access-policy)")
+    parser.add_argument("--landing-green-cidrs", help="source networks the landing entry sends to the green portal (set-access-policy)")
+    parser.add_argument("--landing-red-cidrs", help="source networks the landing entry sends to the red portal (set-access-policy)")
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
@@ -1512,6 +1639,8 @@ def main():
             raise ValueError("--compose-override is available only with apply-clamav, enable-s3 or update-domain")
         if args.command != "update-domain" and any((args.zone, args.domain, args.certificate, args.private_key)):
             raise ValueError("domain options are available only with update-domain")
+        if args.command != "set-access-policy" and any((args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs)):
+            raise ValueError("access policy options are available only with set-access-policy")
         deployment = Deployment(args.env)
         deployment.state.mkdir(parents=True, exist_ok=True, mode=0o755)
         lock_path = deployment.state / ".operation.lock"
@@ -1530,6 +1659,10 @@ def main():
                 if not args.username:
                     raise ValueError("revoke-local-password requires --username")
                 result = deployment.revoke_local_password(args.username)
+            elif args.command == "show-access-policy":
+                result = deployment.show_access_policy()
+            elif args.command == "set-access-policy":
+                result = deployment.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs)
             elif args.command == "update-domain":
                 result = deployment.update_domain(args.zone, args.domain, args.certificate, args.private_key, args.compose_override)
             else:

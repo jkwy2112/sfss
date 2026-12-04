@@ -592,7 +592,7 @@ def make_handler(service: SFSSService, authenticator):
                         path == ["v1", "integrations", "wecom", "callback"] or
                         (method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"] and
                          service.settings.zone_registry.is_management(self.gateway_role())))
-            if is_admin and not ip_in_cidrs(self.client_ip(), settings.admin_source_cidrs):
+            if is_admin and not ip_in_cidrs(self.client_ip(), service.management_source_cidrs):
                 raise ServiceError(403, "management plane source address is not allowed")
 
         def enforce_runtime_acceptance(self, method, path):
@@ -2015,6 +2015,13 @@ def make_handler(service: SFSSService, authenticator):
                 policy["inbound_upload_cidrs"] = json.loads(policy["inbound_upload_cidrs"])
                 policy["outbound_upload_cidrs"] = json.loads(policy["outbound_upload_cidrs"])
                 return self.respond(200, policy)
+
+            if method == "GET" and path == ["v1", "admin", "access-policy"]:
+                # 网络访问白名单（管理台与统一入口的来源网段）只读：记录在数据库里，只能在主机上以 root
+                # 执行 stack.sh set-access-policy 修改。这里刻意不提供 PUT/POST——网页没有任何写入途径。
+                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
+                self.audit(actor, "platform.access_policy.read", "success")
+                return self.respond(200, service.access_policy)
 
             if method == "GET" and path == ["v1", "admin", "audit"]:
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")

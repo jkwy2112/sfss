@@ -43,6 +43,7 @@ python3.14 -m sfss.operations init-admin --data-dir /tmp/opencode/sfss-demo-data
 | 存储管理 | S3 载荷存储配置（按功能分桶，凭据只走文件） | 管理 → 存储管理 |
 | 服务令牌 | Agent 自动化传输凭证（区域绑定 + 能力范围） | 系统 → 服务令牌 |
 | 来源 IP 策略 | 上传来源白名单：按方向配置允许上传的 CIDR，存入数据库，保存后立即生效 | 系统 → 传输配置 |
+| 访问来源（只读） | 管理台与统一入口的来源网段，记录在数据库里；网页只读，只能在主机上以 root 执行 `stack.sh set-access-policy` 修改 | 系统 → 传输配置 |
 
 ## Two-system production split
 

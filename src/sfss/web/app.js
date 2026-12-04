@@ -490,6 +490,9 @@ async function loadAdmin(){
     let networkPolicy=null;
     try{networkPolicy=await api("/v1/admin/network-policy");$("#inbound-cidrs").value=networkPolicy.inbound_upload_cidrs.join("\n");$("#outbound-cidrs").value=networkPolicy.outbound_upload_cidrs.join("\n");}catch{}
     renderPolicyRules(outboundPolicy,networkPolicy,config);
+    let accessPolicy=null;
+    try{accessPolicy=await api("/v1/admin/access-policy");}catch{}
+    renderAccessPolicy(accessPolicy);
     const summary=$("#state-summary");summary.replaceChildren();Object.entries(statusNames).forEach(([key,label])=>{const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`入站 · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});Object.entries(outboundStatusNames).forEach(([key,label])=>{const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`外发 · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
     const users=$("#admin-user-rows");users.replaceChildren();const roleLabels=roleMap;
 data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
@@ -575,6 +578,20 @@ function renderPolicyRules(outboundPolicy,networkPolicy,config){
     const src=zoneCell("red");const dst=zoneCell("green");
     tr.append(cell("2"),src,dst,cell(outboundPolicy.allowed_classifications.join(", ")||"（空）"),cell("类型识别 → 扫描 → 分类 → 审批"),cell(outboundPolicy.approval_provider==="wecom"?"WeCom 企业微信":"本地审批"),cell(`${outboundPolicy.approval_timeout_hours} 小时`),cell(`${outboundPolicy.download_ttl_hours} 小时`),cell(cidr(networkPolicy,"outbound_upload_cidrs")),cell(outboundPolicy.enabled?"放行":"关闭",outboundPolicy.enabled?"status-enabled":"status-disabled"));
     rows.append(tr);
+  }
+}
+/* ---- 访问来源（只读）：管理台与统一入口的来源网段，记录在数据库里，只能在服务器上以 root 执行命令修改 ---- */
+function renderAccessPolicy(policy){
+  const rows=$("#access-policy-rows"), source=$("#access-policy-source"); if(!rows) return;
+  rows.replaceChildren();
+  if(!policy){ if(source) source.textContent="仅平台管理员可见"; rows.append(emptyRow(2,"仅平台管理员可以查看访问来源。")); return; }
+  if(source) source.textContent=policy.recorded===true?"保存在数据库":"尚未写入数据库，当前使用部署时的初始值";
+  const list=values=>Array.isArray(values)&&values.length?values.join(", "):"—";
+  const add=(entry,networks)=>{const tr=document.createElement("tr");tr.append(cell(entry),cell(list(networks)));rows.append(tr);};
+  add("管理台，以及统一入口的 /admin",policy.management_source_cidrs);
+  if((policy.landing_green_cidrs||[]).length||(policy.landing_red_cidrs||[]).length){
+    add("统一入口首页 · 导向绿区门户",policy.landing_green_cidrs);
+    add("统一入口首页 · 导向红区门户",policy.landing_red_cidrs);
   }
 }
 function zoneCell(zoneId){const td=document.createElement("td");const chip=document.createElement("span");chip.className=`zone ${zoneId}`;chip.textContent=zoneNames[zoneId]||zoneId;td.append(chip);return td;}

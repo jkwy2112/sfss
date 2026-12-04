@@ -62,6 +62,13 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，以�
   --clamav-image docker.m.daocloud.io/clamav/clamav:1.5.4
 ```
 
+不需要验证单点登录时（例如身份服务已另行集成验证），加 `--skip-identity`：不构建、不启动一次性的 Keycloak，
+也不跑登录流程，只验证部署、生产预检、宿主机入口、离线备份恢复和访问白名单命令，约 3 分钟。
+
+```bash
+./smoke.sh --offline-images --skip-identity --python-image python:3.12.12-slim-bookworm
+```
+
 `--keep` 保留容器以便在浏览器里操作（脚本输出地址、测试 CA 与账号文件位置）。`--offline-images` 省略基础镜像拉取，
 首次构建仍需访问软件源。这些示例版本不能代替正式发布的镜像审查。测试证书只有两天有效期。
 冒烟不包含对象存储；启用 S3 的发布须在交付演练中另验首次建桶、上传/下载和包含载荷的恢复。

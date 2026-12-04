@@ -18,6 +18,8 @@
   pki rotate        轮换内部 mTLS 证书
   admin-password    设置或重置本地应急管理员 admin 的口令（只能在主机上执行，交互式输入）
   revoke-local-password  撤销一个账号的本地口令（--username；此后只能经企业 SSO 登录）
+  access-policy     显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段；网页只读）
+  set-access-policy 修改网络访问白名单（只能以 root 在本机执行；写入数据库、重新渲染并重启）
 
 设计约束：本部署不运行身份服务——登录对接独立部署的 Keycloak（标准 OIDC）；证书私钥在本机
 生成、不出主机；口令与客户端密钥只从私有文件读取；任何校验失败都停止并保留现场。
@@ -26,6 +28,7 @@
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -592,6 +595,76 @@ class Stack:
         self.manage("up", output=True)
         self.wait_healthy()
 
+    def access_policy(self):
+        """显示数据库里记录的网络访问白名单——管理台「传输配置」里只读显示的就是这条记录。"""
+        policy = self.manage("show-access-policy", output=True)
+        log("网络访问白名单：保存在数据库里；网页只读，只能以 root 在本机用 set-access-policy 修改")
+        rows = (("管理台，以及统一入口的 /admin", "management_source_cidrs"),
+                ("统一入口首页导向绿区门户", "landing_green_cidrs"),
+                ("统一入口首页导向红区门户", "landing_red_cidrs"))
+        for label, field in rows:
+            if field != "management_source_cidrs" and not (policy.get("landing_green_cidrs") or policy.get("landing_red_cidrs")):
+                continue
+            log(f"  {label}：{', '.join(policy[field]) or '—'}")
+        if policy.get("recorded"):
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(policy["updated_at"])) if policy.get("updated_at") else "未知"
+            log(f"  最后写入：{when}（{policy.get('updated_by') or 'unknown'}）；每次修改都记入审计日志")
+        else:
+            log("  尚未写入数据库：当前使用部署应答文件里的初始值")
+
+    def set_access_policy(self, management, landing_green, landing_red, confirmed):
+        """修改网络访问白名单：只有本机的 root 可以执行。
+
+        写入数据库 → 用数据库记录重新渲染网关与核心配置 → 重新封存配置指纹 → 启动并等待健康。服务中断约 1 到 2 分钟。
+        """
+        require(os.geteuid() == 0,
+                "set-access-policy must be run as root on this host: the access policy can only be changed on the host")
+        require(management is not None or landing_green is not None or landing_red is not None,
+                "nothing to change: pass --management-cidrs and/or both --landing-green-cidrs and --landing-red-cidrs")
+        require((landing_green is None) == (landing_red is None),
+                "the landing source networks change together: pass both --landing-green-cidrs and --landing-red-cidrs")
+        current = self.manage("show-access-policy", output=True)
+        require(current.get("recorded"), "no access policy is recorded in the database; deploy first")
+
+        def split(text):
+            return [value.strip() for value in text.split(",") if value.strip()]
+
+        after = {"management_source_cidrs": split(management) if management is not None else current["management_source_cidrs"],
+                 "landing_green_cidrs": split(landing_green) if landing_green is not None else current["landing_green_cidrs"],
+                 "landing_red_cidrs": split(landing_red) if landing_red is not None else current["landing_red_cidrs"]}
+        rows = (("管理台，以及统一入口的 /admin", "management_source_cidrs"),
+                ("统一入口首页导向绿区门户", "landing_green_cidrs"),
+                ("统一入口首页导向红区门户", "landing_red_cidrs"))
+        log("网络访问白名单（带 * 的是本次要改的）：")
+        for label, field in rows:
+            changed = after[field] != current[field]
+            log(f"  {'*' if changed else ' '} {label}")
+            log(f"      现在：{', '.join(current[field]) or '—'}")
+            if changed:
+                log(f"      改为：{', '.join(after[field]) or '—'}")
+        if not any(after[field] != current[field] for _, field in rows):
+            log("没有变化：数据库里的记录已经是这个值。")
+            return None
+        if not confirmed:
+            require(sys.stdin.isatty(), "refusing to change the access policy without confirmation; rerun with --yes")
+            answer = input("写入数据库并重启服务（约 1 到 2 分钟）？输入 yes 继续: ").strip().lower()
+            require(answer == "yes", "cancelled: nothing was changed")
+        step("停止服务（保留数据）")
+        self.stop()
+        step("把白名单写入数据库，并重新渲染网关与核心配置")
+        flags = []
+        for option, value in (("--management-cidrs", management), ("--landing-green-cidrs", landing_green),
+                              ("--landing-red-cidrs", landing_red)):
+            if value is not None: flags += [option, value]
+        result = self.manage("set-access-policy", *flags, output=True)
+        # 这条记录计入配置指纹：不重新封存，预检会拒绝启动。
+        step("重新封存配置指纹")
+        self.manage("fingerprint", output=True)
+        self.manage("up", output=True)
+        self.wait_healthy()
+        log("白名单已写入数据库并生效：改动已记入审计日志，管理台「传输配置」里的“访问来源”随即显示新值")
+        return result
+
 
 COMMANDS = {
     "check-host": "只读体检：应答文件、操作系统、Docker、目录、端口、DNS、部署输入",
@@ -611,6 +684,8 @@ COMMANDS = {
     "pki rotate": "轮换内部 mTLS 证书（--renew-ca 同时更换内部 CA）",
     "admin-password": "设置或重置本地应急管理员 admin 的口令（只能在主机上执行；交互式输入；不存在时创建该账号）",
     "revoke-local-password": "撤销一个账号的本地口令：--username <账号>（此后只能经企业 SSO 登录）",
+    "access-policy": "显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段；网页只读）",
+    "set-access-policy": "修改网络访问白名单（只能以 root 在本机执行）：--management-cidrs 与/或 --landing-green-cidrs + --landing-red-cidrs；写入数据库、重新渲染并重启",
 }
 
 
@@ -647,6 +722,11 @@ def main(argv=None):
             sub.add_argument("--grace", type=int, default=300, help="seconds to wait for in-flight transfers before stopping")
         if name == "revoke-local-password":
             sub.add_argument("--username", required=True, help="account whose local password is removed")
+        if name == "set-access-policy":
+            sub.add_argument("--management-cidrs", help="comma-separated networks allowed to reach the management console and /admin on the landing entry")
+            sub.add_argument("--landing-green-cidrs", help="comma-separated source networks the landing entry sends to the green portal")
+            sub.add_argument("--landing-red-cidrs", help="comma-separated source networks the landing entry sends to the red portal")
+            sub.add_argument("--yes", action="store_true", help="apply without the interactive confirmation")
         if " " in name:
             group, action = name.split()
             if group not in groups:
@@ -693,6 +773,10 @@ def main(argv=None):
             stack.admin_password()
         elif args.command == "revoke-local-password":
             stack.revoke_local_password(args.username)
+        elif args.command == "access-policy":
+            stack.access_policy()
+        elif args.command == "set-access-policy":
+            stack.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs, args.yes)
     except DeployError as exc:
         print(f"\nERROR: {exc}", file=sys.stderr, flush=True)
         return 1

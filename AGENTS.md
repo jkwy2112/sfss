@@ -46,6 +46,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 区域是数据不是代码：`SFSS_ZONES` 注册表（`id:kind:capability,...`），加区域 = 注册表条目 + 网关容器，零后端改动；非法 spec 启动即 fail-closed。
 - **`channel_policies` 表在 v1 只做登记与展示，传输判定不读取它**（「通道策略」页底部的登记表只读，没有“添加规则”）。真正决定一次传输入口与出口的是：区域 registry 的能力、角色能力（`roles.py`）、`network_policy` 的上传来源白名单、`outbound_policy` 和 `system_config`（扫描器组合、保留时间）；「通道策略」页的“当前生效的策略”表由这几项算出来（`renderPolicyRules`），标签不得写死。要让登记的通道规则生效，先设计判定点，不要只在页面上放开“添加规则”。
 - **上传来源白名单在 `network_policy` 表**（管理台「系统」→「传输配置」），不计入配置指纹、保存即生效；没有记录时只允许本机回环地址，任何客户端都上传不了。新部署验收前必须先在页面上填它。
+- **网络访问白名单（管理来源网段、统一入口的绿区/红区来源网段）在 `system_config.access_policy`**（`src/sfss/access_policy.py`），随表计入配置指纹。网页只读（`GET /v1/admin/access-policy`，**没有写入接口**）；只能在主机上以 root 经 `stack.sh set-access-policy` → `sfss-admin set-access-policy` 写入，每次写入进审计日志，核心运行时拒绝写入。部署工具渲染网关与核心配置时以数据库记录为准（`manage.py` 的 `render()` 开头把记录叠加到应答值上），核心启动时读一次；生产预检要求记录存在且与渲染值一致。没有记录（开发、测试）时回落到 `SFSS_ADMIN_SOURCE_CIDRS`。应答文件里的这三项只是全新部署的初始值。
 
 ## 前端（src/sfss/web/）
 
@@ -70,7 +71,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - Keycloak **不在** SFSS 部署里运行，不要把它加回 `compose.yaml`（`tests/test_docker_production.py` 有守护测试）。SFSS 只需要 issuer、客户端 ID、回调地址、客户端密钥文件和企业 CA 信任包。
 - 入口是 `stack.sh` / `keycloak.sh`，形式都是 `--env <应答文件> <命令>`；逐参数说明在 `answers.production.env.example` / `keycloak.env.example`，流程在 `PRODUCTION-DEPLOY.md` / `keycloak-standalone/README.md`。
 - 应答文件是字面量 KEY=value：值里不能有 `$`、反引号、引号。口令、私钥、客户端密钥只放私有文件（0600），应答里只写路径。
-- 改了部署包后必跑：`tests/test_docker_production.py` 与 `tests/test_deploy_kits.py`（都不需要 Docker），以及真实 Docker 的 `smoke.sh --offline-images`（约 10 分钟）。
+- 改了部署包后必跑：`tests/test_docker_production.py` 与 `tests/test_deploy_kits.py`（都不需要 Docker），以及真实 Docker 的 `smoke.sh --offline-images`（约 10 分钟）。不需要验证单点登录时加 `--skip-identity`（跳过一次性 Keycloak 与登录流程，约 3 分钟）。冒烟脚本不会被单元测试导入执行，未定义的名字只能靠 `tests/test_deploy_kits.py` 的静态检查和冒烟本身发现。
 - `manage.py` 的辅助脚本是字符串、交给一次性容器执行：语法错误只会在部署时暴露，所以新增脚本要用 `script` 开头的变量名（`test_embedded_helper_scripts_are_valid_python` 只编译这些）。
 - 容器属主：核心/网关 UID 10001，Keycloak UID 1000。宿主侧不可读的目录（secrets、`state/tls` 里的私钥）只能经一次性特权容器查看或修改，不要在宿主上直接 chmod“修复”。
 - 冒烟夹具的测试证书只有两天有效：保留的实例过期后入口全断，而容器健康检查仍然全绿。

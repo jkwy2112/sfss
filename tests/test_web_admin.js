@@ -290,7 +290,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.doesNotMatch(renderer, /类型识别 → ClamAV \+ YARA|扫描放行后长期有效/, 'the effective table must read the real configuration');
   assert.match(code, /\$\("#outbound-policy-form"\)\?\.addEventListener\("submit"/);
   assert.match(code, /async function loadPolicyMgmt\(\)\{[\s\S]{0,260}?const data=await api\("\/v1\/admin\/channel-policies"\);/);
-  assert.doesNotMatch(code, /policy-add-btn|policy-save|policy-source|"policy-form"|editing\.policy/);
+  assert.doesNotMatch(code, /policy-add-btn|policy-save|"#policy-source"|"#policy-destination"|"policy-form"|editing\.policy/);
 
   const makeEl = () => ({hidden:false, value:'', textContent:'', className:'', children:[],
     replaceChildren(){this.children=[];}, append(...items){this.children.push(...items);}});
@@ -334,6 +334,49 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   const overview=html.slice(html.indexOf('<section id="page-zones"'), html.indexOf('</section>', html.indexOf('<section id="page-zones"')));
   assert.doesNotMatch(overview, /命中的通道策略|显式配置放行策略后才可传输/);
   console.log('Channel policy page: effective table reads real configuration, outbound form restored, registry read-only OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
+// ---- 访问来源（只读）----
+// 管理台与统一入口的来源网段记录在数据库里，只能在服务器上以 root 执行 stack.sh set-access-policy 修改。
+// 页面只读显示：卡片里不得出现任何表单控件，脚本不得向 /v1/admin/access-policy 发起写请求。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const sectionStart=html.indexOf('<section id="page-system-config"'), sectionEnd=html.indexOf('</section>', sectionStart);
+  const panelStart=html.indexOf('<div id="access-policy-panel"');
+  assert.ok(sectionStart>0 && panelStart>sectionStart && panelStart<sectionEnd, 'the access policy card must live inside 传输配置');
+  let depth=0, panelEnd=-1;
+  for(const m of html.slice(panelStart, sectionEnd).matchAll(/<\/?div\b/g)){
+    depth+=m[0]==='<div'?1:-1; if(depth===0){panelEnd=panelStart+m.index; break;}
+  }
+  const panel=html.slice(panelStart, panelEnd);
+  assert.match(panel, /只读/);
+  assert.doesNotMatch(panel, /<(input|select|textarea|button|form)\b/i, 'the card is read-only: no form controls');
+  assert.match(panel, /stack\.sh --env &lt;应答文件&gt; set-access-policy/, 'it tells the operator where the value is changed');
+  assert.doesNotMatch(code, /\/v1\/admin\/access-policy[^\n]{0,80}method:\s*"(PUT|POST|DELETE|PATCH)"/, 'the console never writes the access policy');
+  assert.match(code, /api\("\/v1\/admin\/access-policy"\)/);
+
+  const makeEl = () => ({hidden:false, value:'', textContent:'', className:'', children:[],
+    replaceChildren(){this.children=[];}, append(...items){this.children.push(...items);}});
+  const els = new Map(); const get = id => { if(!els.has(id)) els.set(id, makeEl()); return els.get(id); };
+  const ctx = {$:get, document:{createElement:()=>makeEl()}};
+  const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
+  vm.createContext(ctx);
+  vm.runInContext(['function cell(', 'function zoneCell('].map(line).join('\n') + '\n' +
+    code.slice(code.indexOf('function renderAccessPolicy('), code.indexOf('function zoneCell(')) + '\n' +
+    'function emptyRow(colspan,text){return {span:colspan,text};}', ctx);
+  ctx.renderAccessPolicy({recorded:true, management_source_cidrs:['10.11.70.0/24','10.13.70.0/24'],
+    landing_green_cidrs:['10.11.14.0/24'], landing_red_cidrs:['10.13.24.0/24']});
+  const rows=get('#access-policy-rows').children.map(tr=>tr.children.map(td=>td.textContent));
+  assert.deepEqual(rows, [['管理台，以及统一入口的 /admin','10.11.70.0/24, 10.13.70.0/24'],
+                          ['统一入口首页 · 导向绿区门户','10.11.14.0/24'], ['统一入口首页 · 导向红区门户','10.13.24.0/24']]);
+  assert.equal(get('#access-policy-source').textContent, '保存在数据库');
+  ctx.renderAccessPolicy({recorded:false, management_source_cidrs:['127.0.0.1/32','::1/128'], landing_green_cidrs:[], landing_red_cidrs:[]});
+  assert.equal(get('#access-policy-rows').children.length, 1, 'no landing rows without landing networks');
+  assert.match(get('#access-policy-source').textContent, /尚未写入数据库/);
+  ctx.renderAccessPolicy(null);                                       // 非平台管理员：接口返回 403
+  assert.match(get('#access-policy-rows').children[0].text, /仅平台管理员/);
+  assert.equal(get('#access-policy-source').textContent, '仅平台管理员可见');
+  console.log('Access policy card: read-only display of the database record, no form controls, no write requests OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----

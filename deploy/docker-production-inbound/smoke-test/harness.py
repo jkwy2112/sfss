@@ -8,15 +8,18 @@ trust bundle). The client secret is handed to the deployment as a private file. 
 landing entry routes visitors by source network. S3 storage is not part of this fixture.
 """
 import argparse
+import http.client
 import ipaddress
 import json
 from pathlib import Path
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import time
 
 from prepare import KEYCLOAK_HOST, LANDING_HOST, PORTAL_HOSTS, ZONES, prepare
 
@@ -63,8 +66,30 @@ def ports(count):
     return chosen
 
 
+def wait_ready(fixture, admin_port):
+    """等核心就绪：从宿主机经发布端口访问管理门户的 /ready。跳过身份服务时没有流程脚本替我们等。"""
+    context = ssl.create_default_context(cafile=str(fixture / "tls/clients/edge-ca.pem"))
+    hostname = PORTAL_HOSTS["admin"]
+    deadline = time.monotonic() + 480
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", admin_port), timeout=10) as raw:
+                with context.wrap_socket(raw, server_hostname=hostname) as conn:
+                    conn.sendall(f"GET /ready HTTP/1.1\r\nHost: {hostname}\r\nConnection: close\r\n\r\n".encode())
+                    response = http.client.HTTPResponse(conn)
+                    response.begin()
+                    response.read()
+                    if response.status == 200:
+                        return
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(3)
+    raise RuntimeError("the core did not report ready through the admin portal")
+
+
 def identity_provider(package, fixture, project, accounts, callbacks, offline):
     """构建并配置一次性的 Keycloak（独立于部署）：固定上游镜像摘要、预构建、写入带 SFSS 客户端的 realm。"""
+    image = f"sfss-smoke-keycloak:{project}"       # 与 main() 的 keycloak_image 一致；拆分部署包时丢了这一定义，冒烟曾因此起不来
     if not offline:
         run(["docker", "pull", KEYCLOAK_SOURCE])
     document = json.loads(capture(["docker", "image", "inspect", KEYCLOAK_SOURCE]))[0]
@@ -93,7 +118,7 @@ def identity_provider(package, fixture, project, accounts, callbacks, offline):
     secret_file = fixture / "sso-client-secret"
     secret_file.write_text(client_secret + "\n")
     secret_file.chmod(0o600)
-    return client_secret
+    return image, client_secret
 
 
 def main():
@@ -104,6 +129,8 @@ def main():
     parser.add_argument("--nginx-image", help="explicit versioned image source override")
     parser.add_argument("--clamav-image", help="explicit versioned image source override")
     parser.add_argument("--offline-images", action="store_true", help="use already cached digest-bearing images")
+    parser.add_argument("--skip-identity", action="store_true",
+                        help="skip the throwaway identity provider and the SSO flow; exercise deployment, offline operations and the access policy only")
     args = parser.parse_args()
     package = Path(__file__).resolve().parent.parent
     fixture = Path(tempfile.mkdtemp(prefix="sfss-production-qa-"))
@@ -133,8 +160,17 @@ def main():
         host_cidr = address(gateway, 1) + "/32"
         portal = {zone: f"https://{PORTAL_HOSTS[zone]}:{host_ports[zone]}/{zone}" for zone in ZONES}
         callbacks = [f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback" for zone in ZONES]
-        print("QA identity provider: building the throwaway Keycloak", flush=True)
-        _, client_secret = identity_provider(package, fixture, project, accounts, callbacks, args.offline_images)
+        if args.skip_identity:
+            # --skip-identity：不构建、不启动一次性的身份服务，也不跑单点登录流程。对接设置仍按生产方式书写
+            # （issuer、回调地址、客户端密钥文件），只验证部署、离线操作与访问白名单命令。
+            secret_file = fixture / "sso-client-secret"
+            secret_file.write_text(secrets.token_hex(32) + "\n")
+            secret_file.chmod(0o600)
+        else:
+            print("QA identity provider: building the throwaway Keycloak", flush=True)
+            keycloak_image, client_secret = identity_provider(package, fixture, project, accounts, callbacks, args.offline_images)
+        # 管理来源网段：管理网段、宿主机、回环地址，以及统一入口网络上的夹具管理客户端。
+        management = [mgmt, host_cidr, "127.0.0.1/32", landing_clients["admin"] + "/32"]
         values = {}
         for line in (package / "answers.env.example").read_text().splitlines():
             if line and not line.startswith("#"):
@@ -145,7 +181,7 @@ def main():
             "SFSS_RELEASE_ID":"synthetic-isolated-docker-qa",
             "SFSS_BOOTSTRAP_ADMINS":"qa-admin", "SFSS_YARA_RULES":str(fixture / "qa.yar"),
             "SFSS_MIN_FREE_BYTES":"1073741824", "SFSS_MULTIPART_CHUNK_BYTES":"1048576",
-            "SFSS_ADMIN_SOURCE_CIDRS":",".join([mgmt, host_cidr, "127.0.0.1/32", landing_clients["admin"] + "/32"]),
+            "SFSS_ADMIN_SOURCE_CIDRS":",".join(management),
             "BIND_ADDRESS":"127.0.0.1", "GREEN_PORT":str(green_port), "RED_PORT":str(red_port), "ADMIN_PORT":str(admin_port),
             "GREEN_HOSTNAME":PORTAL_HOSTS["green"], "RED_HOSTNAME":PORTAL_HOSTS["red"], "ADMIN_HOSTNAME":PORTAL_HOSTS["admin"],
             # 与生产相同的对接方式：独立身份源的 issuer、精确回调、客户端密钥文件、企业 CA 信任包。
@@ -164,7 +200,8 @@ def main():
         env.write_text("".join(f"{key}={value}\n" for key,value in values.items()))
         env.chmod(0o600)
         (fixture / "qa.json").write_text(json.dumps({"upload_cidrs":[green,host_cidr,"127.0.0.1/32"],
-                                                     "landing_port":landing_port, "landing":portal}))
+                                                      "management_cidrs":management,
+                                                      "landing_port":landing_port, "landing":portal}))
         manager = [str(package / "manage.sh"), "--env", str(env)]
         for command in ("lock-images", "prepare", "build"):
             print(f"QA manager: {command}", flush=True)
@@ -191,30 +228,36 @@ def main():
                 "networks": {network: {}, "identity": {}, "landing": {"ipv4_address": landing_clients[zone]}}}
         services["admin"]["networks"]["qa_green"] = {"aliases": [PORTAL_HOSTS["admin"]], "ipv4_address": admin_green_ip}
         services["landing"] = {"networks":{"landing":{"aliases":[LANDING_HOST],"ipv4_address":address(entry, 10)}}}
-        # 一次性的身份源：独立于部署的服务，只接入身份网络；核心按 issuer 中的名称访问它。
-        services["qa-keycloak"] = {
-            "image": keycloak_image, "user": "1000", "read_only": True, "cap_drop": ["ALL"],
-            "security_opt": ["no-new-privileges:true"], "pids_limit": 256, "mem_limit": "1g", "cpus": 1.0,
-            "tmpfs": ["/tmp:rw,noexec,nosuid,size=128m,uid=1000,gid=0,mode=1777"],
-            "environment": {"KC_BOOTSTRAP_ADMIN_USERNAME": "admin", "KC_BOOTSTRAP_ADMIN_PASSWORD": accounts["keycloak-admin"],
-                            "KC_HOSTNAME": f"https://{KEYCLOAK_HOST}:8443", "KC_HOSTNAME_STRICT": "true",
-                            "KC_HTTPS_CERTIFICATE_FILE": "/etc/sfss/tls/server.pem",
-                            "KC_HTTPS_CERTIFICATE_KEY_FILE": "/etc/sfss/tls/server-key.pem", "KC_HTTPS_PORT": "8443"},
-            "command": ["start", "--optimized", "--import-realm"],
-            "volumes": [f"{fixture}/keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro",
-                        f"{fixture}/tls/fixture-keycloak:/etc/sfss/tls:ro", "qa-keycloak-data:/opt/keycloak/data"],
-            "networks": {"identity": {"aliases": [KEYCLOAK_HOST]}}}
-        if args.keep:
-            services["qa-keycloak"]["ports"] = ["127.0.0.1:8443:8443"]
-        override.write_text(json.dumps({"services":services, "volumes":{"qa-keycloak-data":{}}, "networks":{
+        if not args.skip_identity:
+            # 一次性的身份源：独立于部署的服务，只接入身份网络；核心按 issuer 中的名称访问它。
+            services["qa-keycloak"] = {
+                "image": keycloak_image, "user": "1000", "read_only": True, "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"], "pids_limit": 256, "mem_limit": "1g", "cpus": 1.0,
+                "tmpfs": ["/tmp:rw,noexec,nosuid,size=128m,uid=1000,gid=0,mode=1777"],
+                "environment": {"KC_BOOTSTRAP_ADMIN_USERNAME": "admin", "KC_BOOTSTRAP_ADMIN_PASSWORD": accounts["keycloak-admin"],
+                                "KC_HOSTNAME": f"https://{KEYCLOAK_HOST}:8443", "KC_HOSTNAME_STRICT": "true",
+                                "KC_HTTPS_CERTIFICATE_FILE": "/etc/sfss/tls/server.pem",
+                                "KC_HTTPS_CERTIFICATE_KEY_FILE": "/etc/sfss/tls/server-key.pem", "KC_HTTPS_PORT": "8443"},
+                "command": ["start", "--optimized", "--import-realm"],
+                "volumes": [f"{fixture}/keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro",
+                            f"{fixture}/tls/fixture-keycloak:/etc/sfss/tls:ro", "qa-keycloak-data:/opt/keycloak/data"],
+                "networks": {"identity": {"aliases": [KEYCLOAK_HOST]}}}
+            if args.keep:
+                services["qa-keycloak"]["ports"] = ["127.0.0.1:8443:8443"]
+        override.write_text(json.dumps({"services":services, "volumes":({} if args.skip_identity else {"qa-keycloak-data":{}}), "networks":{
             "qa_green":{"internal":True,"ipam":{"config":[{"subnet":green}]}},
             "qa_red":{"internal":True,"ipam":{"config":[{"subnet":red}]}},
             "qa_mgmt":{"internal":True,"ipam":{"config":[{"subnet":mgmt}]}}}},indent=2))
         dc = ["docker","compose","--env-file",str(compose_env),"-p",project,"-f",str(compose),"-f",str(override)]
         run(manager + ["preflight"])
         run(dc+["up","-d"])
-        run([sys.executable, package / "smoke-test/flow.py",fixture,project,compose,override,compose_env])
+        if not args.skip_identity:
+            run([sys.executable, package / "smoke-test/flow.py",fixture,project,compose,override,compose_env])
+        else:
+            wait_ready(fixture, admin_port)
+            print("QA identity provider and SSO flow skipped (--skip-identity)", flush=True)
         run([sys.executable, package / "smoke-test/operations.py",fixture,project,compose,override,compose_env])
+        run([sys.executable, package / "smoke-test/access_policy.py",fixture,project,compose,override,compose_env])
         success = True
         if args.keep:
             print(f"Fixture kept: {fixture}\nTemporary test CA (expires in 2 days): {fixture}/tls/clients/edge-ca.pem\n"

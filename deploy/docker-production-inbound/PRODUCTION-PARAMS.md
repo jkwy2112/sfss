@@ -27,7 +27,8 @@
 | `TRUSTED_CA_FILE` | 强烈建议 | 企业 CA 证书包（PEM：中间 CA 在前，根在后）。核心据此校验身份源的 HTTPS 证书；导入证书时也用它验证证书链。身份源证书由公信 CA 签发时可省略。 |
 | `SFSS_SSO_ALLOW_INSECURE_ENDPOINT` | 禁止开启 | 本部署包拒绝该开关：身份源必须经 HTTPS 访问。 |
 | `SFSS_YARA_RULES` | 必填 | 经审查的 YARA 规则文件路径；prepare 将其纳入生成配置和指纹。 |
-| `SFSS_ADMIN_SOURCE_CIDRS` | 必填 | 允许访问管理入口的来源 CIDR，逗号分隔；不得使用全网段 `/0`。Nginx 和核心均执行来源限制。 |
+| `SFSS_ADMIN_SOURCE_CIDRS` | 必填 | 允许访问管理入口的来源 CIDR，逗号分隔；不得使用全网段 `/0`。Nginx 和核心均执行来源限制。只在部署时作为初始值记入数据库，此后以数据库记录为准，修改用 `stack.sh set-access-policy`。 |
+| `LANDING_GREEN_CIDRS` / `LANDING_RED_CIDRS` | 必填 | 统一入口导向绿区、红区门户的来源网段；两者不得重叠。同样只在部署时作为初始值记入数据库，修改用 `stack.sh set-access-policy`（两项一起改）。 |
 | `BIND_ADDRESS` | 可选；`127.0.0.1` | 门户与统一入口发布到的单个宿主机 IPv4 地址。 |
 | `GREEN_PORT` `RED_PORT` `ADMIN_PORT` | 可选；`8443` `8444` `8445` | 宿主机 HTTPS 端口，443 或 1024–65535，三个必须互不相同。 |
 | `LANDING_PORT` | 启用统一入口时可选；`8446` | 统一入口的宿主机 HTTPS 端口，443 或 1024–65535，且不同于三个门户端口。生产用 443，用户只需记住入口域名。 |

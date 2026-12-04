@@ -51,6 +51,47 @@ def text(*args):
     return COMMON.openssl(*args).stdout.decode()
 
 
+def undefined_names(path):
+    """列出脚本里“被引用但在作用域链上没有定义”的名字（模块、外层函数、内建）。
+
+    部署脚本与冒烟脚本不会被测试导入执行，NameError 只会在部署或冒烟跑到那一步时才暴露
+    （冒烟编排就曾因一个未定义的名字在第一步起不来）。这里按 symtable 的作用域信息做静态检查。
+    """
+    import builtins
+    import symtable
+    implicit = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__builtins__",
+                                     "__spec__", "__loader__", "__class__"}
+    root = symtable.symtable(Path(path).read_text(encoding="utf-8"), str(path), "exec")
+    visible = {symbol.get_name() for symbol in root.get_symbols()
+               if symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace()} | implicit
+    found = []
+
+    def walk(scope, names):
+        if scope.get_type() == "function" and not scope.get_name().startswith("__annotate__"):
+            for symbol in scope.get_symbols():
+                if symbol.is_referenced() and not (symbol.is_assigned() or symbol.is_imported() or symbol.is_parameter()) \
+                        and symbol.get_name() not in names:
+                    found.append(f"{Path(path).name}: in {scope.get_name()}: {symbol.get_name()}")
+        inner = names | ({symbol.get_name() for symbol in scope.get_symbols()
+                          if symbol.is_assigned() or symbol.is_imported() or symbol.is_parameter()}
+                         if scope.get_type() == "function" else set())
+        for child in scope.get_children():
+            walk(child, inner)
+
+    walk(root, visible)
+    return found
+
+
+class ScriptStaticChecks(unittest.TestCase):
+    def test_deployment_and_smoke_scripts_define_every_name_they_use(self):
+        """部署脚本与冒烟脚本不会被测试导入执行：未定义的名字只在部署或冒烟跑到那一步时才暴露。"""
+        patterns = ("deploy/docker-production-inbound/*.py", "deploy/docker-production-inbound/smoke-test/*.py",
+                    "deploy/keycloak-standalone/*.py", "deploy/docker-unified/*.py", "deploy/*.py")
+        files = sorted({path for pattern in patterns for path in ROOT.glob(pattern)})
+        self.assertGreaterEqual(len(files), 10)
+        self.assertEqual([], [problem for path in files for problem in undefined_names(path)])
+
+
 class StandInCA:
     """A local CA hierarchy standing in for the enterprise CA."""
 
@@ -518,6 +559,50 @@ class StackTests(unittest.TestCase):
             with self.assertRaisesRegex(COMMON.DeployError, "single account name"):
                 stack.revoke_local_password("wang wei")
         self.assertEqual([("revoke-local-password", ("--username", "wangwei1")), ("up", ())], calls)
+
+    def test_access_policy_is_shown_from_the_database_and_changed_only_by_root_with_a_reseal(self):
+        """网络访问白名单只能在主机上以 root 修改：停服 → 写入数据库并重新渲染 → 重新封存指纹 → 启动。"""
+        stack = stack_fixture(self.root)
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"], "updated_at": 0, "updated_by": "system",
+                   "landing_green_cidrs": ["10.10.0.0/16"], "landing_red_cidrs": ["10.20.0.0/16"]}
+        calls = []
+        def manage(command, *args, **kwargs):
+            calls.append((command, args))
+            return current if command == "show-access-policy" else {"status": "updated"}
+        with patch.object(STACK.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(COMMON.DeployError, "run as root"):
+                stack.set_access_policy("10.20.10.0/24,10.13.13.156/32", None, None, True)
+        self.assertEqual([], calls)
+        with patch.object(STACK.os, "geteuid", return_value=0), patch.object(STACK.Stack, "stop"), \
+             patch.object(STACK.Stack, "wait_healthy"), patch.object(STACK.Stack, "manage", side_effect=manage):
+            stack.set_access_policy("10.20.10.0/24,10.13.13.156/32", None, None, True)
+            self.assertEqual([("show-access-policy", ()),
+                              ("set-access-policy", ("--management-cidrs", "10.20.10.0/24,10.13.13.156/32")),
+                              ("fingerprint", ()), ("up", ())], calls)
+            calls.clear()
+            stack.set_access_policy("10.20.10.0/24", None, None, True)          # 没有变化：不重启
+            self.assertEqual([("show-access-policy", ())], calls)
+            calls.clear()
+            with self.assertRaisesRegex(COMMON.DeployError, "refusing to change"):   # 非交互且没有 --yes
+                stack.set_access_policy("10.9.0.0/16", None, None, False)
+            with self.assertRaisesRegex(COMMON.DeployError, "together"):
+                stack.set_access_policy(None, "10.1.0.0/16", None, True)
+            with self.assertRaisesRegex(COMMON.DeployError, "nothing to change"):
+                stack.set_access_policy(None, None, None, True)
+            self.assertEqual([("show-access-policy", ())], calls)              # 被拒绝的修改既不写入也不重启
+            calls.clear()
+            stack.access_policy()
+        self.assertEqual([("show-access-policy", ())], calls)
+
+    def test_access_policy_cli_options(self):
+        with patch.object(STACK, "Stack") as factory:
+            self.assertEqual(0, STACK.main(["--env", "answers", "access-policy"]))
+            factory.return_value.access_policy.assert_called_once_with()
+            self.assertEqual(0, STACK.main(["--env", "answers", "set-access-policy", "--management-cidrs", "10.0.0.0/8", "--yes"]))
+            factory.return_value.set_access_policy.assert_called_once_with("10.0.0.0/8", None, None, True)
+            self.assertEqual(0, STACK.main(["--env", "answers", "set-access-policy", "--landing-green-cidrs", "10.1.0.0/16",
+                                            "--landing-red-cidrs", "10.2.0.0/16"]))
+            factory.return_value.set_access_policy.assert_called_with(None, "10.1.0.0/16", "10.2.0.0/16", False)
 
     def test_gateways_serve_brand_assets_and_the_theme_script_as_static_files(self):
         """登录页引用 /assets/*.png 与 /theme-init.js。网关白名单不放行时，请求在网关就被 404，logo 显示不出来。"""

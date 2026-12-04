@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -272,18 +273,124 @@ class ProductionDeploymentTests(unittest.TestCase):
                 deployment.prepare()
 
     def test_initialize_creates_s3_buckets_before_the_first_fingerprint(self):
+        self.sso_answers()                                   # initialize 需要完整的对接设置与管理来源网段
         deployment, unused = self.locked_deployment()
+        recorded = {"status": "initialized", "recorded": True}
         for backend, expected in (("s3", True), ("local", False)):
             with self.subTest(backend=backend), patch.dict(deployment.values, {"SFSS_STORAGE_BACKEND": backend}), \
                  patch.object(deployment, "lock", return_value=unused), patch.object(deployment, "offline"), \
-                 patch.object(deployment, "admin", return_value={"status": "initialized"}) as admin, \
+                 patch.object(deployment, "admin", return_value=recorded) as admin, \
                  patch.object(deployment, "create_s3_buckets") as buckets, \
                  patch.object(deployment, "fingerprint", return_value={"sha256": "f" * 64}) as fingerprint:
                 result = deployment.operate("initialize")
             self.assertEqual(expected, buckets.called)
-            self.assertEqual(("initialize", "--data-dir", "/srv/sfss-inbound"), admin.call_args.args)
+            calls = [call.args for call in admin.call_args_list]
+            self.assertEqual(("initialize", "--data-dir", "/srv/sfss-inbound"), calls[0])
+            # 全新部署把应答文件里的来源网段记入数据库（--initial 只在没有记录时写入），且在封存指纹之前完成
+            self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--initial",
+                              "--management-cidrs", "10.20.10.0/24", "--landing-green-cidrs", "", "--landing-red-cidrs", ""), calls[1])
+            self.assertEqual(2, len(calls))
             fingerprint.assert_called_once()
-            self.assertEqual("f" * 64, result["fingerprint"]["sha256"])
+            self.assertEqual(("f" * 64, True), (result["fingerprint"]["sha256"], result["access_policy"]["recorded"]))
+
+    def access_policy_fixture(self):
+        """一份已按应答文件渲染过配置的部署；数据库标记由各用例按需要创建（全新部署时还没有数据库）。"""
+        deployment, lock, fake, base, tls = self.prepare_fixture()
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            deployment.render(lock)
+        return deployment, lock, fake
+
+    @staticmethod
+    def initialized(deployment):
+        (deployment.state / "data").mkdir(parents=True)
+        (deployment.state / "data" / "sfss.db").write_text("")
+
+    @staticmethod
+    def core_values(deployment):
+        return dict(line.split("=", 1) for line in (deployment.config / "core.env").read_text().splitlines())
+
+    def test_render_takes_the_access_policy_from_the_database_once_recorded(self):
+        """渲染以数据库记录为准：应答文件里的来源网段只是全新部署的初始值；还没有数据库时（全新部署）仍用应答文件。"""
+        deployment, lock, fake = self.access_policy_fixture()
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"],
+                   "landing_green_cidrs": ["10.10.0.0/16"], "landing_red_cidrs": ["10.20.0.0/16"]}
+        deployment.values.update({"LANDING_DOMAIN": "entry.test.internal", "LANDING_PORT": "8446",
+                                  "LANDING_GREEN_URL": "https://green.test.internal:8443/green",
+                                  "LANDING_RED_URL": "https://red.test.internal:8444/red",
+                                  "LANDING_ADMIN_URL": "https://admin.test.internal:8445/admin",
+                                  "LANDING_GREEN_CIDRS": "10.10.0.0/16", "LANDING_RED_CIDRS": "10.20.0.0/16"})
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake), \
+             patch.object(deployment, "admin", return_value=current) as admin:
+            deployment.render(lock)                            # 全新部署阶段还没有数据库：不会去读记录
+            admin.assert_not_called()
+            self.assertEqual("10.20.10.0/24", self.core_values(deployment)["SFSS_ADMIN_SOURCE_CIDRS"])
+            self.assertIn("10.10.0.0/16 green;", (deployment.config / "landing.conf").read_text())
+            self.initialized(deployment)
+            recorded = {**current, "management_source_cidrs": ["10.11.70.0/24", "10.13.13.156/32"],
+                        "landing_green_cidrs": ["10.11.14.0/24"], "landing_red_cidrs": ["10.13.24.0/24"]}
+            admin.return_value = recorded
+            deployment.render(lock)
+        self.assertEqual([("show-access-policy", "--data-dir", "/srv/sfss-inbound")], [call.args for call in admin.call_args_list])
+        self.assertEqual("10.11.70.0/24,10.13.13.156/32", self.core_values(deployment)["SFSS_ADMIN_SOURCE_CIDRS"])
+        gateway = (deployment.config / "admin.conf").read_text()
+        self.assertIn("allow 10.11.70.0/24;", gateway)
+        self.assertIn("allow 10.13.13.156/32;", gateway)
+        self.assertNotIn("allow 10.20.10.0/24;", gateway)
+        landing = (deployment.config / "landing.conf").read_text()
+        self.assertIn("10.11.14.0/24 green;", landing)
+        self.assertIn("10.13.24.0/24 red;", landing)
+        self.assertIn("10.11.70.0/24 1;", landing)
+        self.assertNotIn("10.10.0.0/16", landing)
+
+    def test_set_access_policy_validates_before_writing_then_re_renders(self):
+        deployment, lock, fake = self.access_policy_fixture()
+        self.initialized(deployment)
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"], "landing_green_cidrs": [], "landing_red_cidrs": []}
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(deployment, "admin", return_value=current) as admin:
+            for arguments, message in ((dict(management="0.0.0.0/0"), "all IPv4 or IPv6"),
+                                       (dict(management="10.20.10.300"), "invalid network"),
+                                       (dict(landing_green="10.1.0.0/16"), "together"),
+                                       (dict(), "nothing to change")):
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, message):
+                    deployment.set_access_policy(**arguments)
+            admin.assert_not_called()                          # 命令行上的值不合法：不碰数据库
+            admin.return_value = {**current, "recorded": False}
+            with self.assertRaisesRegex(ValueError, "deploy first"):
+                deployment.set_access_policy(management="10.9.0.0/16")
+        changed = {**current, "management_source_cidrs": ["10.11.70.0/24", "10.13.13.156/32"]}
+        replies = iter([current, {"status": "updated", "access_policy": changed}, changed])
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", side_effect=fake), \
+             patch.object(deployment, "admin", side_effect=lambda *args: next(replies)) as admin:
+            result = deployment.set_access_policy(management="10.11.70.0/24, 10.13.13.156/32")
+        calls = [call.args for call in admin.call_args_list]
+        self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--management-cidrs", "10.11.70.0/24,10.13.13.156/32"), calls[1])
+        # 重新渲染时读取数据库记录：核心配置与网关白名单随之更新，与记录保持一致
+        self.assertEqual("10.11.70.0/24,10.13.13.156/32", self.core_values(deployment)["SFSS_ADMIN_SOURCE_CIDRS"])
+        self.assertIn("allow 10.13.13.156/32;", (deployment.config / "admin.conf").read_text())
+        self.assertEqual({key: current[key] for key in ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")}, result["before"])
+        self.assertTrue((Path(result["snapshot"]) / "config" / "core.env").is_file())
+
+    def test_set_access_policy_rolls_back_when_re_rendering_fails(self):
+        deployment, lock, fake = self.access_policy_fixture()
+        self.initialized(deployment)
+        original = (deployment.config / "core.env").read_text()
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"], "landing_green_cidrs": [], "landing_red_cidrs": []}
+        calls = []
+        def admin(*args):
+            calls.append(args)
+            if args[0] == "show-access-policy" and sum(1 for call in calls if call[0] == "show-access-policy") == 2:
+                raise subprocess.CalledProcessError(125, "docker compose run")      # 重新渲染时读不到记录
+            return current if args[0] == "show-access-policy" else {"status": "updated"}
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", side_effect=fake), patch.object(deployment, "admin", side_effect=admin):
+            with self.assertRaisesRegex(ValueError, "rolled back \\(database record and rendered configuration restored\\)"):
+                deployment.set_access_policy(management="10.9.0.0/16")
+        # 数据库记录恢复原值，配置目录恢复快照：不会留下“数据库是新值、网关是旧值”的半成品
+        self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--management-cidrs", "10.20.10.0/24",
+                          "--landing-green-cidrs", "", "--landing-red-cidrs", ""), calls[3])
+        self.assertEqual(original, (deployment.config / "core.env").read_text())
 
     def reviewed_compose(self, deployment, lock):
         """一份恰好符合评审基线的 compose config 输出。"""
