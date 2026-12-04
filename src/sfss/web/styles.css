@@ -339,6 +339,8 @@ tbody tr:hover { background: var(--tbl-hover) }
   padding: 11px; font-family: ui-monospace, "Fira Code", Consolas, monospace; font-size: 13px;
   background: var(--xt-surface); color: var(--xt-text); resize: vertical }
 .network-fields textarea:focus { outline: none; border-color: var(--xt-accent-strong) }
+/* 只启用一个方向时（入站部署隐藏红区外发范围），剩下的一栏占满整行；不支持 :has 的浏览器退回两栏 */
+.network-fields:has(> [hidden]) { grid-template-columns: 1fr }
 .admin-section { margin-top: 0 }
 
 /* ---------- 指标 / 状态 ---------- */

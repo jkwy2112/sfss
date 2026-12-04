@@ -162,8 +162,9 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.equal(closed.length, 0, 'drawer stays open after a rejected save');
 
   // 结构守卫：抽屉不带 hidden（带 hidden 时叠着遮罩却永远不显示）；白名单区块含“添加”按钮整体包在 panel 内
+  // （“添加通道规则”抽屉已随通道策略页改为只读而移除，现在是 6 个。）
   const drawers=[...html.matchAll(/<[a-z]+[^>]*class="xt-drawer"[^>]*>/g)].map(m=>m[0]);
-  assert.ok(drawers.length>=7);
+  assert.ok(drawers.length>=6);
   drawers.forEach(tag=>assert.doesNotMatch(tag, /\bhidden\b/, 'drawer must not carry the hidden attribute'));
   assert.match(drawers.find(tag=>tag.includes('id="content-type-form"')), /^<aside /);
   // 白名单区块必须在「传输配置」section 内且默认 hidden。它曾被插在 section 之外：
@@ -245,3 +246,111 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.match(code, /user\.local_account===1\|\|user\.local_account===true/, 'the emergency administrator is recognised from the integer flag');
   console.log('Login and account UI: SSO-first sign-in, hidden password form, no development credentials, no console password management in SSO deployments OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+// ---- 上传来源白名单（「传输配置」）----
+// app.js 一直保留着白名单的读取与保存代码，而表单在 2026-11 的导航改版里被从页面里删掉：
+// 结果没有任何页面能设置允许上传的网段（默认只允许本机，所有人都上传不了），手册却写着在「传输配置」里设置。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const sectionStart=html.indexOf('<section id="page-system-config"'), sectionEnd=html.indexOf('</section>', sectionStart);
+  const formStart=html.indexOf('<form id="network-policy-form"');
+  assert.ok(sectionStart>0 && formStart>sectionStart && formStart<sectionEnd,
+    'the upload source allowlist form must live inside 传输配置 (#page-system-config)');
+  const form=html.slice(formStart, html.indexOf('</form>', formStart));
+  assert.match(form, /<textarea id="inbound-cidrs"/, 'green upload sources');
+  assert.match(form, /<label data-outbound-only>红区[^<]*<textarea id="outbound-cidrs"/,
+    'the outbound sources are hidden in deployments without outbound');
+  assert.match(form, /type="submit">保存来源白名单<\/button>/);
+  // 读取：传输配置加载时回填；保存：走 /v1/admin/network-policy（落库 network_policy，不计入配置指纹）。
+  assert.match(code, /api\("\/v1\/admin\/network-policy"\);\$\("#inbound-cidrs"\)\.value=networkPolicy\.inbound_upload_cidrs\.join\("\\n"\);\$\("#outbound-cidrs"\)\.value=networkPolicy\.outbound_upload_cidrs\.join\("\\n"\)/);
+  assert.match(code, /\$\("#network-policy-form"\)\?\.addEventListener\("submit",async event=>\{event\.preventDefault\(\);try\{await api\("\/v1\/admin\/network-policy",\{method:"PUT",json:\{inbound_upload_cidrs:cidrLines\("#inbound-cidrs"\),outbound_upload_cidrs:cidrLines\("#outbound-cidrs"\)\}\}\)/);
+  assert.match(code, /function cidrLines\(selector\)\{return \$\(selector\)\.value\.split\(\/\[\\n,\]\/\)/);
+  console.log('Upload source allowlist: form lives in 传输配置, loads from and saves to /v1/admin/network-policy OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
+// ---- 通道策略页：生效策略表 + 外发通道规则表单 + 只读的登记表 ----
+// 这一页的三块容器（#policy-rules-rows、#outbound-policy-form、以及更早的来源白名单表单）都曾在导航改版里被删而脚本还在。
+// 生效策略表按行为断言：读取实际配置，不写死“ClamAV + YARA”，尚未配置的白名单要点明。
+// channel_policies 在 v1 不参与传输判定：登记表只读，不提供“添加规则”（原先的下拉框只列手工添加的区域，
+// 旧提交脚本还引用了不存在的元素，本身也不可用）。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const sectionStart=html.indexOf('<section id="page-policy-mgmt"');
+  assert.ok(sectionStart>0);
+  const section=html.slice(sectionStart, html.indexOf('</section>', sectionStart));
+  assert.match(section, /<tbody id="policy-rules-rows">/, 'the effective policy table is back on the page');
+  assert.match(section, /<form id="outbound-policy-form"[^>]*data-outbound-only>/, 'the outbound rule form is back and hidden without outbound');
+  for(const id of ['outbound-enabled','outbound-provider','outbound-approval-hours','outbound-download-hours']) assert.ok(section.includes(`id="${id}"`), `#${id}`);
+  assert.equal((section.match(/class="outbound-class"/g)||[]).length, 3);
+  assert.match(section, /登记的通道规则不参与传输判定/);
+  assert.doesNotMatch(section, /添加规则|未匹配默认拒绝|<th>操作<\/th>/, 'the page must not offer rules that are never enforced');
+  assert.doesNotMatch(html, /id="policy-form"|id="policy-add-btn"|id="policy-save"/, 'the rule drawer left together with its entry points');
+  assert.match(code, /renderPolicyRules\(outboundPolicy,networkPolicy,config\)/);
+  const renderer=code.slice(code.indexOf('function renderPolicyRules('), code.indexOf('function zoneCell('));
+  assert.doesNotMatch(renderer, /类型识别 → ClamAV \+ YARA|扫描放行后长期有效/, 'the effective table must read the real configuration');
+  assert.match(code, /\$\("#outbound-policy-form"\)\?\.addEventListener\("submit"/);
+  assert.match(code, /async function loadPolicyMgmt\(\)\{[\s\S]{0,260}?const data=await api\("\/v1\/admin\/channel-policies"\);/);
+  assert.doesNotMatch(code, /policy-add-btn|policy-save|policy-source|"policy-form"|editing\.policy/);
+
+  const makeEl = () => ({hidden:false, value:'', textContent:'', className:'', children:[],
+    replaceChildren(){this.children=[];}, append(...items){this.children.push(...items);}});
+  const els = new Map(); const get = id => { if(!els.has(id)) els.set(id, makeEl()); return els.get(id); };
+  let reply={policies:[]}, outboundOn=false;
+  const ctx = {$:get, document:{createElement:()=>makeEl()}, api:async()=>reply, inboundAvailable:()=>true,
+    outboundAvailable:()=>outboundOn, zoneNames:{green:'绿区', red:'红区'}, toast:()=>{}, emptyRow:(span,text)=>({span,text})};
+  const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
+  vm.createContext(ctx);
+  vm.runInContext(['function cell(', 'function zoneCell('].map(line).join('\n') + '\n' +
+    code.slice(code.indexOf('function renderPolicyRules('), code.indexOf('function zoneCell(')) + '\n' +
+    code.slice(code.indexOf('async function loadPolicyMgmt(){'), code.indexOf('async function loadWecomMgmt(){')), ctx);
+  const cellsOf = (selector,row=0) => get(selector).children[row].children.map(td=>td.textContent);
+  ctx.renderPolicyRules(null, {inbound_upload_cidrs:['127.0.0.1/32','::1/128']}, {scanners:'clamav',retention_hours:72});
+  let texts=cellsOf('#policy-rules-rows');
+  assert.equal(texts.length, 10);
+  assert.equal(texts[4], '类型识别 → ClamAV → 放行/隔离', 'scanners come from the configuration, not a fixed label');
+  assert.equal(texts[7], '上传后 72 小时');
+  assert.match(texts[8], /尚未配置/, 'the loopback-only default is spelled out as "not configured yet"');
+  assert.equal(texts[9], '放行');
+  ctx.renderPolicyRules(null, {inbound_upload_cidrs:['10.11.14.0/24','10.13.14.0/24']}, {scanners:'clamav,yara',retention_hours:168});
+  texts=cellsOf('#policy-rules-rows');
+  assert.equal(texts[4], '类型识别 → ClamAV + YARA → 放行/隔离');
+  assert.equal(texts[8], '10.11.14.0/24, 10.13.14.0/24');
+  assert.equal(get('#policy-rules-rows').children.length, 1, 'no outbound row in a deployment without outbound');
+  ctx.renderPolicyRules(null, null, {scanners:'clamav',retention_hours:72});
+  assert.equal(cellsOf('#policy-rules-rows')[8], '仅平台管理员可见', 'no false "reject all" when the allowlist cannot be read');
+  outboundOn=true;
+  ctx.renderPolicyRules({allowed_classifications:['GENERAL'],approval_provider:'local',approval_timeout_hours:24,download_ttl_hours:72,enabled:true},
+    {inbound_upload_cidrs:['10.11.14.0/24'],outbound_upload_cidrs:['10.13.24.0/24']}, {scanners:'clamav',retention_hours:72});
+  assert.equal(get('#policy-rules-rows').children.length, 2);
+  assert.deepEqual(cellsOf('#policy-rules-rows',1).slice(5,9), ['本地审批','24 小时','72 小时','10.13.24.0/24']);
+  await ctx.loadPolicyMgmt();
+  assert.equal(get('#policy-mgmt-rows').children[0].span, 9, 'empty registry explains itself across all columns');
+  reply={policies:[{id:1,source_zone:'green',destination_zone:'red',action:'allow',required_scanners:['clamav'],approval_required:false,
+    approval_provider:'local',ttl_seconds:86400,source_cidrs:['0.0.0.0/0'],enabled:1}]};
+  await ctx.loadPolicyMgmt();
+  assert.equal(cellsOf('#policy-mgmt-rows').length, 9, 'registered rules are listed read-only, without an action column');
+
+  // 区域总览不再把“通道策略”页的登记规则说成跨区传输的前提。
+  const overview=html.slice(html.indexOf('<section id="page-zones"'), html.indexOf('</section>', html.indexOf('<section id="page-zones"')));
+  assert.doesNotMatch(overview, /命中的通道策略|显式配置放行策略后才可传输/);
+  console.log('Channel policy page: effective table reads real configuration, outbound form restored, registry read-only OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
+// ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----
+// 2026-11 的导航改版删掉了三块表单/容器而脚本还在（上传来源白名单、外发通道规则、生效策略表），
+// Python 测试全绿，到浏览器里才发现没有任何页面能设置允许上传的网段。这里按 id 全量比对，同类问题直接报错。
+// 允许名单只收“脚本自带空值保护、页面可以没有”的元素，新增条目请在后面写明原因。
+(() => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const defined=new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]));
+  const referenced=new Set([...code.matchAll(/\$\("#([A-Za-z0-9_-]+)"\)/g)].map(m=>m[1]));
+  for(const m of code.matchAll(/getElementById\("([^"]+)"\)/g)) referenced.add(m[1]);
+  const optional=new Map([
+    ['pending-approvals-badge', '待审批徽标：脚本先判断元素存在再更新'],
+    ['service-identity-form', '遗留：服务身份改由「用户管理」抽屉创建，处理器用 ?. 绑定，没有对应表单'],
+    ['service-identity-user', '同上'],
+  ]);
+  const missing=[...referenced].filter(id=>!defined.has(id)).sort();
+  assert.deepEqual(missing, [...optional.keys()].sort(), 'app.js looks up elements that index.html does not define');
+  console.log('Structure guard: every element the script looks up exists in the page OK');
+})();

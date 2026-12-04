@@ -873,6 +873,31 @@ class HttpTest(unittest.TestCase):
             "Authorization":f"Bearer {token}","Content-Type":"application/json","Content-Length":str(len(body))})
         self.assertEqual(400, status)
 
+    def test_upload_source_allowlist_saved_from_the_console_is_kept_in_the_database(self):
+        """「传输配置」里的上传来源白名单经接口保存后落库：换一个连接重新打开数据库仍在，并立即决定谁能上传。"""
+        token = self.admin_token()
+        body = json.dumps({"inbound_upload_cidrs": ["10.11.14.0/24", "10.13.14.0/24", "10.11.13.57"],
+                           "outbound_upload_cidrs": ["127.0.0.1/32"]}).encode()
+        status, _, payload = self.request("PUT", "/v1/admin/network-policy", body, {
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        })
+        self.assertEqual(200, status)
+        saved = json.loads(payload)["inbound_upload_cidrs"]
+        self.assertEqual(["10.11.14.0/24", "10.13.14.0/24", "10.11.13.57/32"], saved)
+        reopened = Store(self.service.store.path, read_only=True)        # 相当于服务重启后重新打开数据库
+        stored = reopened.one("SELECT inbound_upload_cidrs, updated_by FROM network_policy WHERE id=1")
+        self.assertEqual(saved, json.loads(stored["inbound_upload_cidrs"]))
+        self.assertEqual("admin", stored["updated_by"])
+        for address in ("10.11.14.7", "10.13.14.9", "10.11.13.57"):
+            self.service.require_source_ip("inbound", address)
+        create = json.dumps({"direction": "inbound", "filename": "allowlist.txt", "total_size": 4}).encode()
+        headers = {"Authorization": "Bearer a", "X-SFSS-Zone": "green", "Content-Length": str(len(create))}
+        status, _, _ = self.request("POST", "/v1/uploads", create, headers, client_address="10.11.14.7")
+        self.assertEqual(201, status, "a listed source network may upload")
+        status, _, _ = self.request("POST", "/v1/uploads", create, headers, client_address="10.11.99.5")
+        self.assertEqual(403, status, "an unlisted source network is refused before any content is processed")
+
     def test_personal_space_lists_only_own_files_and_approver_sees_all(self):
         self.service.upload("mine.txt", io.BytesIO(b"mine"), 4, "alice")
         self.service.upload("theirs.txt", io.BytesIO(b"theirs"), 6, "reader")

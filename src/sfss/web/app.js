@@ -489,7 +489,7 @@ async function loadAdmin(){
     if(outboundOn) try{outboundPolicy=await api("/v1/admin/outbound-policy");$("#outbound-enabled").checked=Boolean(outboundPolicy.enabled);const localOption=$("#outbound-provider").querySelector('option[value="local"]');localOption.disabled=!outboundPolicy.local_approval_allowed;$("#outbound-provider").value=outboundPolicy.approval_provider;$("#outbound-approval-hours").value=outboundPolicy.approval_timeout_hours;$("#outbound-download-hours").value=outboundPolicy.download_ttl_hours;document.querySelectorAll(".outbound-class").forEach(input=>input.checked=outboundPolicy.allowed_classifications.includes(input.value));}catch{}
     let networkPolicy=null;
     try{networkPolicy=await api("/v1/admin/network-policy");$("#inbound-cidrs").value=networkPolicy.inbound_upload_cidrs.join("\n");$("#outbound-cidrs").value=networkPolicy.outbound_upload_cidrs.join("\n");}catch{}
-    renderPolicyRules(outboundPolicy,networkPolicy);
+    renderPolicyRules(outboundPolicy,networkPolicy,config);
     const summary=$("#state-summary");summary.replaceChildren();Object.entries(statusNames).forEach(([key,label])=>{const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`入站 · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});Object.entries(outboundStatusNames).forEach(([key,label])=>{const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`外发 · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
     const users=$("#admin-user-rows");users.replaceChildren();const roleLabels=roleMap;
 data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
@@ -549,18 +549,31 @@ data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
   }catch(err){toast(err.message);}
 }
 /* 通道规则表（防火墙策略表风格） */
-function renderPolicyRules(outboundPolicy,networkPolicy){
+function renderPolicyRules(outboundPolicy,networkPolicy,config){
   const rows=$("#policy-rules-rows"); if(!rows) return; rows.replaceChildren();
-  const cidr=(list)=>Array.isArray(list)&&list.length?list.join(", "):"未配置（拒绝全部来源）";
+  const cidr=(policy,key)=>{
+    if(!policy) return "仅平台管理员可见";
+    const list=policy[key];
+    if(!Array.isArray(list)||!list.length) return "未配置（拒绝全部来源）";
+    // 服务端没有记录时回落为只允许回环地址：显示成“尚未配置”，免得看起来像已经配好。
+    const loopback=["127.0.0.1/32","::1/128","127.0.0.1","::1"];
+    return list.every(value=>loopback.includes(value))?`尚未配置，目前只有服务器本机可以上传（${list.join(", ")}）`:list.join(", ");
+  };
+  // 检查动作与下载有效期读取「传输配置」里的实际设置（扫描器组合、保留时间），不写死。
+  const scannerLabels={clamav:"ClamAV",yara:"YARA",mock:"Mock"};
+  const scanners=String(config?.scanners||"").split(",").map(s=>s.trim()).filter(Boolean).map(s=>scannerLabels[s]||s).join(" + ")||"—";
+  const retention=config?.retention_hours;
   const inboundRow=(()=>{const tr=document.createElement("tr");
     const src=zoneCell("green");const dst=zoneCell("red");
-    tr.append(cell("1"),src,dst,cell("全部（内容类型必须可识别）"),cell("类型识别 → ClamAV + YARA → 放行/隔离"),cell("—"),cell("—"),cell("扫描放行后长期有效"),cell(cidr(networkPolicy?.inbound_upload_cidrs)),cell(inboundAvailable()?"放行":"关闭",inboundAvailable()?"status-enabled":"status-disabled"));
+    tr.append(cell("1"),src,dst,cell("全部（内容类型必须可识别）"),cell(`类型识别 → ${scanners} → 放行/隔离`),cell("—"),cell("—"),
+      cell(retention?`上传后 ${retention} 小时`:"—"),cell(cidr(networkPolicy,"inbound_upload_cidrs")),
+      cell(inboundAvailable()?"放行":"关闭",inboundAvailable()?"status-enabled":"status-disabled"));
     return tr;})();
   rows.append(inboundRow);
   if(outboundAvailable()&&outboundPolicy){
     const tr=document.createElement("tr");
     const src=zoneCell("red");const dst=zoneCell("green");
-    tr.append(cell("2"),src,dst,cell(outboundPolicy.allowed_classifications.join(", ")||"（空）"),cell("类型识别 → 扫描 → 分类 → 审批"),cell(outboundPolicy.approval_provider==="wecom"?"WeCom 企业微信":"本地审批"),cell(`${outboundPolicy.approval_timeout_hours} 小时`),cell(`${outboundPolicy.download_ttl_hours} 小时`),cell(cidr(networkPolicy?.outbound_upload_cidrs)),cell(outboundPolicy.enabled?"放行":"关闭",outboundPolicy.enabled?"status-enabled":"status-disabled"));
+    tr.append(cell("2"),src,dst,cell(outboundPolicy.allowed_classifications.join(", ")||"（空）"),cell("类型识别 → 扫描 → 分类 → 审批"),cell(outboundPolicy.approval_provider==="wecom"?"WeCom 企业微信":"本地审批"),cell(`${outboundPolicy.approval_timeout_hours} 小时`),cell(`${outboundPolicy.download_ttl_hours} 小时`),cell(cidr(networkPolicy,"outbound_upload_cidrs")),cell(outboundPolicy.enabled?"放行":"关闭",outboundPolicy.enabled?"status-enabled":"status-disabled"));
     rows.append(tr);
   }
 }
@@ -930,50 +943,18 @@ $("#zone-form")?.addEventListener("submit",async e=>{e.preventDefault();
     toast("区域已添加");closeDrawer("zone-form");await loadZoneMgmt();}catch(e){toast(e.message);}});
 
 async function loadPolicyMgmt(){
-  // 同时拉取区域列表填充下拉框
-  const [data,zonesData]=await Promise.all([api("/v1/admin/channel-policies"),api("/v1/admin/managed-zones")]);
-  const zoneIds=(zonesData.zones||[]).map(z=>z.id).sort();
-  for(const selectId of ["#policy-source","#policy-destination"]){
-    const sel=$(selectId); if(!sel)continue;
-    sel.replaceChildren();
-    zoneIds.forEach(zid=>{const o=document.createElement("option");o.value=zid;o.textContent=zid;sel.append(o);});
-  }const rows=$("#policy-mgmt-rows");rows.replaceChildren();
-  (data.policies||[]).forEach(p=>{const tr=document.createElement("tr");const del=document.createElement("td");
-    del.append(actionButton("编辑",()=>{
-      editing.policy=p.id;
-      $("#policy-source").value=p.source_zone;
-      $("#policy-destination").value=p.destination_zone;
-      $("#policy-action").value=p.action;
-      document.querySelectorAll(".policy-scanner").forEach(cb=>{
-        cb.checked=(p.required_scanners||[]).includes(cb.value);
-      });
-      $("#policy-provider").value=p.approval_provider;
-      $("#policy-approval-required").checked=Boolean(p.approval_required);
-      $("#policy-ttl").value=p.ttl_seconds;
-      $("#policy-cidrs").value=(p.source_cidrs||[]).join("\n");
-      $("#policy-priority").value=p.priority;
-      openDrawer("policy-form");
-    }));
-    del.append(actionButton(p.enabled?"禁用":"启用",async()=>{try{
-      await api(`/v1/admin/channel-policies/${p.id}`,{method:"PUT",json:{enabled:!p.enabled}});toast("已更新");await loadPolicyMgmt();}catch(e){toast(e.message);}}));
-    del.append(actionButton("删除",async()=>{if(!confirm(`删除规则 #${p.id}？`))return;
-      try{await api(`/v1/admin/channel-policies/${p.id}`,{method:"DELETE"});toast("已删除");await loadPolicyMgmt();}catch(e){toast(e.message);}},true));
+  // v1 的传输流程不读取通道规则（能否传输由区域能力、角色权限和上传来源白名单决定）：
+  // 本页只读展示已登记的规则，不提供添加、编辑、启停和删除。
+  const data=await api("/v1/admin/channel-policies");
+  const rows=$("#policy-mgmt-rows");rows.replaceChildren();
+  if(!(data.policies||[]).length){rows.append(emptyRow(9,"暂无登记的通道规则。当前版本不按通道规则放行或拦截文件，无需在此配置。"));return;}
+  (data.policies||[]).forEach(p=>{const tr=document.createElement("tr");
     tr.append(cell(String(p.id)),cell(p.source_zone),cell(p.destination_zone),
       cell(p.action,p.action==="allow"?"status-enabled":"status-disabled"),
       cell((p.required_scanners||[]).join(",")),cell(p.approval_required?p.approval_provider:"—"),
       cell(`${Math.floor(p.ttl_seconds/3600)}h`),cell((p.source_cidrs||[]).join(",")),
-      cell(p.enabled?"启用":"停用",p.enabled?"status-enabled":"status-disabled"),del);rows.append(tr);});
+      cell(p.enabled?"启用":"停用",p.enabled?"status-enabled":"status-disabled"));rows.append(tr);});
 }
-$("#policy-add-btn")?.addEventListener("click",()=>{resetEditing("policy");openDrawer("policy-form");});
-
-$("#policy-form")?.addEventListener("submit",async e=>{e.preventDefault();
-  try{await api("/v1/admin/channel-policies",{method:"POST",json:{
-    source_zone:$("#policy-source").value,destination_zone:$("#policy-destination").value,
-    action:$("#policy-action").value,required_scanners:$("#policy-scanners").value.split(",").map(s=>s.trim()),
-    approval_provider:$("#policy-provider").value,approval_required:$("#policy-approval-required").checked,
-    ttl_seconds:Number($("#policy-ttl").value),source_cidrs:$("#policy-cidrs").value.split(",").map(s=>s.trim()),
-    priority:Number($("#policy-priority").value)}});
-    toast("规则已添加");closeDrawer("policy-form");await loadPolicyMgmt();}catch(e){toast(e.message);}});
 
 async function loadWecomMgmt(){
   const data=await api("/v1/admin/wecom-workflows");const rows=$("#wecom-rows");rows.replaceChildren();
@@ -1151,32 +1132,6 @@ $("#zone-save")?.addEventListener("click",async()=>{
       toast("区域已添加，注册表已重建");
     }
     resetEditing("zone");closeDrawer("zone-form");await loadZoneMgmt();
-  }catch(e){toast(e.message);}
-});
-$("#policy-save")?.addEventListener("click",async()=>{
-  const src=$("#policy-source")?.value;
-  const dst=$("#policy-destination")?.value;
-  if(!src||!dst){toast("源区域和目的区域必填");return;}
-  if(src===dst){toast("源区域和目的区域不能相同");return;}
-  const scanners=[...document.querySelectorAll(".policy-scanner:checked")].map(i=>i.value);
-  if(!scanners.length){toast("至少选择一个扫描器");return;}
-  const cidrs=($("#policy-cidrs")?.value||"0.0.0.0/0").split(/[\n,]/).map(s=>s.trim()).filter(Boolean);
-  const body={source_zone:src,destination_zone:dst,action:$("#policy-action")?.value||"allow",
-    required_scanners:scanners,
-    approval_provider:$("#policy-provider")?.value||"local",
-    approval_required:$("#policy-approval-required")?.checked||false,
-    ttl_seconds:Number($("#policy-ttl")?.value||86400),
-    source_cidrs:cidrs,
-    priority:Number($("#policy-priority")?.value||0)};
-  try{
-    if(editing.policy){
-      await api(`/v1/admin/channel-policies/${editing.policy}`,{method:"PUT",json:body});
-      toast("规则已更新");
-    }else{
-      await api("/v1/admin/channel-policies",{method:"POST",json:body});
-      toast("规则已添加");
-    }
-    resetEditing("policy");closeDrawer("policy-form");await loadPolicyMgmt();
   }catch(e){toast(e.message);}
 });
 $("#wecom-save")?.addEventListener("click",async()=>{

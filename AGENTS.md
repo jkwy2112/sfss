@@ -44,6 +44,8 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - `users.global_admin/approver` 是兼容旧代码的缓存标志，角色更新时后端自动同步；前端以 `/v1/me` 的 `role_permissions` 为准。
 - 前端**不得硬编码**角色列表/角色说明/角色下拉选项——一律从 `/v1/admin/roles` 动态渲染（`rolesCache` / `syncRoleOptions`）。
 - 区域是数据不是代码：`SFSS_ZONES` 注册表（`id:kind:capability,...`），加区域 = 注册表条目 + 网关容器，零后端改动；非法 spec 启动即 fail-closed。
+- **`channel_policies` 表在 v1 只做登记与展示，传输判定不读取它**（「通道策略」页底部的登记表只读，没有“添加规则”）。真正决定一次传输入口与出口的是：区域 registry 的能力、角色能力（`roles.py`）、`network_policy` 的上传来源白名单、`outbound_policy` 和 `system_config`（扫描器组合、保留时间）；「通道策略」页的“当前生效的策略”表由这几项算出来（`renderPolicyRules`），标签不得写死。要让登记的通道规则生效，先设计判定点，不要只在页面上放开“添加规则”。
+- **上传来源白名单在 `network_policy` 表**（管理台「系统」→「传输配置」），不计入配置指纹、保存即生效；没有记录时只允许本机回环地址，任何客户端都上传不了。新部署验收前必须先在页面上填它。
 
 ## 前端（src/sfss/web/）
 
@@ -54,6 +56,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - **SSO 部署（`auth_backend=oidc`）的账号规则**：人员账号一律经企业 SSO 登录；登录框只留给持有本地口令的本机管理员 `admin`。`POST /v1/auth/login` 对没有本地口令的账号返回 403 `sso_required` 且不校验口令；网页不提供、后端也拒绝创建本地账号和设置口令，管理员不能在网页上被停用、降级或删除。**域用户不能成为平台管理员**：`SFSS_BOOTSTRAP_ADMINS` 留空（生产包的默认）时没有账号会被自动提升，网页上把域用户改成 `admin` 角色或勾选管理员标志也会被拒绝（`_may_hold_administrator_role`）；只有主机上用 `stack.sh admin-password` 创建的本地账号、或应答文件里明确列出的引导账号可以是管理员。`revoke-local-password` 撤销本地口令。
 - 登录页在 SSO 可用时默认只引导 SSO：账号口令框 `#local-login` 隐藏，且**只在管理台入口**经 `#sso-switch-local` 手动切换（绿区、红区不显示切换开关，管理员不在用户门户上输入口令）；后端对管理台入口之外的账号口令登录返回 403 `admin_entrance_only`。管理台按 `/v1/me` 的 `auth_backend` 决定是否显示口令相关操作。
 - **新增静态资源要同步放行网关白名单**：核心提供的文件还须写进 `deploy/nginx/*` 各网关模板的 location 正则，否则请求在网关就被 404（`theme-init.js`、`assets/*` 的 logo 曾因此显示不出来）。
+- **`app.js` 引用的元素必须在 `index.html` 里有对应标记**：2026-11 的导航改版删掉了三块表单/容器而脚本还在——上传来源白名单 `#network-policy-form`（`#inbound-cidrs` / `#outbound-cidrs`，在「传输配置」页内）、外发通道规则 `#outbound-policy-form` 和生效策略表 `#policy-rules-rows`（后两者在「通道策略」页内），结果没有任何页面能设置允许上传的网段。`tests/test_web_admin.js` 末尾的结构守卫按 id 全量比对脚本与页面，改导航或合并页面时保持它通过；新增可选元素要写进允许名单并注明原因。
 
 ## 部署模式与 V2
 

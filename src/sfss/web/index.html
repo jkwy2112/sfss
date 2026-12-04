@@ -223,30 +223,6 @@
           </div>
         </aside>
 
-        <!-- 抽屉：添加规则 -->
-        <aside id="policy-form" class="xt-drawer">
-          <div class="config-title"><div><h3>添加通道规则</h3></div></div>
-          <div class="config-fields">
-            <label>源区域<select id="policy-source" required></select></label>
-            <label>目的区域<select id="policy-destination" required></select></label>
-            <label>动作<select id="policy-action"><option value="allow">allow（放行）</option><option value="deny">deny（拒绝）</option></select></label>
-            <fieldset><legend>必选扫描器（至少选一个）</legend>
-              <label class="check-label"><input type="checkbox" class="policy-scanner" value="clamav" checked> ClamAV 病毒扫描</label>
-              <label class="check-label"><input type="checkbox" class="policy-scanner" value="yara"> YARA 规则</label>
-              <label class="check-label"><input type="checkbox" class="policy-scanner" value="mock"> Mock（开发）</label>
-            </fieldset>
-            <label>审批提供者<select id="policy-provider"><option value="local">local</option><option value="wecom">wecom</option></select></label>
-            <label>TTL（秒）<input id="policy-ttl" type="number" value="86400" min="60" max="31536000"></label>
-            <label>来源 CIDR（每行一个）<textarea id="policy-cidrs" rows="3" placeholder="0.0.0.0/0&#10;10.0.0.0/8"></textarea></label>
-            <label>优先级<input id="policy-priority" type="number" value="0" min="0" max="9999"></label>
-            <label class="check-label"><input type="checkbox" id="policy-approval-required"> 需要审批</label>
-          </div>
-          <div class="drawer-actions">
-            <button type="button" class="secondary xt-drawer-close">取消</button>
-            <button type="button" id="policy-save" class="primary">保存</button>
-          </div>
-        </aside>
-
         <!-- 抽屉：添加工作流 -->
         <aside id="wecom-form" class="xt-drawer">
           <div class="config-title"><div><h3>添加企微工作流</h3></div></div>
@@ -281,11 +257,28 @@
           </div>
         </aside>
 
-        <!-- 通道策略 -->
+        <!-- 通道策略：上半部分是“实际生效”的内容——外发通道规则表单（仅启用外发的部署显示，写入 outbound_policy 表）和
+             一张按实际配置生成的生效策略表（app.js 的 renderPolicyRules：读取上传来源白名单、扫描器组合、保留时间和外发规则）。
+             下半部分是 channel_policies 的登记表：v1 的传输流程不读取它，所以只读，也不提供“添加规则”。
+             /v1/admin/channel-policies 的增删改查保留在 zone_manager.py，供后续启用通道判定时复用。 -->
         <section id="page-policy-mgmt" class="page admin-page" hidden>
-          <div class="card info"><h3>防火墙规则风格</h3><p>源区域→目的区域、allow/deny、扫描器、审批、TTL、CIDR。未匹配默认拒绝。</p></div>
-          <div class="table-card card"><div class="table-heading"><h3>通道规则</h3><button class="secondary" type="button" id="policy-add-btn">添加规则</button></div>
-            <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>动作</th><th>扫描器</th><th>审批</th><th>TTL</th><th>CIDR</th><th>状态</th><th>操作</th></tr></thead><tbody id="policy-mgmt-rows"></tbody></table></div></div>
+          <form id="outbound-policy-form" class="card config-form" data-outbound-only><div class="config-title"><div><h3>外发通道规则 · 红⇒绿</h3><p>对所有用户生效。企业微信审批已预留；本地审批请选择 Local 本地审批。</p></div><button class="primary" type="submit">保存外发策略</button></div>
+            <div class="config-fields">
+              <label class="check-label"><input id="outbound-enabled" type="checkbox"> 启用外发通道</label>
+              <label>审批提供者<select id="outbound-provider"><option value="local">Local 本地审批</option><option value="wecom">WeCom 企业微信</option></select></label>
+              <label>审批超时（小时）<input id="outbound-approval-hours" type="number" min="1" max="720"></label>
+              <label>绿区下载有效期（小时）<input id="outbound-download-hours" type="number" min="1" max="8760"></label>
+              <label class="check-label"><input class="outbound-class" type="checkbox" value="GDS"> GDS</label>
+              <label class="check-label"><input class="outbound-class" type="checkbox" value="FPGA_BITFILE"> FPGA Bitfile</label>
+              <label class="check-label"><input class="outbound-class" type="checkbox" value="GENERAL"> General</label>
+            </div>
+          </form>
+          <div class="table-card card"><div class="table-heading"><h3>当前生效的策略</h3><span>按实际配置生成</span></div>
+            <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>允许分类</th><th>检查动作</th><th>审批提供者</th><th>审批超时</th><th>下载有效期</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="policy-rules-rows"></tbody></table></div>
+            <p class="table-note">来源 IP 范围在「传输配置」的“上传来源白名单”里修改；检查动作与保留时间在同一页的“安全、扫描与大文件传输策略”里修改；外发方向的各项在上面的表单里修改。</p></div>
+          <div class="card info"><h3>登记的通道规则不参与传输判定</h3><p>下表登记的 allow 或 deny 规则，当前版本的传输流程不读取：既不会放行也不会拦截任何文件，所以只读。文件能否跨区由上面的实际配置决定。</p></div>
+          <div class="table-card card"><div class="table-heading"><h3>已登记的通道规则</h3><span>仅供查阅</span></div>
+            <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>动作</th><th>扫描器</th><th>审批</th><th>TTL</th><th>CIDR</th><th>状态</th></tr></thead><tbody id="policy-mgmt-rows"></tbody></table></div></div>
           
         </section>
 
@@ -373,9 +366,9 @@
 
         <!-- 区域总览（仿防火墙接口页） -->
         <section id="page-zones" class="page" hidden>
-          <div class="card info"><h3>区域模型</h3><p>与防火墙的区域（zone）一致：每个隔离区是一个独立的信任边界，由绑定了专属网卡的网关容器接入；网关以 mTLS 证书向核心标识区域，浏览器自报的区域头一律不信任。区域之间默认不互通，只有下表命中的通道策略才允许文件跨区。</p></div>
+          <div class="card info"><h3>区域模型</h3><p>与防火墙的区域（zone）一致：每个隔离区是一个独立的信任边界，由绑定了专属网卡的网关容器接入；网关以 mTLS 证书向核心标识区域，浏览器自报的区域头一律不信任。区域之间默认不互通，只有下表列出且在本部署中已启用的通道才允许文件跨区；每个区域能上传还是能下载，由该区域的能力决定。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>区域（信任边界）</h3><span>类似防火墙的接口列表</span></div><div class="table-wrap"><table><thead><tr><th>区域</th><th>类型</th><th>接入网关证书身份</th><th>允许的操作</th><th>状态</th></tr></thead><tbody id="zone-rows"></tbody></table></div></div>
-          <div class="table-card card"><div class="table-heading"><h3>跨区通道矩阵</h3><span>类似防火墙策略表：默认拒绝，显式放行</span></div><div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>检查动作</th><th>审批</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="channel-rows"></tbody></table></div><p class="table-note">新增区域 = 新增一个网关容器与一条区域记录；新区域默认与所有既有区域隔离，只有在通道矩阵中显式配置放行策略后才可传输。</p></div>
+          <div class="table-card card"><div class="table-heading"><h3>跨区通道矩阵</h3><span>类似防火墙策略表：默认拒绝，显式放行</span></div><div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>检查动作</th><th>审批</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="channel-rows"></tbody></table></div><p class="table-note">新增区域 = 新增一个网关容器与一条区域记录（「区域管理」）；新区域只能做添加时勾选的能力，未勾选的操作一律不通。</p></div>
         </section>
 
         
@@ -433,6 +426,16 @@
         <section id="page-system-config" class="page admin-page" hidden>
           <form id="security-config-form" class="card config-form"><div class="config-title"><div><h3>安全、扫描与大文件传输策略</h3><p>开发模式保存后立即生效；生产修改会触发指纹漂移并关闭数据面，必须完成变更审批、生成新指纹、严格预检和重启。扫描失败或存储余量不足始终失败关闭。</p></div><button class="primary" type="submit">保存/暂存配置</button></div><div class="config-fields"><label>保留时间（小时）<input id="config-retention" type="number" min="1" max="8760" required></label><label>单文件上限（MB）<input id="config-upload" type="number" min="1" max="1048576" required></label><label>分片大小（MB）<input id="config-chunk" type="number" min="1" max="128" required></label><label>上传会话有效期（小时）<input id="config-upload-session" type="number" min="1" max="168" required></label><label>每用户并发上传会话<input id="config-active-uploads" type="number" min="1" max="100" required></label><label>每用户暂存预留上限（GB）<input id="config-staged-gb" type="number" min="1" max="1048576" required></label><label>磁盘安全余量（GB）<input id="config-min-free-gb" type="number" min="0" max="1048576" required></label><label>扫描器组合<select id="config-scanners" required><option value="clamav,yara">ClamAV + YARA</option><option value="clamav">ClamAV</option><option value="yara">YARA</option><option value="mock">Mock（开发测试）</option><option value="mock,yara">Mock + YARA（开发测试）</option><option value="mock,clamav">Mock + ClamAV（开发测试）</option><option value="mock,clamav,yara">Mock + ClamAV + YARA（开发测试）</option></select></label><label>ClamAV 单次扫描文件数上限<input id="config-clam-max-files" type="number" min="1" max="200000"><small id="config-clam-max-files-current">正在查询当前限制…</small></label><label>ClamAV 主机<input id="config-clam-host" placeholder="127.0.0.1"></label><label>ClamAV 端口<input id="config-clam-port" type="number" min="1" max="65535"></label><label>ClamAV 声明流上限（MB，只读）<input id="config-clam-stream" readonly></label><label>YARA 规则路径<input id="config-yara" placeholder="/absolute/path/rules.yar"></label></div></form>
           <p id="security-config-status" role="status" aria-live="polite"></p>
+
+          <!-- 上传来源白名单：存在独立的策略表 network_policy 里，保存后立即生效，不计入配置指纹、不需要停机。
+               读取与保存在 app.js 的 loadAdmin() 和本表单的 submit 处理里；元素 id 不能改名。 -->
+          <form id="network-policy-form" class="card config-form">
+            <div class="config-title"><div><h3>上传来源白名单</h3><p>每行一个 IP 或 CIDR，按客户端的真实地址判断。只有列出的网段可以在对应区域的门户发起上传；保存后立即生效，不需要停机，也不改变上面那份配置的指纹。尚未配置时只允许服务器本机地址，普通客户端无法上传。</p></div><button class="primary" type="submit">保存来源白名单</button></div>
+            <div class="network-fields">
+              <label>绿区 · 允许上传的来源网段<textarea id="inbound-cidrs" rows="5" placeholder="10.10.0.0/16&#10;10.20.0.0/16" spellcheck="false" autocomplete="off"></textarea></label>
+              <label data-outbound-only>红区 · 允许外发提交的来源网段<textarea id="outbound-cidrs" rows="5" placeholder="10.30.0.0/16" spellcheck="false" autocomplete="off"></textarea></label>
+            </div>
+          </form>
 
             <!-- 内容类型白名单（仅平台管理员可见；默认 hidden，由 loadContentTypes 对平台管理员显示） -->
             <div id="content-type-panel" hidden>
