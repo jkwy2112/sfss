@@ -848,6 +848,12 @@ def make_handler(service: SFSSService, authenticator):
             """持有本地口令的账号，即能从登录框进入的本机应急管理员。"""
             return bool(service.store.one("SELECT 1 AS ok FROM local_accounts WHERE username=?", (username,)))
 
+        def _may_hold_administrator_role(self, username):
+            """SSO 部署里只有两类账号可以是平台管理员：主机上用 sfss-admin 创建的本地账号（持有本地口令），
+            以及 SFSS_BOOTSTRAP_ADMINS 明确列出的引导账号。其余经 SSO 登录的账号一律是普通用户。"""
+            return (self._is_emergency_administrator(username)
+                    or username in getattr(authenticator, "bootstrap_admins", set()))
+
         def _handle_user_delete(self, username):
             import json as _json
             actor = self.identity()
@@ -1605,6 +1611,9 @@ def make_handler(service: SFSSService, authenticator):
                         raise ServiceError(400, f"invalid role: {role}")
                     if on_host and self._is_emergency_administrator(username) and role != "admin":
                         raise ServiceError(403, "the emergency administrator is managed on the host with sfss-admin")
+                    if on_host and role == "admin" and not self._may_hold_administrator_role(username):
+                        raise ServiceError(403, "single sign-on accounts cannot be platform administrators; the administrator "
+                                                "is the local account set up on the host with sfss-admin init-admin")
                     service.store.transaction([(
                         "UPDATE users SET role=?, global_admin=?, approver=? WHERE username=?",
                         (role, 1 if role=="admin" else 0,
@@ -1626,6 +1635,9 @@ def make_handler(service: SFSSService, authenticator):
                 if on_host and self._is_emergency_administrator(username) and (
                         data.get("enabled") is False or data.get("global_admin") is False):
                     raise ServiceError(403, "the emergency administrator is managed on the host with sfss-admin")
+                if on_host and data.get("global_admin") is True and not self._may_hold_administrator_role(username):
+                    raise ServiceError(403, "single sign-on accounts cannot be platform administrators; the administrator "
+                                            "is the local account set up on the host with sfss-admin init-admin")
                 try:
                     authenticator.mutate_account(
                         username, password=(str(data["password"]) if "password" in data else None),

@@ -284,6 +284,24 @@ class SSORouteTest(unittest.TestCase):
         self.assertEqual(403, status)
         self.assertIsNone(self.store.one("SELECT username FROM local_accounts WHERE username='qa-alice'"))
 
+    def test_single_sign_on_accounts_can_never_become_platform_administrators(self):
+        """域用户不能成为平台管理员：改角色和勾选管理员标志两条路都被拒绝；只有主机上创建的本地账号可以。"""
+        status, payload = self._json_request("POST", "/v1/auth/login", {"username": "admin", "password": "admin123"})
+        token = payload["token"]
+        self.store.ensure_user("wangwei1")                              # 经 SSO 登录创建的普通账号
+        status, _ = self._json_request("PUT", "/v1/admin/users/wangwei1", {"role": "admin"}, token)
+        self.assertEqual(403, status)
+        status, _ = self._json_request("PUT", "/v1/admin/users/wangwei1", {"global_admin": True}, token)
+        self.assertEqual(403, status)
+        self.assertFalse(self.store.is_global_admin("wangwei1"))
+        status, _ = self._json_request("PUT", "/v1/admin/users/wangwei1", {"role": "auditor"}, token)
+        self.assertEqual(200, status)                                   # 非管理员的角色照常分配
+        self.auth.bootstrap_admins = {"qa-owner"}                       # 应答文件里明确列出的引导账号是唯一的例外
+        self.store.ensure_user("qa-owner")
+        status, _ = self._json_request("PUT", "/v1/admin/users/qa-owner", {"role": "admin"}, token)
+        self.assertEqual(200, status)
+        self.assertTrue(self.store.is_global_admin("qa-owner"))
+
 
 if __name__ == "__main__":
     unittest.main()

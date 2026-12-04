@@ -664,10 +664,15 @@ for name in ('server.pem','server-key.pem'):
         return {"status":"ok", "operation":f"lock-{prefix.lower()}", "image":lock[f"{prefix}_IMAGE"]}
 
     def render(self, lock):
-        required = ("SFSS_RELEASE_ID", "SFSS_BOOTSTRAP_ADMINS", "SFSS_ADMIN_SOURCE_CIDRS", "SFSS_YARA_RULES")
+        required = ("SFSS_RELEASE_ID", "SFSS_ADMIN_SOURCE_CIDRS", "SFSS_YARA_RULES")
         for name in required:
             if not self.values.get(name) or re.search(r"CHANGE-ME|REPLACE_WITH", self.values[name]):
                 raise ValueError(f"real deployment value is required: {name}")
+        # 引导管理员可以留空（推荐）：域用户不会自动成为平台管理员，管理员只有主机上用 admin-password 创建的本地 admin。
+        bootstrap = [value.strip() for value in self.values.get("SFSS_BOOTSTRAP_ADMINS", "").split(",") if value.strip()]
+        if any(re.search(r"CHANGE-ME|REPLACE_WITH", value) or
+               not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}", value) for value in bootstrap):
+            raise ValueError("SFSS_BOOTSTRAP_ADMINS must be empty or a comma-separated list of identity provider usernames")
         allowed_cidrs = [str(ipaddress.ip_network(value.strip())) for value in self.values["SFSS_ADMIN_SOURCE_CIDRS"].split(",")]
         if any(ipaddress.ip_network(value).prefixlen == 0 for value in allowed_cidrs):
             raise ValueError("management source allowlist must not include all IPv4 or IPv6 sources")
