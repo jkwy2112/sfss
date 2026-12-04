@@ -193,13 +193,13 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.match(html, /<strong>区域隔离 · 策略管控 · 安全审批 · 全程审计<\/strong>/);
   assert.match(html, /<div id="local-login" hidden>/, 'the password form is hidden until the user switches to it');
   assert.match(code, /response\.status===403 && path==="\/v1\/auth\/login"/);
-  assert.match(code, /data\.code==="sso_required"\?"请使用企业 SSO 登录":"用户名或密码错误"/);
+  assert.match(code, /\{sso_required:"请使用企业 SSO 登录", admin_entrance_only:"管理员请从管理台登录"\}\[data\.code\]/);
   assert.match(code, /if\(err\.ssoRequired\) showLocalLogin\(false\)/);
 
   const elements = new Map(), handlers = {}, ready = [];
   const login = {$:id => { if(!elements.has(id)) elements.set(id, {hidden:false, focus(){}, addEventListener(type, listener){ handlers[id] = listener; }});
                                return elements.get(id); },
-    state:{}, fetch:async () => ({status:200}), document:{addEventListener:(type, listener) => ready.push(listener)}};
+    state:{}, portal:"admin", fetch:async () => ({status:200}), document:{addEventListener:(type, listener) => ready.push(listener)}};
   vm.createContext(login);
   vm.runInContext(code.slice(code.indexOf('let ssoLoginAvailable='), code.indexOf('function showApp(){')), login);
   await ready[0]();
@@ -213,6 +213,13 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   login.showLocalLogin(false);                                       // 被提示改用 SSO 后回到默认引导
   assert.equal(elements.get('#local-login').hidden, true);
   assert.equal(elements.get('#sso-switch-local').hidden, false);
+  for(const zone of ['green', 'red']) {                               // 数据区门户不提供账号口令输入，也不显示切换开关
+    login.portal = zone; login.showLocalLogin(true);
+    assert.equal(elements.get('#local-login').hidden, true, zone);
+    assert.equal(elements.get('#sso-switch-local').hidden, true, zone);
+  }
+  login.portal = 'admin'; login.showLocalLogin(true);
+  assert.equal(elements.get('#local-login').hidden, false);
   login.fetch = async () => ({status:404});                          // 未启用 SSO 的部署：登录框直接可用
   await ready[0]();
   assert.equal(elements.get('#local-login').hidden, false);

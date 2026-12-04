@@ -52,7 +52,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 后端布尔字段以 SQLite 整数返回（0/1）。前端判断必须 `x === 1 || x === true`，写 `x !== false` 会把 `0` 当真——已经踩过一次（管理员看到文件传输导航）。
 - 用户/角色管理的表单是统一 slide-in 抽屉（`#user-form`、`#role-form`），列表行按钮 `openDrawer(id)` 打开；新增和编辑共用同一抽屉。
 - **SSO 部署（`auth_backend=oidc`）的账号规则**：人员账号一律经企业 SSO 登录；登录框只留给持有本地口令的本机管理员 `admin`。`POST /v1/auth/login` 对没有本地口令的账号返回 403 `sso_required` 且不校验口令；网页不提供、后端也拒绝创建本地账号和设置口令，管理员不能在网页上被停用、降级或删除。**域用户不能成为平台管理员**：`SFSS_BOOTSTRAP_ADMINS` 留空（生产包的默认）时没有账号会被自动提升，网页上把域用户改成 `admin` 角色或勾选管理员标志也会被拒绝（`_may_hold_administrator_role`）；只有主机上用 `stack.sh admin-password` 创建的本地账号、或应答文件里明确列出的引导账号可以是管理员。`revoke-local-password` 撤销本地口令。
-- 登录页在 SSO 可用时默认只引导 SSO：账号口令框 `#local-login` 隐藏，经 `#sso-switch-local` 手动切换；管理台按 `/v1/me` 的 `auth_backend` 决定是否显示口令相关操作。
+- 登录页在 SSO 可用时默认只引导 SSO：账号口令框 `#local-login` 隐藏，且**只在管理台入口**经 `#sso-switch-local` 手动切换（绿区、红区不显示切换开关，管理员不在用户门户上输入口令）；后端对管理台入口之外的账号口令登录返回 403 `admin_entrance_only`。管理台按 `/v1/me` 的 `auth_backend` 决定是否显示口令相关操作。
 - **新增静态资源要同步放行网关白名单**：核心提供的文件还须写进 `deploy/nginx/*` 各网关模板的 location 正则，否则请求在网关就被 404（`theme-init.js`、`assets/*` 的 logo 曾因此显示不出来）。
 
 ## 部署模式与 V2

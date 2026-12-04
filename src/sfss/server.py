@@ -980,12 +980,18 @@ def make_handler(service: SFSSService, authenticator):
                 data = self.read_json()
                 username = str(data.get("username", ""))
                 if not valid_username(username): raise AuthenticationError("invalid username or password")
-                if service.settings.auth_backend != "local" and not service.store.one(
-                        "SELECT 1 AS ok FROM local_accounts WHERE username=?", (username,)):
-                    # SSO 部署里，登录框只留给本机应急管理员（持有本地口令的账号）。其余账号一律经企业
-                    # SSO 登录：这里不校验任何口令、不计入失败次数，只提示改用 SSO。
-                    self.audit(username, "session.login", "denied", details={"sso_required": True})
-                    return self.respond(403, {"error": "sign in with the company SSO", "code": "sso_required"})
+                entrance = human_session_zone(self.headers)
+                if service.settings.auth_backend != "local":
+                    if not service.store.one("SELECT 1 AS ok FROM local_accounts WHERE username=?", (username,)):
+                        # SSO 部署里，登录框只留给本机管理员（持有本地口令的账号）。其余账号一律经企业
+                        # SSO 登录：这里不校验任何口令、不计入失败次数，只提示改用 SSO。
+                        self.audit(username, "session.login", "denied", details={"sso_required": True})
+                        return self.respond(403, {"error": "sign in with the company SSO", "code": "sso_required"})
+                    if entrance not in service.settings.zone_registry.management_ids:
+                        # 管理员只从管理台入口登录：绿区、红区门户不受理账号口令，管理员的口令不在用户门户上输入。
+                        self.audit(username, "session.login", "denied", details={"admin_entrance_only": True})
+                        return self.respond(403, {"error": "the administrator signs in at the management console",
+                                                  "code": "admin_entrance_only"})
                 login_key = (self.client_ip(), username)
                 now = int(time.time())
                 with failed_login_lock:

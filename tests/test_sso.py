@@ -221,13 +221,16 @@ class SSORouteTest(unittest.TestCase):
         handler.handle_method("GET")
         self.assertEqual(captured["status"], 400)
 
-    def _json_request(self, method, path, payload=None, token=None):
-        """以管理网关身份发起一次 JSON 请求，返回 (状态码, 解析后的 JSON 正文)。"""
+    def _json_request(self, method, path, payload=None, token=None, entrance="admin"):
+        """以指定网关身份（admin / green / red）发起一次 JSON 请求，返回 (状态码, 解析后的 JSON 正文)。"""
         handler, captured = self._handler()                 # 来源 127.0.0.1：在管理面允许的来源网段内
         body = json.dumps(payload).encode() if payload is not None else b""
         handler.rfile = io.BytesIO(body)
-        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "admin-in.sfss.example.internal",
-                   "X-SFSS-Gateway-Role": "admin"}
+        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": f"{entrance}-in.sfss.example.internal"}
+        if entrance == "admin":
+            headers["X-SFSS-Gateway-Role"] = "admin"
+        else:
+            headers.update({"X-SFSS-Zone": entrance, "X-SFSS-Gateway-Role": entrance})
         if payload is not None:
             headers.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
         if token: headers["Authorization"] = f"Bearer {token}"
@@ -251,6 +254,20 @@ class SSORouteTest(unittest.TestCase):
         self.assertEqual(200, status); self.assertTrue(payload["token"])
         status, me = self._json_request("GET", "/v1/me", token=payload["token"])
         self.assertEqual((200, "oidc"), (status, me["auth_backend"]))
+
+    def test_administrator_signs_in_only_at_the_management_console(self):
+        """SSO 部署：账号口令只在管理台入口受理。绿区、红区门户即使是本机管理员，也只能经 SSO 登录。"""
+        for entrance in ("green", "red"):
+            for _ in range(6):                              # 不计入失败次数，因此不会被限流成 429
+                status, payload = self._json_request(
+                    "POST", "/v1/auth/login", {"username": "admin", "password": "admin123"}, entrance=entrance)
+                self.assertEqual((403, "admin_entrance_only"), (status, payload["code"]), entrance)
+        denied = self.store.one("SELECT outcome,details FROM audit_events WHERE action='session.login' "
+                                "AND actor='admin' ORDER BY id DESC LIMIT 1")
+        self.assertEqual(("denied", True), (denied["outcome"], "admin_entrance_only" in denied["details"]))
+        self.assertEqual(0, self.store.one("SELECT COUNT(*) AS n FROM auth_sessions")["n"])     # 没有签发任何会话
+        status, payload = self._json_request("POST", "/v1/auth/login", {"username": "admin", "password": "admin123"})
+        self.assertEqual(200, status); self.assertTrue(payload["token"])
 
     def test_web_console_manages_roles_but_never_local_passwords(self):
         """SSO 部署：本地账号和口令只能在主机上用 sfss-admin 管理；应急管理员不能在网页上被停用、降级或删除。"""

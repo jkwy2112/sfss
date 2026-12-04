@@ -125,10 +125,11 @@ async function api(path, options={}){
     logout(); throw new Error("登录已失效,请重新登录");
   }
   if(response.status===403 && path==="/v1/auth/login"){
-    // SSO 部署里登录框只留给本机应急管理员：其余账号一律提示改用企业 SSO（服务端不校验口令）。
+    // SSO 部署里登录框只留给本机管理员，且只在管理台入口提供：其余账号或其它入口一律提示改用 SSO（服务端不校验口令）。
     let data={}; try{data=await response.json()}catch{}
-    const error=new Error(data.code==="sso_required"?"请使用企业 SSO 登录":"用户名或密码错误");
-    error.ssoRequired=data.code==="sso_required"; logout(); throw error;
+    const message={sso_required:"请使用企业 SSO 登录", admin_entrance_only:"管理员请从管理台登录"}[data.code];
+    const error=new Error(message||"用户名或密码错误");
+    error.ssoRequired=Boolean(message); logout(); throw error;
   }
   if(!response.ok){ let data={}; try{data=await response.json()}catch{} throw new Error(data.error || `请求失败 (${response.status})`); }
   return response.status===204 ? null : response.json();
@@ -180,9 +181,11 @@ document.addEventListener("DOMContentLoaded",()=>{ const u=$("#username"); if(u)
 // （oidc 部署 200，未启用 404），不登记待完成登录、不写审计。不带 probe 的访问才是真正发起 SSO。
 // SSO 可用时登录页默认只引导 SSO：账号口令框只留给本机应急管理员，须经“应急登录”手动切换才显示。
 let ssoLoginAvailable=false;
+// 应急登录只在管理台入口提供：绿区、红区门户只引导 SSO，管理员的口令不在用户门户上输入。
 function showLocalLogin(show){
   const local=$("#local-login"), toggle=$("#sso-switch-local"); if(!local||!toggle) return;
-  local.hidden=!show; toggle.hidden=show||!ssoLoginAvailable;
+  const offered=!ssoLoginAvailable||portal==="admin";
+  local.hidden=!show||!offered; toggle.hidden=show||!offered;
 }
 function applyAuthBackend(backend){
   // SSO 部署：人员账号由身份服务自动创建，本地口令只能在主机上用 sfss-admin 设置，网页不提供这两项操作。
