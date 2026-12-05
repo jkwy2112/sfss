@@ -468,3 +468,48 @@ dialog::backdrop { background: var(--xt-backdrop) }
   margin-top: 0; display: flex; align-items: center; justify-content: center }
 
 .section-gap { margin-top: 16px }
+
+/* ---------- 区域总览：通道卡片（源区域 → 检查环节 → 目的区域）与健康状态 ---------- */
+.channel-list { display: grid; gap: 16px; padding: 16px 20px }
+.channel { display: grid; gap: 12px; padding: 14px 16px; border: 1px solid var(--xt-border);
+  border-radius: var(--xt-radius-standard); background: var(--xt-bg) }
+.channel-off { opacity: .72 }
+.channel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+.flow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.flow-step { padding: 5px 10px; border: 1px solid var(--xt-divider); border-radius: var(--xt-radius-standard);
+  background: var(--xt-surface); color: var(--xt-text); font-size: 13px }
+.flow-arrow { color: var(--xt-text-muted) }
+.channel-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; font-size: 13px }
+.channel-meta dt { color: var(--xt-text-muted); font-weight: 700 }
+.channel-meta dd { margin: 0; color: var(--xt-text); overflow-wrap: anywhere }
+.channel-list .empty-cell { padding: 4px 0; color: var(--xt-text-muted) }
+.cidr-list { min-width: 180px; white-space: normal; overflow-wrap: anywhere }
+.health-cell { white-space: normal }
+.health-cell .status-muted + text { display: block }
+.status-muted { color: var(--xt-text-muted); font-weight: 700 }
+.tag { margin-left: 8px; padding: 1px 6px; border-radius: var(--xt-radius-standard); font-size: 13px;
+  font-weight: 700; color: var(--xt-brand-text); background: var(--xt-brand-tint) }
+.zone-brief-empty { padding: 8px 0; color: var(--xt-text-muted); font-size: 13px }
+
+/* ---------- 仪表盘：指标分组与数据时间 ---------- */
+.kpi-group { display: grid; gap: 10px; margin-bottom: 16px }
+.kpi-title { margin: 0; font-size: 16px }
+.kpi-time { margin: -8px 0 16px; font-size: 13px; color: var(--xt-text-muted); font-variant-numeric: tabular-nums }
+
+/* ---------- 通道策略：默认折叠的只读登记表 ---------- */
+.registry > summary { padding: 14px 20px; font-weight: 700; cursor: pointer }
+.registry[open] > summary { border-bottom: 1px solid var(--xt-divider) }
+
+/* 较长的能力、网段列表在单元格内换行，不截断 */
+.table-wrap td.wrap, .table-wrap .cidr-list { white-space: normal; overflow-wrap: anywhere; min-width: 220px; max-width: 360px }
+
+/* ---------- 窄屏：页面网格的列允许收缩（宽表格在自己的卡片内滚动），顶栏换行 ---------- */
+.page > * { min-width: 0 }
+@media (max-width: 767px) {
+  .topbar { height: auto; min-height: 60px; flex-wrap: wrap; padding: 8px 14px; row-gap: 6px }
+  .logo-row > div { white-space: nowrap }
+  .topbar-status { flex-wrap: wrap; gap: 6px 10px }
+  .sidenav .nav-item, .sidenav .nav-label { white-space: nowrap }
+  .channel-meta { grid-template-columns: 1fr }
+  .channel-meta dd { margin-bottom: 6px }
+}

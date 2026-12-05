@@ -257,13 +257,25 @@ class HttpTest(unittest.TestCase):
         self.assertEqual("cancelled", json.loads(payload)["state"])
 
     def test_zone_portals_are_available(self):
-        for path, title in (("/green", "登录绿区文件门户"), ("/red", "登录红区文件门户"), ("/admin", "管理员后台")):
+        """门户页面可达；登录页标题由后端下发：登录前经公开的 /health?portal=1（网关带上区域身份），登录后经 /v1/me。
+        不带参数的 /health 仍是最小的存活探针。"""
+        titles = {"green": "登录绿区文件门户", "red": "登录红区文件门户", "admin": "登录管理员后台"}
+        for path in ("/green", "/red", "/admin"):
             status, _, page = self.request("GET", path)
             self.assertEqual(200, status)
             if path == "/admin": self.assertIn("管理员后台".encode(), page)
-            else:
-                status, _, script = self.request("GET", "/app.js")
-                self.assertEqual(200, status); self.assertIn(title.encode(), script)
+        for zone, title in titles.items():
+            status, _, payload = self.request("GET", "/health?portal=1", headers={"X-SFSS-Zone": zone})
+            self.assertEqual((200, title), (status, json.loads(payload)["portal"]["login"]))
+            self.assertEqual("SFSS " + title[2:], json.loads(payload)["portal"]["brand"])
+        status, _, payload = self.request("GET", "/health?portal=1")
+        self.assertEqual({"status": "ok", "portal": None}, json.loads(payload))     # 不带区域身份：只有状态
+        status, _, payload = self.request("GET", "/v1/me", headers={"Authorization": "Bearer a"})
+        self.assertEqual(titles, {zone: item["login"] for zone, item in json.loads(payload)["portal_titles"].items()})
+        status, _, script = self.request("GET", "/app.js")
+        self.assertEqual(200, status)
+        for hardcoded in (*titles.values(), "SFSS 管理员后台"):
+            self.assertNotIn(hardcoded.encode(), script)                            # 标题不再写死在脚本里
 
     def test_brand_assets_are_served_and_traversal_is_rejected(self):
         status, headers, body = self.request("GET", "/assets/logo-horizontal-white.png")

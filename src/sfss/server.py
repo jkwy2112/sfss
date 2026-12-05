@@ -43,6 +43,7 @@ from .pagination import CursorError, decode_cursor, encode_cursor
 from .scanners import build_scanners
 from .service import SFSSService, ServiceError
 from . import __version__
+from . import labels
 
 
 class BoundedThreadingMixIn(socketserver.ThreadingMixIn):
@@ -926,7 +927,20 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond(204)
             if method == "GET" and path == ["health"]:
                 service.store.one("SELECT 1 AS ok")
-                return self.respond(200, {"status": "ok"})
+                payload = {"status": "ok"}
+                # 存活探针保持最小。登录页在登录之前就要显示所在门户的标题，用 /health?portal=1 额外取回：
+                # 这条路径各网关本来就放行，不必为一个新路径改全部网关模板。区域身份由可信网关链路带来
+                # （蓝区按网关证书写入 X-SFSS-Zone），不带区域身份的访问仍然只得到状态本身。
+                if (parse_qs(urlparse(self.path).query).get("portal") or [""])[0] == "1":
+                    zone = self.zone()
+                    title = (labels.portal_titles(service.effective_zones()).get(zone)
+                             if zone in service.settings.zone_registry.ids else None)
+                    payload["portal"] = {"zone": zone, **title} if title else None
+                return self.respond(200, payload)
+            if method == "GET" and path == ["v1", "gateway", "heartbeat"]:
+                # 区域网关容器内的心跳（部署包 gateway-entrypoint.sh），只用于管理台判断区域“在线”。
+                # 区域身份来自可信网关链路：蓝区按网关的 mTLS 证书写入 X-SFSS-Zone，这里不读其它内容。
+                return self.respond(200, service.record_gateway_heartbeat(self.zone()))
             if method == "GET" and path == ["ready"]:
                 service.store.one("SELECT 1 AS ok")
                 results = [self.scanner_health(scanner) for scanner in service.scanners]
@@ -1061,7 +1075,10 @@ def make_handler(service: SFSSService, authenticator):
                                           },
                                           "deployment_mode":service.settings.deployment_mode,
                                           "auth_backend":service.settings.auth_backend,
-                                          "zones": service.settings.zone_registry.as_public_list()})
+                                          # 区域目录、显示文字与门户标题都由后端下发：前端不再自带这些数据。
+                                          "zones": service.effective_zones(),
+                                          "labels": labels.vocabulary(),
+                                          "portal_titles": labels.portal_titles(service.effective_zones())})
 
             # ---- F6/F7/F8：区域容器 / 托管区域 / 通道策略 / 企微工作流 CRUD ----
             actor = self.identity()
@@ -2022,6 +2039,17 @@ def make_handler(service: SFSSService, authenticator):
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 self.audit(actor, "platform.access_policy.read", "success")
                 return self.respond(200, service.access_policy)
+
+            if method == "GET" and path == ["v1", "admin", "effective-policy"]:
+                # 按实际配置算出的通道策略：区域总览与通道策略页只渲染这份结果。
+                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
+                self.audit(actor, "platform.effective_policy.read", "success")
+                return self.respond(200, service.effective_policy())
+
+            if method == "PUT" and len(path) == 4 and path[:3] == ["v1", "admin", "zones"]:
+                zone = service.set_zone_display_name(path[3], self.read_json().get("display_name"), actor,
+                                                     audit=self.audit_payload(actor, "admin.zone.rename", "success"))
+                return self.respond(200, zone)
 
             if method == "GET" and path == ["v1", "admin", "audit"]:
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")

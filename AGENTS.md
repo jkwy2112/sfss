@@ -58,6 +58,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 登录页在 SSO 可用时默认只引导 SSO：账号口令框 `#local-login` 隐藏，且**只在管理台入口**经 `#sso-switch-local` 手动切换（绿区、红区不显示切换开关，管理员不在用户门户上输入口令）；后端对管理台入口之外的账号口令登录返回 403 `admin_entrance_only`。管理台按 `/v1/me` 的 `auth_backend` 决定是否显示口令相关操作。
 - **新增静态资源要同步放行网关白名单**：核心提供的文件还须写进 `deploy/nginx/*` 各网关模板的 location 正则，否则请求在网关就被 404（`theme-init.js`、`assets/*` 的 logo 曾因此显示不出来）。
 - **`app.js` 引用的元素必须在 `index.html` 里有对应标记**：2026-11 的导航改版删掉了三块表单/容器而脚本还在——上传来源白名单 `#network-policy-form`（`#inbound-cidrs` / `#outbound-cidrs`，在「传输配置」页内）、外发通道规则 `#outbound-policy-form` 和生效策略表 `#policy-rules-rows`（后两者在「通道策略」页内），结果没有任何页面能设置允许上传的网段。`tests/test_web_admin.js` 末尾的结构守卫按 id 全量比对脚本与页面，改导航或合并页面时保持它通过；新增可选元素要写进允许名单并注明原因。
+- **前端不写死任何数据或显示文字**：区域清单与健康状态、通道、门户标题、状态名、能力名、审计动作名、扫描器名、页面名全部来自接口——`/v1/me` 的 `zones`、`labels`、`portal_titles`，`/v1/admin/effective-policy`（后端按数据库算出的通道策略），登录前经公开的 `/health` 拿所在门户的标题。词汇的唯一来源是 `src/sfss/labels.py`：新增审计动作、状态、页面或扫描器时同步补名称，否则界面显示英文键名。**接口的 JSON 按键名排序输出**，需要顺序的内容必须用列表下发（如 `labels.object_state_order`）。区域的显示名在「区域管理」里改，存 `zone_display_names` 表（不计入配置指纹）。网关心跳经 `GET /v1/gateway/heartbeat` 记录，健康状态以此为准；开发模式没有网关，显示“不适用”。
 
 ## 部署模式与 V2
 

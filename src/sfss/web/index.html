@@ -122,27 +122,18 @@
             <div class="table-wrap"><table><thead><tr><th>名称</th><th>物理接口</th><th>网段</th><th>网关地址</th><th>操作</th></tr></thead><tbody id="container-rows"></tbody></table></div>
           </div>
 
-          <div class="card info section-gap"><h3>托管区域</h3><p>核心当前有效区域：<span id="effective-zones"></span></p><p>添加首个托管数据区后，托管配置接管全部数据区；删除全部托管数据区后恢复部署清单。管理入口始终来自部署清单。</p></div>
+          <div class="table-card card section-gap"><div class="table-heading"><h3>当前生效的区域</h3><span>显示名可修改，保存后立即生效</span></div>
+            <!-- /v1/me 的 zones；重命名经 PUT /v1/admin/zones/<id>（app.js: renderEffectiveZones）。 -->
+            <div class="table-wrap"><table><thead><tr><th>区域</th><th>类型</th><th>定义来源</th><th>健康状态</th><th>操作</th></tr></thead><tbody id="effective-zone-rows"></tbody></table></div>
+            <p class="table-note">区域清单来自部署清单；添加首个托管数据区后，托管配置接管全部数据区，删除全部托管数据区后恢复部署清单。管理入口始终来自部署清单。</p></div>
           <div class="table-card card">
             <div class="table-heading"><h3>已添加区域</h3><button class="secondary" type="button" id="zone-add-btn">添加区域</button></div>
             <div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>能力</th><th>网关 CN</th><th>容器</th><th>状态</th><th>操作</th></tr></thead><tbody id="zone-mgmt-rows"></tbody></table></div>
           </div>
-        <div class="card info" class="section-gap">
-            <h3>角色权限矩阵</h3>
-            <div class="table-wrap"><table>
-              <thead><tr><th>角色</th><th>传输</th><th>审批</th><th>管理页面</th><th>说明</th></tr></thead>
-              <tbody>
-                <tr><td>平台管理员</td><td>—</td><td>✓</td><td>全部</td><td>全部管理权限，不可传输文件</td></tr>
-                <tr><td>安全管理员</td><td>—</td><td>✓</td><td>区域/策略/企微/对象</td><td>策略与区域管理</td></tr>
-                <tr><td>审批员</td><td>—</td><td>✓</td><td>审计日志</td><td>审批外发文件</td></tr>
-                <tr><td>审计员</td><td>—</td><td>—</td><td>审计/扫描器</td><td>只读审计</td></tr>
-                <tr><td>绿区用户</td><td>上传+外发下载</td><td>—</td><td>—</td><td>仅绿区操作</td></tr>
-                <tr><td>红区用户</td><td>下载+外发提交</td><td>—</td><td>—</td><td>仅红区操作</td></tr>
-                <tr><td>普通用户</td><td>全部</td><td>—</td><td>—</td><td>不限区域</td></tr>
-                <tr><td>服务身份</td><td>由令牌决定</td><td>—</td><td>—</td><td>Agent 自动化</td></tr>
-              </tbody>
-            </table></div>
-          </div>
+        <div class="table-card card section-gap"><div class="table-heading"><h3>角色权限矩阵</h3><span>来自角色数据</span></div>
+            <!-- /v1/admin/roles（app.js: renderRoleMatrix）；角色定义在「角色管理」里维护，页面里不写死。 -->
+            <div class="table-wrap"><table><thead><tr><th>角色</th><th>传输</th><th>审批</th><th>管理页面</th><th>说明</th></tr></thead><tbody id="role-matrix-rows"></tbody></table></div>
+            <p class="table-note">角色的定义与权限在「角色管理」里维护。</p></div>
         </section>
 
         
@@ -262,6 +253,10 @@
              下半部分是 channel_policies 的登记表：v1 的传输流程不读取它，所以只读，也不提供“添加规则”。
              /v1/admin/channel-policies 的增删改查保留在 zone_manager.py，供后续启用通道判定时复用。 -->
         <section id="page-policy-mgmt" class="page admin-page" hidden>
+          <!-- 当前生效的策略：/v1/admin/effective-policy（后端按数据库里的实际配置计算），app.js: renderPolicyRules。 -->
+          <div class="table-card card"><div class="table-heading"><h3>当前生效的策略</h3><span id="policy-updated">按实际配置生成</span></div>
+            <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>允许分类</th><th>检查动作</th><th>审批</th><th>有效期</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="policy-rules-rows"></tbody></table></div>
+            <p class="table-note">来源 IP 范围在「传输配置」的“上传来源白名单”里修改；检查动作与保留时间在同一页的“安全、扫描与大文件传输策略”里修改；外发方向的各项在下面的表单里修改。</p></div>
           <form id="outbound-policy-form" class="card config-form" data-outbound-only><div class="config-title"><div><h3>外发通道规则 · 红⇒绿</h3><p>对所有用户生效。企业微信审批已预留；本地审批请选择 Local 本地审批。</p></div><button class="primary" type="submit">保存外发策略</button></div>
             <div class="config-fields">
               <label class="check-label"><input id="outbound-enabled" type="checkbox"> 启用外发通道</label>
@@ -273,13 +268,10 @@
               <label class="check-label"><input class="outbound-class" type="checkbox" value="GENERAL"> General</label>
             </div>
           </form>
-          <div class="table-card card"><div class="table-heading"><h3>当前生效的策略</h3><span>按实际配置生成</span></div>
-            <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>允许分类</th><th>检查动作</th><th>审批提供者</th><th>审批超时</th><th>下载有效期</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="policy-rules-rows"></tbody></table></div>
-            <p class="table-note">来源 IP 范围在「传输配置」的“上传来源白名单”里修改；检查动作与保留时间在同一页的“安全、扫描与大文件传输策略”里修改；外发方向的各项在上面的表单里修改。</p></div>
-          <div class="card info"><h3>登记的通道规则不参与传输判定</h3><p>下表登记的 allow 或 deny 规则，当前版本的传输流程不读取：既不会放行也不会拦截任何文件，所以只读。文件能否跨区由上面的实际配置决定。</p></div>
-          <div class="table-card card"><div class="table-heading"><h3>已登记的通道规则</h3><span>仅供查阅</span></div>
-            <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>动作</th><th>扫描器</th><th>审批</th><th>TTL</th><th>CIDR</th><th>状态</th></tr></thead><tbody id="policy-mgmt-rows"></tbody></table></div></div>
-          
+          <div class="card info"><h3>登记的通道规则不参与传输判定</h3><p>登记 allow 或 deny 规则，既不会放行也不会拦截任何文件。文件能否跨区由上面的实际配置决定，所以登记表只读。</p></div>
+          <!-- 登记表：/v1/admin/channel-policies。它不参与传输判定，默认折叠，避免让人以为要在这里配置。 -->
+          <details class="table-card card registry" id="policy-registry"><summary>已登记的通道规则（只读）</summary>
+            <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>动作</th><th>扫描器</th><th>审批</th><th>TTL</th><th>CIDR</th><th>状态</th></tr></thead><tbody id="policy-mgmt-rows"></tbody></table></div></details>
         </section>
 
         <!-- 企微工作流 -->
@@ -304,23 +296,16 @@
         <!-- 仪表盘 -->
         <section id="page-dashboard" class="page" hidden>
           <div id="dashboard-zone-summary" class="card info"><h3>区域接入状态</h3><div id="dashboard-zone-rows" class="zone-brief"></div></div>
-          <div class="table-card card"><div class="table-heading"><h3>我的传入记录</h3><span id="dash-inbound-hint">仅本人可见</span></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>类型</th><th>状态</th><th>详情</th><th>大小</th><th>操作</th></tr></thead><tbody id="dash-inbound-rows"></tbody></table></div></div>
-          <div class="table-card card"><div class="table-heading"><h3>我的外发与审批记录</h3><span id="dash-outbound-hint">提交、审批与放行状态</span></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>状态</th><th>详情</th><th>审批人</th><th>有效期</th></tr></thead><tbody id="dash-outbound-rows"></tbody></table></div></div>
-          <div id="dashboard-admin" hidden>
-            <div class="metric-grid">
-              <div class="metric card"><span>用户</span><strong id="metric-users">0</strong></div>
-              <div class="metric card"><span>文件对象</span><strong id="metric-objects">0</strong></div>
-              <div class="metric card"><span>存储数据</span><strong id="metric-bytes">0 B</strong></div>
-              <div class="metric card"><span>安全余量后可用</span><strong id="metric-storage-available">0 B</strong></div>
-              <div class="metric card"><span>进行中上传</span><strong id="metric-active-uploads">0</strong></div>
-              <div class="metric card"><span>分片暂存</span><strong id="metric-staged-bytes">0 B</strong></div>
-              <div class="metric card"><span>待处理扫描任务</span><strong id="metric-scan-jobs">0</strong></div>
-              <div class="metric card"><span>审计链校验</span><strong id="metric-audit-chain">—</strong></div>
-            </div>
+<div id="dashboard-admin" hidden>
+            <div class="kpi-group"><h3 class="kpi-title">平台规模</h3><div class="metric-grid"><div class="metric card"><span>用户</span><strong id="metric-users">0</strong></div><div class="metric card"><span>文件对象</span><strong id="metric-objects">0</strong></div><div class="metric card"><span>存储数据</span><strong id="metric-bytes">0 B</strong></div><div class="metric card"><span>安全余量后可用</span><strong id="metric-storage-available">0 B</strong></div></div></div>
+            <div class="kpi-group"><h3 class="kpi-title">安全状态</h3><div class="metric-grid"><div class="metric card"><span>进行中上传</span><strong id="metric-active-uploads">0</strong></div><div class="metric card"><span>分片暂存</span><strong id="metric-staged-bytes">0 B</strong></div><div class="metric card"><span>待处理扫描任务</span><strong id="metric-scan-jobs">0</strong></div><div class="metric card"><span>审计链校验</span><strong id="metric-audit-chain">—</strong></div></div></div>
+            <p class="kpi-time" id="metrics-time"></p>
             <div class="table-card card"><div class="table-heading"><h3>对象安全状态</h3><span>全平台</span></div><div id="state-summary" class="state-summary"></div></div>
-            <div class="table-card card"><div class="table-heading"><h3>全局安全事件</h3><span>最近 100 条</span></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>结果</th><th>区域</th><th>对象</th><th>原因 / 详情</th></tr></thead><tbody id="admin-event-rows"></tbody></table></div></div>
+            <div class="table-card card"><div class="table-heading"><h3>最近活动</h3><span>最近 8 条；完整记录在「审计日志」</span><button class="secondary" type="button" id="dashboard-audit-more">查看审计日志</button></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>结果</th><th>区域</th><th>对象</th><th>原因 / 详情</th></tr></thead><tbody id="admin-event-rows"></tbody></table></div></div>
           </div>
-        </section>
+                  <div class="table-card card"><div class="table-heading"><h3 id="dash-inbound-title">我的传入记录</h3><span id="dash-inbound-hint">仅本人可见</span></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>类型</th><th>状态</th><th>详情</th><th>大小</th><th>操作</th></tr></thead><tbody id="dash-inbound-rows"></tbody></table></div></div>
+          <div id="dashboard-outbound" class="table-card card"><div class="table-heading"><h3>我的外发与审批记录</h3><span id="dash-outbound-hint">提交、审批与放行状态</span></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>状态</th><th>详情</th><th>审批人</th><th>有效期</th></tr></thead><tbody id="dash-outbound-rows"></tbody></table></div></div>
+          </section>
 
         <!-- 文件传输：上传（绿区用户） -->
         <section id="page-transfer-upload" class="page" hidden>
@@ -366,9 +351,15 @@
 
         <!-- 区域总览（仿防火墙接口页） -->
         <section id="page-zones" class="page" hidden>
-          <div class="card info"><h3>区域模型</h3><p>与防火墙的区域（zone）一致：每个隔离区是一个独立的信任边界，由绑定了专属网卡的网关容器接入；网关以 mTLS 证书向核心标识区域，浏览器自报的区域头一律不信任。区域之间默认不互通，只有下表列出且在本部署中已启用的通道才允许文件跨区；每个区域能上传还是能下载，由该区域的能力决定。</p></div>
-          <div class="table-card card"><div class="table-heading"><h3>区域（信任边界）</h3><span>类似防火墙的接口列表</span></div><div class="table-wrap"><table><thead><tr><th>区域</th><th>类型</th><th>接入网关证书身份</th><th>允许的操作</th><th>状态</th></tr></thead><tbody id="zone-rows"></tbody></table></div></div>
-          <div class="table-card card"><div class="table-heading"><h3>跨区通道矩阵</h3><span>类似防火墙策略表：默认拒绝，显式放行</span></div><div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>检查动作</th><th>审批</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="channel-rows"></tbody></table></div><p class="table-note">新增区域 = 新增一个网关容器与一条区域记录（「区域管理」）；新区域只能做添加时勾选的能力，未勾选的操作一律不通。</p></div>
+          <div class="card info"><h3>区域模型</h3><p>区域是信任边界，由接入网关的证书决定，浏览器不能自报；区域之间默认不互通。健康状态来自各区域网关定时发出的心跳，一段时间收不到心跳即显示为异常。</p></div>
+          <!-- 区域清单与健康状态：/v1/me 的 zones；显示名、类型、能力、来源、状态名都由接口下发（app.js: renderZonesTable）。 -->
+          <div class="table-card card"><div class="table-heading"><h3>区域</h3><span>来自后端区域目录</span></div>
+            <div class="table-wrap"><table><thead><tr><th>区域</th><th>类型</th><th>允许的操作</th><th>定义来源</th><th>健康状态</th></tr></thead><tbody id="zone-rows"></tbody></table></div>
+            <p class="table-note">只列本部署启用的方向；显示名可以在「区域管理」里修改。</p></div>
+          <!-- 跨区通道：/v1/admin/effective-policy，由后端按实际配置算出（app.js: renderChannels）。 -->
+          <div class="table-card card"><div class="table-heading"><h3>跨区通道</h3><span id="channels-note">按实际配置生成</span></div>
+            <div id="channel-list" class="channel-list"></div>
+            <p class="table-note">通道的每一步、来源网段、审批与有效期都读取自实际配置。要修改，请到「传输配置」（来源网段）或「通道策略」（外发规则）。</p></div>
         </section>
 
         

@@ -33,9 +33,9 @@ assert.ok(refresh, 'page auto-refresh interval must be registered');
 interval = Number(refresh[1]);
 assert.equal(interval,300000);
 console.log('Admin UI: selector policy, update status/error/log rendering and five-minute refresh OK');
-const scanContext={scannerNames:{},statusNames:{released:'已放行'},outboundStatusNames:{},document:{createElement:()=>({})},actionButton:(label,handler)=>({label,handler}),openEvidenceDialog:(title,lines)=>{scanContext.lines=lines;}};
+const scanContext={scannerDetailNames:{},statusNames:{released:'已放行'},outboundStatusNames:{},document:{createElement:()=>({})},actionButton:(label,handler)=>({label,handler}),openEvidenceDialog:(title,lines)=>{scanContext.lines=lines;}};
 vm.createContext(scanContext);
-vm.runInContext(code.slice(code.indexOf('const scannerNames='),code.indexOf('function openEvidenceDialog(')),scanContext);
+vm.runInContext(code.slice(code.indexOf('function formatScanDetail('),code.indexOf('function openEvidenceDialog(')),scanContext);
 const actions=[];
 scanContext.appendScanReason({append(...items){actions.push(...items);}},{id:'clean-1',filename:'safe.txt',state:'released',updated_at:100,type_known:1,scan_detail:'[{"scanner":"clamav","status":"clean","detail":"stream: OK"}]'});
 assert.equal(actions[0].label,'扫描详情');actions[0].handler();assert.match(scanContext.lines.join('\n'),/stream: OK/);assert.doesNotMatch(scanContext.lines.join('\n'),/未记录明确原因/);
@@ -268,115 +268,113 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   console.log('Upload source allowlist: form lives in 传输配置, loads from and saves to /v1/admin/network-policy OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
-// ---- 通道策略页：生效策略表 + 外发通道规则表单 + 只读的登记表 ----
-// 这一页的三块容器（#policy-rules-rows、#outbound-policy-form、以及更早的来源白名单表单）都曾在导航改版里被删而脚本还在。
-// 生效策略表按行为断言：读取实际配置，不写死“ClamAV + YARA”，尚未配置的白名单要点明。
-// channel_policies 在 v1 不参与传输判定：登记表只读，不提供“添加规则”（原先的下拉框只列手工添加的区域，
-// 旧提交脚本还引用了不存在的元素，本身也不可用）。
+// ---- 区域总览、通道策略、区域管理：所有显示内容都来自后端接口 ----
+// 区域清单、健康状态、显示文字来自 /v1/me（zones、labels、portal_titles），通道来自 /v1/admin/effective-policy，
+// 角色矩阵来自 /v1/admin/roles。前端不再自带区域清单、通道说明或任何显示文字：
+// 这里既按行为断言渲染结果，也守住“脚本和页面里没有写死的数据”。
 (async () => {
   const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
-  const sectionStart=html.indexOf('<section id="page-policy-mgmt"');
-  assert.ok(sectionStart>0);
-  const section=html.slice(sectionStart, html.indexOf('</section>', sectionStart));
-  assert.match(section, /<tbody id="policy-rules-rows">/, 'the effective policy table is back on the page');
-  assert.match(section, /<form id="outbound-policy-form"[^>]*data-outbound-only>/, 'the outbound rule form is back and hidden without outbound');
-  for(const id of ['outbound-enabled','outbound-provider','outbound-approval-hours','outbound-download-hours']) assert.ok(section.includes(`id="${id}"`), `#${id}`);
-  assert.equal((section.match(/class="outbound-class"/g)||[]).length, 3);
-  assert.match(section, /登记的通道规则不参与传输判定/);
-  assert.doesNotMatch(section, /添加规则|未匹配默认拒绝|<th>操作<\/th>/, 'the page must not offer rules that are never enforced');
-  assert.doesNotMatch(html, /id="policy-form"|id="policy-add-btn"|id="policy-save"/, 'the rule drawer left together with its entry points');
-  assert.match(code, /renderPolicyRules\(outboundPolicy,networkPolicy,config\)/);
-  const renderer=code.slice(code.indexOf('function renderPolicyRules('), code.indexOf('function zoneCell('));
-  assert.doesNotMatch(renderer, /类型识别 → ClamAV \+ YARA|扫描放行后长期有效/, 'the effective table must read the real configuration');
-  assert.match(code, /\$\("#outbound-policy-form"\)\?\.addEventListener\("submit"/);
-  assert.match(code, /async function loadPolicyMgmt\(\)\{[\s\S]{0,260}?const data=await api\("\/v1\/admin\/channel-policies"\);/);
-  assert.doesNotMatch(code, /policy-add-btn|policy-save|"#policy-source"|"#policy-destination"|"policy-form"|editing\.policy/);
+  const sectionOf = (name) => { const start = html.indexOf(`<section id="${name}"`); assert.ok(start > 0, name);
+    return html.slice(start, html.indexOf('</section>', start)); };
+  const zones = sectionOf('page-zones'), policyPage = sectionOf('page-policy-mgmt'), mgmt = sectionOf('page-zone-mgmt'), dash = sectionOf('page-dashboard');
+  assert.match(zones, /<tbody id="zone-rows">/);
+  assert.match(zones, /<div id="channel-list" class="channel-list">/);
+  assert.doesNotMatch(zones, /<tr><td|接入网关证书身份|跨区通道矩阵/, 'no typed-in zone rows or static channel matrix in the page');
+  for (const id of ['policy-rules-rows', 'policy-updated', 'outbound-policy-form', 'outbound-enabled', 'outbound-provider',
+                    'outbound-approval-hours', 'outbound-download-hours', 'policy-registry', 'policy-mgmt-rows']) assert.ok(policyPage.includes(`id="${id}"`), id);
+  assert.equal((policyPage.match(/class="outbound-class"/g) || []).length, 3);
+  assert.match(policyPage, /<details[^>]*id="policy-registry"/, 'the registry that is not enforced is collapsed by default');
+  assert.doesNotMatch(policyPage, /添加规则|未匹配默认拒绝|<th>操作<\/th>/);
+  assert.match(mgmt, /<tbody id="role-matrix-rows">/);
+  assert.match(mgmt, /<tbody id="effective-zone-rows">/);
+  assert.doesNotMatch(mgmt, /<tr><td>(平台管理员|普通用户|服务身份)<\/td>/, 'the role matrix is rendered from role data');
+  for (const id of ['dash-inbound-title', 'dashboard-outbound', 'metrics-time', 'dashboard-audit-more', 'admin-event-rows']) assert.ok(dash.includes(`id="${id}"`), id);
+  assert.doesNotMatch(dash, /最近 100 条/, 'the dashboard no longer embeds the full audit log');
 
-  const makeEl = () => ({hidden:false, value:'', textContent:'', className:'', children:[],
-    replaceChildren(){this.children=[];}, append(...items){this.children.push(...items);}});
-  const els = new Map(); const get = id => { if(!els.has(id)) els.set(id, makeEl()); return els.get(id); };
-  let reply={policies:[]}, outboundOn=false;
-  const ctx = {$:get, document:{createElement:()=>makeEl()}, api:async()=>reply, inboundAvailable:()=>true,
-    outboundAvailable:()=>outboundOn, zoneNames:{green:'绿区', red:'红区'}, toast:()=>{}, emptyRow:(span,text)=>({span,text})};
+  // 脚本里不再有写死的区域清单、通道说明或显示文字
+  for (const pattern of [/const zoneNames/, /defaultZoneCatalog/, /buildChannels/, /renderChannelMatrix/, /const statusNames/, /const actionNames/,
+                         /"待扫描"|"已放行"|"心跳超时"|"绿区上传→红区下载"|"全功能开发模式"|"ClamAV 病毒扫描"/,
+                         /title="SFSS 绿区文件门户"|"登录管理员后台"/]) assert.doesNotMatch(code, pattern, String(pattern));
+  assert.match(code, /applyServerDirectory\(me\)/);
+  assert.match(code, /api\("\/v1\/admin\/effective-policy"\)/);
+  assert.match(code, /api\(`\/v1\/admin\/zones\/\$\{encodeURIComponent\(zone\.id\)\}`,\{method:"PUT",json:\{display_name:name\}\}\)/);
+
+  // 行为：在假 DOM 里执行真实的渲染函数，数据全部来自模拟的接口返回
+  const makeEl = () => ({hidden: false, value: '', textContent: '', className: '', children: [], title: '',
+    replaceChildren() { this.children = []; }, append(...items) { this.children.push(...items); }, setAttribute() {}});
+  const els = new Map(); const get = id => { if (!els.has(id)) els.set(id, makeEl()); return els.get(id); };
+  const ctx = {$: get, state: {}, portal: 'admin', rolesCache: [], toast: () => {}, window: {prompt: () => null},
+    emptyRow: (span, text) => ({span, text}), document: {createElement: () => makeEl(), createTextNode: text => Object.assign(makeEl(), {textContent: text})}};
   const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
+  const part = (from, to) => code.slice(code.indexOf(from), code.indexOf(to));
+  let i;
   vm.createContext(ctx);
-  vm.runInContext(['function cell(', 'function zoneCell('].map(line).join('\n') + '\n' +
-    code.slice(code.indexOf('function renderPolicyRules('), code.indexOf('function zoneCell(')) + '\n' +
-    code.slice(code.indexOf('async function loadPolicyMgmt(){'), code.indexOf('async function loadWecomMgmt(){')), ctx);
-  const cellsOf = (selector,row=0) => get(selector).children[row].children.map(td=>td.textContent);
-  ctx.renderPolicyRules(null, {inbound_upload_cidrs:['127.0.0.1/32','::1/128']}, {scanners:'clamav',retention_hours:72});
-  let texts=cellsOf('#policy-rules-rows');
-  assert.equal(texts.length, 10);
-  assert.equal(texts[4], '类型识别 → ClamAV → 放行/隔离', 'scanners come from the configuration, not a fixed label');
-  assert.equal(texts[7], '上传后 72 小时');
-  assert.match(texts[8], /尚未配置/, 'the loopback-only default is spelled out as "not configured yet"');
-  assert.equal(texts[9], '放行');
-  ctx.renderPolicyRules(null, {inbound_upload_cidrs:['10.11.14.0/24','10.13.14.0/24']}, {scanners:'clamav,yara',retention_hours:168});
-  texts=cellsOf('#policy-rules-rows');
-  assert.equal(texts[4], '类型识别 → ClamAV + YARA → 放行/隔离');
-  assert.equal(texts[8], '10.11.14.0/24, 10.13.14.0/24');
-  assert.equal(get('#policy-rules-rows').children.length, 1, 'no outbound row in a deployment without outbound');
-  ctx.renderPolicyRules(null, null, {scanners:'clamav',retention_hours:72});
-  assert.equal(cellsOf('#policy-rules-rows')[8], '仅平台管理员可见', 'no false "reject all" when the allowlist cannot be read');
-  outboundOn=true;
-  ctx.renderPolicyRules({allowed_classifications:['GENERAL'],approval_provider:'local',approval_timeout_hours:24,download_ttl_hours:72,enabled:true},
-    {inbound_upload_cidrs:['10.11.14.0/24'],outbound_upload_cidrs:['10.13.24.0/24']}, {scanners:'clamav',retention_hours:72});
-  assert.equal(get('#policy-rules-rows').children.length, 2);
-  assert.deepEqual(cellsOf('#policy-rules-rows',1).slice(5,9), ['本地审批','24 小时','72 小时','10.13.24.0/24']);
-  await ctx.loadPolicyMgmt();
-  assert.equal(get('#policy-mgmt-rows').children[0].span, 9, 'empty registry explains itself across all columns');
-  reply={policies:[{id:1,source_zone:'green',destination_zone:'red',action:'allow',required_scanners:['clamav'],approval_required:false,
-    approval_provider:'local',ttl_seconds:86400,source_cidrs:['0.0.0.0/0'],enabled:1}]};
-  await ctx.loadPolicyMgmt();
-  assert.equal(cellsOf('#policy-mgmt-rows').length, 9, 'registered rules are listed read-only, without an action column');
-
-  // 区域总览不再把“通道策略”页的登记规则说成跨区传输的前提。
-  const overview=html.slice(html.indexOf('<section id="page-zones"'), html.indexOf('</section>', html.indexOf('<section id="page-zones"')));
-  assert.doesNotMatch(overview, /命中的通道策略|显式配置放行策略后才可传输/);
-  console.log('Channel policy page: effective table reads real configuration, outbound form restored, registry read-only OK');
-})().catch(error => { console.error(error); process.exitCode = 1; });
-
-// ---- 访问来源（只读）----
-// 管理台与统一入口的来源网段记录在数据库里，只能在服务器上以 root 执行 stack.sh set-access-policy 修改。
-// 页面只读显示：卡片里不得出现任何表单控件，脚本不得向 /v1/admin/access-policy 发起写请求。
-(async () => {
-  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
-  const sectionStart=html.indexOf('<section id="page-system-config"'), sectionEnd=html.indexOf('</section>', sectionStart);
-  const panelStart=html.indexOf('<div id="access-policy-panel"');
-  assert.ok(sectionStart>0 && panelStart>sectionStart && panelStart<sectionEnd, 'the access policy card must live inside 传输配置');
-  let depth=0, panelEnd=-1;
-  for(const m of html.slice(panelStart, sectionEnd).matchAll(/<\/?div\b/g)){
-    depth+=m[0]==='<div'?1:-1; if(depth===0){panelEnd=panelStart+m.index; break;}
-  }
-  const panel=html.slice(panelStart, panelEnd);
-  assert.match(panel, /只读/);
-  assert.doesNotMatch(panel, /<(input|select|textarea|button|form)\b/i, 'the card is read-only: no form controls');
-  assert.match(panel, /stack\.sh --env &lt;应答文件&gt; set-access-policy/, 'it tells the operator where the value is changed');
-  assert.doesNotMatch(code, /\/v1\/admin\/access-policy[^\n]{0,80}method:\s*"(PUT|POST|DELETE|PATCH)"/, 'the console never writes the access policy');
-  assert.match(code, /api\("\/v1\/admin\/access-policy"\)/);
-
-  const makeEl = () => ({hidden:false, value:'', textContent:'', className:'', children:[],
-    replaceChildren(){this.children=[];}, append(...items){this.children.push(...items);}});
-  const els = new Map(); const get = id => { if(!els.has(id)) els.set(id, makeEl()); return els.get(id); };
-  const ctx = {$:get, document:{createElement:()=>makeEl()}};
-  const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
-  vm.createContext(ctx);
-  vm.runInContext(['function cell(', 'function zoneCell('].map(line).join('\n') + '\n' +
-    code.slice(code.indexOf('function renderAccessPolicy('), code.indexOf('function zoneCell(')) + '\n' +
-    'function emptyRow(colspan,text){return {span:colspan,text};}', ctx);
-  ctx.renderAccessPolicy({recorded:true, management_source_cidrs:['10.11.70.0/24','10.13.70.0/24'],
-    landing_green_cidrs:['10.11.14.0/24'], landing_red_cidrs:['10.13.24.0/24']});
-  const rows=get('#access-policy-rows').children.map(tr=>tr.children.map(td=>td.textContent));
-  assert.deepEqual(rows, [['管理台，以及统一入口的 /admin','10.11.70.0/24, 10.13.70.0/24'],
-                          ['统一入口首页 · 导向绿区门户','10.11.14.0/24'], ['统一入口首页 · 导向红区门户','10.13.24.0/24']]);
-  assert.equal(get('#access-policy-source').textContent, '保存在数据库');
-  ctx.renderAccessPolicy({recorded:false, management_source_cidrs:['127.0.0.1/32','::1/128'], landing_green_cidrs:[], landing_red_cidrs:[]});
-  assert.equal(get('#access-policy-rows').children.length, 1, 'no landing rows without landing networks');
-  assert.match(get('#access-policy-source').textContent, /尚未写入数据库/);
-  ctx.renderAccessPolicy(null);                                       // 非平台管理员：接口返回 403
-  assert.match(get('#access-policy-rows').children[0].text, /仅平台管理员/);
-  assert.equal(get('#access-policy-source').textContent, '仅平台管理员可见');
-  console.log('Access policy card: read-only display of the database record, no form controls, no write requests OK');
+  vm.runInContext(['function cell(', 'function zoneCell(', 'function actionButton(', 'function zoneName('].map(line).join('\n') + '\n' +
+    part('/* ---- 区域目录与显示文字：全部来自后端接口 ----', 'function zoneName(') + '\n' +
+    part('/* ---- 区域总览：区域清单与健康状态来自', '/* ---- 管理员数据加载') + '\n' +
+    part('function renderPolicyRules(', '/* ---- 访问来源（只读）') + '\n' +
+    code.slice(i = code.indexOf('function applyPortalLayout(){'), code.indexOf('\n}\n', i) + 3), ctx);
+  const me = {zones: [
+      {id: 'green', kind: 'data', display_name: '研发办公区', renamed: true, capabilities: ['inbound_upload', 'outbound_download'],
+       effective_capabilities: ['inbound_upload'], source: 'deployment', health: {status: 'healthy', interval_seconds: 30, last_seen_seconds_ago: 4}},
+      {id: 'red', kind: 'data', display_name: '红区', capabilities: ['inbound_download', 'outbound_upload'],
+       effective_capabilities: ['inbound_download'], source: 'database', health: {status: 'stale', last_seen_seconds_ago: 140}},
+      {id: 'admin', kind: 'management', display_name: '管理区', capabilities: [], effective_capabilities: [], source: 'deployment',
+       health: {status: 'unknown', last_seen_seconds_ago: null}}],
+    labels: {zones: {green: '绿区', red: '红区', admin: '管理区'}, capabilities: {inbound_upload: '文件传入上传', inbound_download: '传入文件下载'},
+      kinds: {data: '数据区', management: '管理区'}, zone_sources: {deployment: '部署清单', database: '数据库托管'},
+      zone_health: {healthy: '在线', stale: '心跳超时', unknown: '未检测'}, object_states: {released: '已放行'}, outbound_states: {},
+      audit_actions: {}, deployment_modes: {inbound: '绿区上传→红区下载'}, directions: {inbound: '传入'}, scanners: {mock: 'Mock'},
+      scanner_details: {mock: '开发模拟扫描器'}, pages: {'user-mgmt': '用户管理'}},
+    portal_titles: {admin: {brand: 'SFSS 管理员后台', login: '登录管理员后台'}}};
+  ctx.applyServerDirectory(me);
+  assert.equal(ctx.zoneName('green'), '研发办公区');                          // 接口下发的显示名优先于默认词汇
+  assert.equal(ctx.modeNames.inbound, '绿区上传→红区下载');
+  assert.equal(ctx.document.title, 'SFSS 管理员后台');                        // 门户标题来自接口
+  const textOf = el => el.children.length ? el.children.map(textOf).join('') : (el.textContent || '');   // 浏览器里 textContent 是子节点文字的拼接
+  const texts = el => el.children.map(textOf);
+  const rowTexts = (selector, row = 0) => get(selector).children[row].children.map(textOf);
+  ctx.renderZonesTable();
+  assert.equal(get('#zone-rows').children.length, 3);
+  assert.deepEqual(rowTexts('#zone-rows', 0), ['研发办公区已改名', '数据区', '文件传入上传', '部署清单', '在线4 秒前收到心跳']);
+  assert.deepEqual(rowTexts('#zone-rows', 1), ['红区', '数据区', '传入文件下载', '数据库托管', '心跳超时140 秒前收到心跳']);
+  assert.deepEqual(rowTexts('#zone-rows', 2), ['管理区', '管理区', '管理与审批，不参与文件传输', '部署清单', '管理入口']);
+  ctx.renderZoneOverview('#dashboard-zone-rows');
+  assert.deepEqual(texts(get('#dashboard-zone-rows').children[1]), ['红区', '传入文件下载', '心跳超时']);
+  assert.equal(get('#dashboard-zone-rows').children[1].children[2].className, 'status-disabled');
+  const policy = {generated_at: 1796100000, steps: {type_detection: '内容类型识别', release: '放行 / 隔离'}, scanner_names: {mock: 'Mock'},
+    directions: {inbound: {deployed: true, enabled: true, source_zone: 'green', destination_zone: 'red',
+        steps: ['type_detection', 'mock', 'release'], classification: 'recognized_types_only', approval: null, retention_label: '上传后 7 天',
+        upload_source_cidrs: ['10.11.14.0/24', '10.13.14.0/24']},
+      outbound: {deployed: false}},
+    classifications: {recognized_types_only: '全部（内容类型必须可识别）'}, approval_providers: {}};
+  ctx.renderChannels(policy);
+  const cards = get('#channel-list').children;
+  assert.equal(cards.length, 2);
+  assert.deepEqual(texts(cards[0].children[1]), ['研发办公区', '→', '内容类型识别', '→', 'Mock', '→', '放行 / 隔离', '→', '红区']);
+  assert.deepEqual(texts(cards[0].children[2]), ['来源网段', '10.11.14.0/24, 10.13.14.0/24', '文件有效期', '上传后 7 天', '审批', '不需要审批',
+                                                 '允许的分类', '全部（内容类型必须可识别）']);
+  assert.equal(cards[0].children[2].children[1].className, 'cidr-list');     // 过长的网段列表换行显示，不截断
+  assert.deepEqual(texts(cards[1].children[1]), ['本部署未启用这个方向']);
+  assert.equal(cards[1].children[0].children[1].textContent, '未部署');
+  assert.match(get('#channels-note').textContent, /按实际配置生成于 /);
+  ctx.renderChannels(undefined);
+  assert.match(get('#channel-list').children[0].textContent, /仅平台管理员/);
+  ctx.renderPolicyRules(policy);
+  assert.deepEqual(rowTexts('#policy-rules-rows'), ['1', '研发办公区', '红区', '全部（内容类型必须可识别）', '内容类型识别 → Mock → 放行 / 隔离',
+    '不需要审批', '上传后 7 天', '10.11.14.0/24, 10.13.14.0/24', '启用']);
+  ctx.renderPolicyRules(null);
+  assert.equal(get('#policy-rules-rows').children[0].span, 9);
+  assert.equal(cards[1].children.length, 2, 'an undeployed direction shows no empty settings');
+  ctx.renderEffectiveZones();
+  assert.equal(rowTexts('#effective-zone-rows', 0).length, 5);
+  assert.equal(get('#effective-zone-rows').children[0].children[4].children[0].textContent, '重命名');
+  ctx.rolesCache = [{label: '平台管理员', capabilities: [], admin_pages: ['*'], can_approve: 1, can_transfer: 0, description: '全部管理权限'},
+                    {label: '绿区用户', capabilities: ['inbound_upload'], admin_pages: [], can_approve: 0, can_transfer: 1, description: '仅绿区操作'}];
+  ctx.renderRoleMatrix();
+  assert.deepEqual(rowTexts('#role-matrix-rows', 0), ['平台管理员', '—', '可审批', '全部', '全部管理权限']);
+  assert.deepEqual(rowTexts('#role-matrix-rows', 1), ['绿区用户', '文件传入上传', '—', '—', '仅绿区操作']);
+  console.log('Zone overview, channel policy and zone management: every displayed value comes from backend APIs OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----

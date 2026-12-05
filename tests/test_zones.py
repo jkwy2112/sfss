@@ -71,7 +71,7 @@ class ZoneRegistryTest(unittest.TestCase):
         """)
         connection.commit(); connection.close()
         store = Store(path)
-        self.assertEqual(13, store.schema_version())
+        self.assertEqual(14, store.schema_version())
         store.execute("INSERT INTO auth_sessions(token_hash,username,auth_backend,zone,created_at,expires_at,last_seen_at,revoked)"
                       " VALUES('h','u1','oidc','green',0,9999999999,0,0)")
         self.assertEqual("oidc", store.one("SELECT auth_backend FROM auth_sessions WHERE token_hash='h'")["auth_backend"])
@@ -102,7 +102,7 @@ class ZoneRegistryTest(unittest.TestCase):
         """)
         connection.commit(); connection.close()
         store = Store(path)
-        self.assertEqual(13, store.schema_version())
+        self.assertEqual(14, store.schema_version())
         self.assertEqual(["sso"], [row["token_hash"] for row in store.all("SELECT token_hash FROM auth_sessions")])
         self.assertIn("auth_sessions_expiry_idx",                  # 重建后过期索引仍在（另有一项是 TEXT 主键的自动索引）
                       {row["name"] for row in store.all("PRAGMA index_list(auth_sessions)")})
@@ -111,7 +111,7 @@ class ZoneRegistryTest(unittest.TestCase):
             raw.execute("INSERT INTO auth_sessions(token_hash,username,auth_backend,zone,created_at,expires_at,last_seen_at,revoked)"
                         " VALUES('x','u1','ldap','green',0,9999999999,0,0)")
         raw.close()
-        self.assertEqual(13, Store(path).schema_version())                          # 幂等
+        self.assertEqual(14, Store(path).schema_version())                          # 幂等
 
     def test_v9_scan_jobs_check_rebuild_accepts_cancelled(self):
         import tempfile
@@ -141,7 +141,7 @@ class ZoneRegistryTest(unittest.TestCase):
         connection.commit(); connection.close()
 
         store = Store(path)
-        self.assertEqual(13, store.schema_version())
+        self.assertEqual(14, store.schema_version())
         store.execute("UPDATE scan_jobs SET state='cancelled' WHERE object_id='legacy-1'")
         self.assertEqual("cancelled", store.one(
             "SELECT state FROM scan_jobs WHERE object_id='legacy-1'")["state"])
@@ -250,7 +250,7 @@ class SchemaV4ZoneMigrationTest(unittest.TestCase):
             connection.commit(); connection.close()
 
             store = Store(path)
-            self.assertEqual(13, store.schema_version())
+            self.assertEqual(14, store.schema_version())
             session = store.one("SELECT zone FROM auth_sessions WHERE token_hash='h1'")
             self.assertEqual("green", session["zone"])
             token = store.one("SELECT zone FROM service_tokens WHERE id='t1'")

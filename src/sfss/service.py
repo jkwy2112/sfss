@@ -16,6 +16,7 @@ from typing import BinaryIO, Dict, Optional
 from .config import Settings
 from .db import MutationConflictError, Store
 from . import access_policy
+from . import labels
 from .jobs import JobQueue
 from .payload_store import StorageError, StorageIntegrityError, build_payload_store
 from .scanners import Scanner
@@ -53,6 +54,15 @@ class ServiceError(Exception):
         self.status = status
 
 
+def duration_label(seconds: int) -> str:
+    """时长的人话写法（天 / 小时 / 分钟 / 秒），后端统一生成后下发。"""
+    seconds = int(seconds)
+    if seconds >= 86400 and seconds % 86400 == 0: return f"{seconds // 86400} 天"
+    if seconds >= 3600 and seconds % 3600 == 0: return f"{seconds // 3600} 小时"
+    if seconds >= 60 and seconds % 60 == 0: return f"{seconds // 60} 分钟"
+    return f"{seconds} 秒"
+
+
 class SFSSService:
     def __init__(self, settings: Settings, store: Store, scanners, queue: JobQueue):
         self.settings, self.store, self.scanners, self.queue = settings, store, scanners, queue
@@ -60,6 +70,8 @@ class SFSSService:
         # 启动时读取一次：修改后必须重启才生效，与网关配置的生效方式一致。
         self.access_policy = access_policy.effective(store, settings)
         self.management_source_cidrs = ",".join(self.access_policy["management_source_cidrs"])
+        # 各区域网关最近一次心跳的时间（内存状态）：区域健康状态以此为准。
+        self.gateway_seen = {}
         self.isolation = settings.data_dir / "objects" / "isolation"
         self.released = settings.data_dir / "objects" / "released"
         self.outbound_isolation = settings.data_dir / "outbound" / "isolation"
@@ -640,6 +652,109 @@ class SFSSService:
             audited["details"] = details
             self.store.transaction_audited((statement,), audit=audited)
         return self.outbound_policy()
+
+    # ---- 区域目录、显示名与健康状态、实际生效的策略 ----------------------------------------
+    # 前端不再自带区域清单和通道说明：这里的返回值就是前端显示的全部依据。
+
+    GATEWAY_HEARTBEAT_SECONDS = 30          # 网关容器内的心跳周期（部署包的 gateway-entrypoint.sh 使用同一个值）
+    GATEWAY_HEALTHY_SECONDS = 90            # 连续三个周期没有心跳就视为“心跳超时”
+
+    def zone_health(self, zone_id: str) -> Dict:
+        """区域健康：以该区域网关发来的心跳为准。开发模式没有网关，标为不适用。"""
+        health = {"interval_seconds": self.GATEWAY_HEARTBEAT_SECONDS, "last_seen_seconds_ago": None}
+        if not self.settings.require_trusted_proxy:
+            return {**health, "status": "not_applicable"}
+        seen = self.gateway_seen.get(zone_id)
+        if seen is None:
+            return {**health, "status": "unknown"}
+        age = max(0, int(time.time() - seen))
+        return {**health, "status": "healthy" if age <= self.GATEWAY_HEALTHY_SECONDS else "stale", "last_seen_seconds_ago": age}
+
+    def record_gateway_heartbeat(self, zone_id: str) -> Dict:
+        if zone_id not in self.settings.zone_registry.ids:
+            raise ServiceError(403, "unknown zone gateway")
+        self.gateway_seen[zone_id] = time.time()
+        return {"status": "ok", "zone": zone_id, "interval_seconds": self.GATEWAY_HEARTBEAT_SECONDS}
+
+    def effective_zones(self) -> list:
+        """前端区域目录。区域清单来自运行时注册表（部署清单；有托管区域时来自数据库）；显示名以数据库里
+        改过的为准；能力只列本部署启用的方向，免得入站部署里出现“外发下载”。"""
+        managed = {row["id"] for row in self.store.all("SELECT id FROM managed_zones")}
+        names = {row["zone_id"]: row["display_name"] for row in self.store.all("SELECT zone_id, display_name FROM zone_display_names")}
+        result = []
+        for zone in self.settings.zone_registry.zones:
+            capabilities = sorted(zone.capabilities)
+            result.append({
+                "id": zone.id, "kind": zone.kind,
+                "display_name": names.get(zone.id) or labels.ZONES.get(zone.id, zone.id),
+                "renamed": zone.id in names,
+                "capabilities": capabilities,
+                "effective_capabilities": [name for name in capabilities if self.workflow_enabled(name.split("_", 1)[0])],
+                "source": "database" if zone.id in managed else "deployment",
+                "health": self.zone_health(zone.id)})
+        return result
+
+    def set_zone_display_name(self, zone_id: str, display_name, actor: str, audit=None) -> Dict:
+        """管理台上改区域的显示名，存入数据库（不计入配置指纹）。留空即恢复默认名。"""
+        if not self.store.is_global_admin(actor):
+            raise ServiceError(403, "platform administrator required")
+        zone = next((item for item in self.settings.zone_registry.zones if item.id == zone_id), None)
+        if zone is None:
+            raise ServiceError(404, "unknown zone")
+        name = str(display_name or "").strip()
+        if len(name) > 32 or any(ord(character) < 32 or ord(character) == 127 for character in name):
+            raise ServiceError(400, "display name must be at most 32 characters without control characters")
+        before = next(item["display_name"] for item in self.effective_zones() if item["id"] == zone_id)
+        now = int(time.time())
+        if name:
+            statement = ("INSERT INTO zone_display_names(zone_id,display_name,updated_at,updated_by) VALUES(?,?,?,?) "
+                         "ON CONFLICT(zone_id) DO UPDATE SET display_name=excluded.display_name,"
+                         "updated_at=excluded.updated_at,updated_by=excluded.updated_by", (zone_id, name, now, actor))
+        else:
+            statement = ("DELETE FROM zone_display_names WHERE zone_id=?", (zone_id,))
+        after = name or labels.ZONES.get(zone_id, zone_id)
+        if audit is None: self.store.transaction((statement,))
+        else:
+            self.store.transaction_audited((statement,), audit={**audit, "details": {"zone": zone_id, "before": before, "after": after}})
+        return next(item for item in self.effective_zones() if item["id"] == zone_id)
+
+    def effective_policy(self) -> Dict:
+        """按实际配置算出的通道策略：每个方向的源与目的区域、检查环节、来源网段、审批与有效期。
+        通道策略页和区域总览都只渲染这份结果，前端不再自己拼。"""
+        registry = self.settings.zone_registry
+        zone_with = lambda capability: next((zone.id for zone in registry.zones if capability in zone.capabilities), None)
+        scanners = [value.strip() for value in self.store.get_config("scanners", self.settings.scanners).split(",") if value.strip()]
+        retention_seconds = int(self.store.get_config("retention_seconds", str(self.settings.retention_seconds)))
+        network = self.network_policy()
+        result = {"generated_at": int(time.time()), "scanner_names": {name: labels.SCANNERS.get(name, name) for name in scanners},
+                  "directions": {}}
+        inbound_deployed = self.workflow_enabled("inbound")
+        result["directions"]["inbound"] = {
+            "deployed": inbound_deployed, "enabled": inbound_deployed,
+            "source_zone": zone_with("inbound_upload"), "destination_zone": zone_with("inbound_download"),
+            "steps": ["type_detection", *scanners, "release"],
+            "classification": "recognized_types_only",
+            "approval": None, "retention_seconds": retention_seconds,
+            "retention_label": f"上传后 {duration_label(retention_seconds)}",
+            "upload_source_cidrs": json.loads(network["inbound_upload_cidrs"]) if inbound_deployed else []}
+        outbound = {"deployed": False}
+        if self.workflow_enabled("outbound"):
+            policy = self.outbound_policy()
+            outbound = {
+                "deployed": True, "enabled": bool(policy["enabled"]),
+                "source_zone": zone_with("outbound_upload"), "destination_zone": zone_with("outbound_download"),
+                "steps": ["type_detection", *scanners, "classify", "approval", "release"],
+                "allowed_classifications": json.loads(policy["allowed_classifications"]),
+                "approval": {"provider": policy["approval_provider"], "timeout_hours": policy["approval_timeout_hours"],
+                             "timeout_label": f"{policy['approval_timeout_hours']} 小时"},
+                "download_ttl_hours": policy["download_ttl_hours"],
+                "upload_source_cidrs": json.loads(network["outbound_upload_cidrs"])}
+        result["directions"]["outbound"] = outbound
+        result["steps"] = {"type_detection": "内容类型识别", "classify": "分类", "approval": "审批", "release": "放行 / 隔离"}
+        result["classifications"] = {"recognized_types_only": "全部（内容类型必须可识别）",
+                                     **{name: name for name in ("GDS", "FPGA_BITFILE", "GENERAL")}}
+        result["approval_providers"] = {"local": "本地审批", "wecom": "企业微信"}
+        return result
 
     def outbound_transition(self, transfer_id: str, target: str, **fields):
         self.require_workflow("outbound")

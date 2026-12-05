@@ -4,50 +4,43 @@
  *   - 区域（zone）是信任边界，由接入网关的 mTLS 证书决定，客户端不能自报；
  *   - 通道（channel）是区域间的显式放行规则，默认拒绝；
  *   - 当前接入区域只展示该区域被允许的操作（类似防火墙按接口组织规则）。
- * 新增区域时扩展 zoneCatalog / channelCatalog，其余渲染逻辑全部数据驱动。
+ * 区域清单、通道、显示文字全部来自后端接口（/v1/me 的 zones/labels、/v1/admin/effective-policy），前端不写死任何数据。
  */
 const $ = (selector) => document.querySelector(selector);
 const portal = location.pathname.split("/")[1] || "combined";
 const state = { rolePermissions: { admin_pages: [], can_approve: false, can_transfer: true, capabilities: [] }, token: sessionStorage.getItem("sfss_token") || "", cookieSession: false, user: "", globalAdmin: false, approver: false, deploymentMode: "combined", page: "dashboard", objectCursor: null, outboundCursor: null, objectCount: 0, outboundCount: 0, objectLoading: false, outboundLoading: false, objectRefreshPending: false, outboundRefreshPending: false, sessionGeneration: 0 };
-const statusNames = {pending_scan:"待扫描",scanning:"扫描中",quarantined:"已隔离",released:"已放行",rejected:"已拒绝",expired:"已过期"};
-const outboundStatusNames = {pending_scan:"待扫描",scanning:"扫描中",quarantined:"已隔离",classified:"已分类",pending_approval:"待审批",approved:"已批准",approval_rejected:"审批拒绝",released_to_green:"已放行至绿区",expired:"已过期"};
-const actionNames = {"object.upload":"上传文件","object.list":"查看对象列表","object.download":"下载文件","object.read_metadata":"查看元数据","object.state_changed":"状态变化","outbound.list":"查看外发列表","outbound.upload":"外发上传","outbound.approval.decision":"外发审批","scan.complete":"扫描完成","scan.error":"扫描错误","session.login":"用户登录","session.logout":"用户退出","session.records_purged":"清理失效会话记录","service_token.expired":"服务令牌自动过期","audit.list":"查看审计","admin.overview":"管理总览","admin.config.read":"查看系统配置","admin.session.list":"查看活动会话","admin.session.revoke_user":"撤销用户会话","admin.session.revoke_all":"紧急撤销全部会话","admin.service_identity.create":"创建服务身份","admin.service_token.list":"查看服务令牌","admin.service_token.create":"签发服务令牌","admin.service_token.revoke":"撤销服务令牌","admin.user.create":"创建账号","admin.user.update":"更新账号","admin.user.approver":"变更审批员","outbound.policy.update":"更新外发策略","platform.network_policy.update":"更新IP策略","request.denied":"请求拒绝","upload.session.create":"创建分片上传","upload.session.read":"查看上传会话","upload.part.complete":"完成上传分片","upload.session.complete":"完成分片上传","upload.session.cancel":"取消分片上传","scan.cancelled":"停止扫描"};
+// 显示文字（状态、能力、审计动作、扫描器名、页面名……）不再写在前端：登录后由 /v1/me 的 labels 下发，
+// 后端 src/sfss/labels.py 是唯一来源。下面的变量只是装载位置。
+let statusNames = {}, outboundStatusNames = {}, actionNames = {};
+let zoneNames = {}, capabilityNames = {}, kindNames = {}, zoneSourceNames = {}, zoneHealthNames = {};
+let pageNames = {}, modeNames = {}, directionNames = {}, scannerNames = {}, scannerDetailNames = {};
+let auditOutcomes = {}, auditPlaces = {}, objectStateOrder = [], outboundStateOrder = [];
 
-/* ---- 区域与通道目录（数据驱动，扩展即增区域）----
- * 默认目录与服务端注册表默认值一致；登录后由 /v1/me 的 zones 字段
- * （server.py 区域注册表下发）覆盖，加区域无需改前端。 */
-const zoneNames = {green:"绿区", red:"红区", admin:"管理区", development:"开发控制台"};
-const capabilityNames = {inbound_upload:"文件传入上传", inbound_download:"传入文件下载",
-                         outbound_upload:"文件外发上传", outbound_download:"已批准外发下载"};
-function defaultZoneCatalog(){
-  return [
-    { id:"green",  kind:"data",       cn:"sfss-green-gateway", capabilities:["inbound_upload","outbound_download"] },
-    { id:"red",    kind:"data",       cn:"sfss-red-gateway",   capabilities:["inbound_download","outbound_upload"] },
-    { id:"admin",  kind:"management", cn:"sfss-admin-gateway", capabilities:[] },
-  ];
-}
-function buildChannels(catalog){
-  const pick = capability => catalog.find(zone => (zone.capabilities||[]).includes(capability));
-  const channels = [];
-  const inbound = pick("inbound_upload"), inboundSink = pick("inbound_download");
-  if (inbound && inboundSink) channels.push({ id:"inbound", source:inbound.id, destination:inboundSink.id,
-    action:"内容类型识别 → ClamAV + YARA 扫描 → 放行 / 隔离", approval:"—" });
-  const outbound = pick("outbound_upload"), outboundSink = pick("outbound_download");
-  if (outbound && outboundSink) channels.push({ id:"outbound", source:outbound.id, destination:outboundSink.id,
-    action:"内容类型识别 → 扫描 → 分类 → 审批 → 放行", approval:"平台审批员 / WeCom" });
-  return channels;
-}
-let zoneCatalog = defaultZoneCatalog();
-let channelCatalog = buildChannels(zoneCatalog);
+/* ---- 区域目录与显示文字：全部来自后端接口 ----
+ * 登录后 /v1/me 的 zones、labels、portal_titles 字段填充这里的内容。前端不再自带区域清单、通道说明、
+ * 状态名或任何显示文字：后端的区域接口与 labels.py 是唯一来源。 */
+let zoneCatalog = [];                 // 每项：id、kind、displayName、capabilities（已按部署方向过滤）、source、renamed、health
 function applyServerZones(list){
   if(!Array.isArray(list)||!list.length) return;
-  const known = {...zoneNames};
-  zoneCatalog = list.map(zone => ({ id:zone.id, kind:zone.kind,
-    cn:`sfss-${zone.id}-gateway`, capabilities:zone.capabilities||[] }));
-  zoneNames.development = "开发控制台";
-  zoneCatalog.forEach(zone => { zoneNames[zone.id] = known[zone.id] || zone.id; });
-  channelCatalog = buildChannels(zoneCatalog);
+  zoneCatalog = list.map(zone => ({ id:zone.id, kind:zone.kind, displayName:zone.display_name||zone.id,
+    capabilities:zone.effective_capabilities||zone.capabilities||[], declared:zone.capabilities||[],
+    source:zone.source, renamed:Boolean(zone.renamed), health:zone.health||{} }));
+  zoneCatalog.forEach(zone => { zoneNames[zone.id] = zone.displayName; });
 }
+function applyLabels(labels){
+  if(!labels) return;
+  state.labels=labels;
+  ({zones:zoneNames, capabilities:capabilityNames, kinds:kindNames, zone_sources:zoneSourceNames, zone_health:zoneHealthNames,
+    object_states:statusNames, outbound_states:outboundStatusNames, audit_actions:actionNames, deployment_modes:modeNames,
+    directions:directionNames, scanners:scannerNames, scanner_details:scannerDetailNames, pages:pageNames,
+    audit_outcomes:auditOutcomes, audit_places:auditPlaces, object_state_order:objectStateOrder,
+    outbound_state_order:outboundStateOrder} = labels);
+}
+function applyServerDirectory(me){
+  applyLabels(me.labels); applyServerZones(me.zones);
+  state.portalTitles=me.portal_titles||{}; applyPortalLayout();
+}
+function zoneName(id){ return zoneNames[id] || id; }
 const currentZone = portal === "combined" ? "development" : portal;
 const inboundAvailable = () => state.deploymentMode === "inbound" || state.deploymentMode === "combined" || state.deploymentMode === "bidirectional";
 const outboundAvailable = () => state.deploymentMode === "outbound" || state.deploymentMode === "combined" || state.deploymentMode === "bidirectional";
@@ -60,7 +53,7 @@ const PAGES = {
   "transfer-download":  { eyebrow:"DOWNLOAD",   title:"已放行文件",       subtitle:"按当前区域显示可下载的已放行文件" },
   "zones":              { eyebrow:"ZONES",      title:"区域总览",         subtitle:"区域是信任边界；跨区通道默认拒绝" },
   "zone-mgmt":          { eyebrow:"MANAGE",     title:"区域管理",         subtitle:"隔离容器与区域增删改（立即生效）" },
-  "policy-mgmt":        { eyebrow:"MANAGE",     title:"通道策略",         subtitle:"防火墙规则：源→目的、allow/deny、扫描/审批/TTL" },
+  "policy-mgmt":        { eyebrow:"MANAGE",     title:"通道策略",         subtitle:"按实际配置生成的通道策略；登记的规则只读" },
   "wecom-mgmt":         { eyebrow:"MANAGE",     title:"企微工作流",       subtitle:"企业微信审批流模板配置" },
   "governance-objects": { eyebrow:"GOVERNANCE", title:"对象管控",         subtitle:"重新扫描、强制过期、查看隔离原因" },
   "governance-sessions":{ eyebrow:"GOVERNANCE", title:"活动会话",         subtitle:"区域绑定的会话与紧急撤销" },
@@ -204,15 +197,22 @@ function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent
 function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; sessionStorage.removeItem("sfss_token"); showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
-  if(portal==="green"){
-    document.title="SFSS 绿区文件门户"; $("#portal-login-title").textContent="登录绿区文件门户";
-  }else if(portal==="red"){
-    document.title="SFSS 红区文件门户"; $("#portal-login-title").textContent="登录红区文件门户";
-  }else if(portal==="admin"){
-    document.title="SFSS 管理员后台"; $("#portal-login-title").textContent="登录管理员后台";
-  }
+  // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。
+  const titles=(state.portalTitles||{})[portal]; if(!titles) return;
+  document.title=titles.brand; $("#portal-login-title").textContent=titles.login;
 }
-applyPortalLayout();
+/* 登录页在登录之前就要显示所在门户的标题：/health?portal=1 是各网关都放行的公开接口（不带参数时就是
+   最小的存活探针），网关会带上区域身份，后端据此返回该门户的标题；登录后 /v1/me 的 portal_titles 再覆盖一次。 */
+async function loadPortalTitle(){
+  try{
+    const health=await (await fetch("/health?portal=1",{credentials:"same-origin"})).json();
+    if(health.portal&&health.portal.zone&&health.portal.login){
+      state.portalTitles={...state.portalTitles,[health.portal.zone]:{brand:health.portal.brand,login:health.portal.login}};
+      applyPortalLayout();
+    }
+  }catch{}
+}
+loadPortalTitle();
 
 /* ---- XTUI 主题切换：手动选择持久化，未选择时跟随系统偏好（登录页与顶栏按钮状态同步） ---- */
 (function bindThemeToggle(){
@@ -244,7 +244,7 @@ $("#login-form")?.addEventListener("submit",async event=>{
       state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
         can_approve:Boolean(_rp.can_approve),
         can_transfer:_rp.can_transfer===1||_rp.can_transfer===true};}
-    state.userRole=me.role||"user";applyServerZones(me.zones);toast(`已登录:${state.user}${me.global_admin?"(平台管理员)":""}`);showApp(); await loadHealth(); await renderConsole(); }
+    state.userRole=me.role||"user";applyServerDirectory(me);toast(`已登录:${state.user}${me.global_admin?"(平台管理员)":""}`);showApp(); await loadHealth(); await renderConsole(); }
   catch(err){ if(err.ssoRequired) showLocalLogin(false); error.textContent=err.message; error.hidden=false; }
 });
 $("#logout")?.addEventListener("click",performLogout);
@@ -258,7 +258,7 @@ function zoneChipText(){
   if(currentZone==="admin") return "区域：管理区 · 管理网关";
   return "区域：开发控制台 · 未分区";
 }
-function modeText(){ return state.deploymentMode==="inbound"?"绿区上传→红区下载":state.deploymentMode==="outbound"?"红区上传→外发审批":state.deploymentMode==="bidirectional"?"单核心双向（传入+外发）":"全功能开发模式"; }
+function modeText(){ return modeNames[state.deploymentMode] || state.deploymentMode || "—"; }
 function transferAllowed(cap){
   const rp=state.rolePermissions||{};
   const enabled=cap.startsWith("inbound_")?inboundAvailable():outboundAvailable();
@@ -344,7 +344,7 @@ async function loadPage(page){
     else if(page==="transfer-download"){
       await loadDownloadPage();
     }
-    else if(page==="zones"){ renderZoneOverview("#zone-rows"); renderChannelMatrix(); }
+    else if(page==="zones"){ await loadZonesPage(); }
     else if(page==="zone-mgmt"){ await loadZoneMgmt(); }
     else if(page==="policy-mgmt"){ await loadPolicyMgmt(); }
     else if(page==="wecom-mgmt"){ await loadWecomMgmt(); }
@@ -380,35 +380,125 @@ async function renderConsole(){
   await showPage("dashboard");
 }
 
-/* ---- 区域总览（防火墙接口页风格，数据驱动） ---- */
+/* ---- 区域总览：区域清单与健康状态来自 /v1/me 的 zones；通道来自 /v1/admin/effective-policy ---- */
 function zoneStatus(zone){
-  if(zone.kind==="management") return {label:"管理入口",cls:"status-enabled"};
-  const active=inboundAvailable()||outboundAvailable();
-  return {label:active?"在线":"未部署",cls:active?"status-enabled":"status-disabled"};
+  if(zone.kind==="management") return {label:"管理入口",cls:"status-enabled",detail:""};
+  const health=zone.health||{}, status=health.status||"unknown";
+  const cls=status==="healthy"?"status-enabled":status==="stale"?"status-disabled":"status-muted";
+  const detail=health.last_seen_seconds_ago==null?"":`${health.last_seen_seconds_ago} 秒前收到心跳`;
+  return {label:zoneHealthNames[status]||status,cls,detail};
+}
+function zoneChip(id){
+  const chip=document.createElement("span"); chip.className=`zone ${id}`; chip.textContent=zoneName(id); return chip;
+}
+function emptyBlock(className,text){
+  const block=document.createElement("div"); block.className=className; block.textContent=text; return block;
+}
+function renamedTag(){
+  const tag=document.createElement("span"); tag.className="tag"; tag.textContent="已改名"; return tag;
 }
 function renderZoneOverview(selector){
   const rows=$(selector); if(!rows) return; rows.replaceChildren();
+  if(!zoneCatalog.length){ rows.append(emptyBlock("zone-brief-empty","区域目录尚未加载。")); return; }
   zoneCatalog.forEach(zone=>{
     const status=zoneStatus(zone);
     const item=document.createElement("div"); item.className="zone-brief-item";
-    const name=document.createElement("strong");
-    const chip=document.createElement("span"); chip.className=`zone ${zone.id}`; chip.textContent=zoneNames[zone.id]||zone.id;
-    if(zone.id===currentZone){ const here=document.createElement("em"); here.textContent="当前接入"; here.className="here"; name.append(chip,here); } else name.append(chip);
+    const name=document.createElement("strong"); name.append(zoneChip(zone.id)); if(zone.renamed) name.append(renamedTag());
     const cap=document.createElement("span");
-    cap.textContent=zone.kind==="management"?"策略配置 / 审批与处置 / 监控与审计":
-      (zone.capabilities||[]).map(c=>capabilityNames[c]||c).join(" / ")||"—";
+    cap.textContent=zone.kind==="management"?"管理与审批，不参与文件传输":
+      (zone.capabilities||[]).map(item=>capabilityNames[item]||item).join(" / ")||"—";
     const stateEl=document.createElement("span"); stateEl.className=status.cls; stateEl.textContent=status.label;
+    if(status.detail) stateEl.title=status.detail;
     item.append(name,cap,stateEl); rows.append(item);
   });
 }
-function renderChannelMatrix(){
-  const rows=$("#channel-rows"); if(!rows) return; rows.replaceChildren();
-  channelCatalog.forEach((channel,index)=>{
-    const enabled=channel.id==="inbound"?inboundAvailable():outboundAvailable();
+function renderZonesTable(){
+  const rows=$("#zone-rows"); if(!rows) return; rows.replaceChildren();
+  if(!zoneCatalog.length){ rows.append(emptyRow(5,"区域目录尚未加载。")); return; }
+  zoneCatalog.forEach(zone=>{
+    const tr=document.createElement("tr"); const status=zoneStatus(zone);
+    const name=document.createElement("td"); name.append(zoneChip(zone.id)); if(zone.renamed) name.append(renamedTag());
+    const health=document.createElement("td"); health.className="health-cell";
+    const badge=document.createElement("span"); badge.className=status.cls; badge.textContent=status.label; health.append(badge);
+    if(status.detail) health.append(document.createTextNode(status.detail));
+    tr.append(name, cell(kindNames[zone.kind]||zone.kind),
+      cell(zone.kind==="management"?"管理与审批，不参与文件传输":
+        (zone.capabilities||[]).map(item=>capabilityNames[item]||item).join(" / ")||"—","wrap"),
+      cell(zoneSourceNames[zone.source]||zone.source||"—"), health);
+    rows.append(tr);
+  });
+}
+function flowStep(text){ const step=document.createElement("span"); step.className="flow-step"; step.textContent=text; return step; }
+function flowArrow(){ const arrow=document.createElement("span"); arrow.className="flow-arrow"; arrow.setAttribute("aria-hidden","true"); arrow.textContent="→"; return arrow; }
+function renderChannels(policy){
+  const list=$("#channel-list"); if(!list) return; list.replaceChildren();
+  if(!policy){ list.append(emptyBlock("empty-cell","仅平台管理员可以查看通道的实际配置。")); return; }
+  const directions=Object.entries(policy.directions||{});
+  directions.forEach(([direction,channel])=>{
+    const deployed=Boolean(channel.deployed), on=deployed&&Boolean(channel.enabled);
+    const card=document.createElement("div"); card.className=`channel${on?"":" channel-off"}`;
+    const head=document.createElement("div"); head.className="channel-head";
+    const title=document.createElement("strong"); title.textContent=`${directionNames[direction]||direction}通道`;
+    const badge=document.createElement("span"); badge.className=on?"status-enabled":"status-muted";
+    badge.textContent=!deployed?"未部署":channel.enabled?"已启用":"已关闭";
+    head.append(title,badge);
+    const flow=document.createElement("div"); flow.className="flow";
+    if(deployed){
+      flow.append(zoneChip(channel.source_zone));
+      (channel.steps||[]).forEach(key=>{
+        flow.append(flowArrow(), flowStep((policy.steps||{})[key]||(policy.scanner_names||{})[key]||scannerNames[key]||scannerDetailNames[key]||key));
+      });
+      flow.append(flowArrow(), zoneChip(channel.destination_zone));
+    } else flow.append(flowStep("本部署未启用这个方向"));
+    const meta=document.createElement("dl"); meta.className="channel-meta";
+    const add=(term,value,className)=>{ const dt=document.createElement("dt"); dt.textContent=term;
+      const dd=document.createElement("dd"); if(className) dd.className=className; dd.textContent=value; meta.append(dt,dd); };
+    add("来源网段",(channel.upload_source_cidrs||[]).join(", ")||"—","cidr-list");
+    add("文件有效期",channel.download_ttl_hours?`放行后 ${channel.download_ttl_hours} 小时`:channel.retention_label||"—");
+    add("审批",channel.approval?`${(policy.approval_providers||{})[channel.approval.provider]||channel.approval.provider}，超时 ${channel.approval.timeout_label}`:"不需要审批");
+    if(deployed) add("允许的分类",(channel.allowed_classifications||[]).map(name=>(policy.classifications||{})[name]||name).join(", ")||
+      (policy.classifications||{})[channel.classification]||"—");
+    card.append(head,flow); if(deployed) card.append(meta); list.append(card);
+  });
+  const note=$("#channels-note");
+  if(note) note.textContent=policy.generated_at?`按实际配置生成于 ${new Date(policy.generated_at*1000).toLocaleTimeString()}`:"";
+}
+async function loadZonesPage(){
+  renderZonesTable(); renderChannels(state.effectivePolicy);
+  try{ applyServerDirectory(await api("/v1/me")); }catch{}             // 健康状态每次进入页面都刷新
+  renderZonesTable();
+  if(state.globalAdmin){ try{ state.effectivePolicy=await api("/v1/admin/effective-policy"); }catch{ state.effectivePolicy=null; } }
+  renderChannels(state.effectivePolicy);
+}
+function renderEffectiveZones(){
+  const rows=$("#effective-zone-rows"); if(!rows) return; rows.replaceChildren();
+  if(!zoneCatalog.length){ rows.append(emptyRow(5,"区域目录尚未加载。")); return; }
+  zoneCatalog.forEach(zone=>{
+    const tr=document.createElement("tr"); const status=zoneStatus(zone);
+    const name=document.createElement("td"); name.append(zoneChip(zone.id)); if(zone.renamed) name.append(renamedTag());
+    const health=document.createElement("td"); const badge=document.createElement("span"); badge.className=status.cls; badge.textContent=status.label; health.append(badge);
+    const action=document.createElement("td"); action.append(actionButton("重命名",()=>renameZone(zone)));
+    tr.append(name,cell(kindNames[zone.kind]||zone.kind),cell(zoneSourceNames[zone.source]||zone.source||"—"),health,action);
+    rows.append(tr);
+  });
+}
+async function renameZone(zone){
+  const name=window.prompt(`区域“${zone.displayName}”的显示名（留空恢复默认名，最多 32 个字符）`,zone.displayName);
+  if(name===null) return;
+  try{
+    await api(`/v1/admin/zones/${encodeURIComponent(zone.id)}`,{method:"PUT",json:{display_name:name}});
+    applyServerDirectory(await api("/v1/me")); renderEffectiveZones(); toast("显示名已保存");
+  }catch(err){ toast(err.message); }
+}
+function renderRoleMatrix(){
+  const rows=$("#role-matrix-rows"); if(!rows) return; rows.replaceChildren();
+  if(!rolesCache.length){ rows.append(emptyRow(5,"角色尚未加载。")); return; }
+  rolesCache.forEach(role=>{
+    const caps=(role.capabilities||[]).map(item=>capabilityNames[item]||item);
+    const pages=(role.admin_pages||[]).includes("*")?"全部":(role.admin_pages||[]).map(item=>pageNames[item]||item).join("、")||"—";
     const tr=document.createElement("tr");
-    const src=document.createElement("td"); const srcChip=document.createElement("span"); srcChip.className=`zone ${channel.source}`; srcChip.textContent=zoneNames[channel.source]; src.append(srcChip);
-    const dst=document.createElement("td"); const dstChip=document.createElement("span"); dstChip.className=`zone ${channel.destination}`; dstChip.textContent=zoneNames[channel.destination]; dst.append(dstChip);
-    tr.append(cell(String(index+1)),src,dst,cell(channel.action),cell(channel.approval),cell(channel.id==="inbound"?"绿区上传白名单":"红区外发白名单"),cell(enabled?"放行":"关闭",enabled?"status-enabled":"status-disabled"));
+    tr.append(cell(role.label||role.id),cell(role.can_transfer?(caps.join(" / ")||"可传输"):"—","wrap"),cell(role.can_approve?"可审批":"—"),
+      cell(pages),cell(role.description||"—"));
     rows.append(tr);
   });
 }
@@ -419,7 +509,9 @@ async function loadDashboardPersonal(){
   const inboundRows=$("#dash-inbound-rows"); const outboundRows=$("#dash-outbound-rows");
   if(!inboundRows||!outboundRows) return;
   inboundRows.replaceChildren(); outboundRows.replaceChildren();
-  $("#dash-inbound-hint").textContent=state.globalAdmin?"管理员账号不参与文件传输":"仅本人可见";
+  const inboundTitle=$("#dash-inbound-title"); if(inboundTitle) inboundTitle.textContent=state.globalAdmin?"全部用户的传入记录":"我的传入记录";
+  $("#dash-inbound-hint").textContent=state.globalAdmin?"平台管理员可查看全部用户的文件；下载请用普通账号":"仅本人可见";
+  const outboundCard=$("#dashboard-outbound"); if(outboundCard) outboundCard.hidden=!outboundAvailable();
   try{
     const [objects,outbound]=await Promise.all([
       inboundAvailable()?api("/v1/objects?limit=20"):{objects:[]},
@@ -431,7 +523,7 @@ async function loadDashboardPersonal(){
       const tr=document.createElement("tr");
       const file=document.createElement("td");file.className="file-cell";
       const strong=document.createElement("strong");strong.textContent=obj.filename;
-      const small=document.createElement("small");small.textContent=new Date(obj.created_at*1000).toLocaleString();
+      const small=document.createElement("small");small.textContent=(state.globalAdmin&&obj.uploader?`${obj.uploader} · `:"")+new Date(obj.created_at*1000).toLocaleString();
       file.append(strong,small);
       const status=document.createElement("td");const badge=document.createElement("span");
       badge.className=`badge ${obj.state}`;badge.textContent=statusNames[obj.state]||obj.state;status.append(badge);
@@ -477,7 +569,7 @@ async function loadAdmin(){
   try{const [data,config,serviceTokens,humanSessions,rolesData]=await Promise.all([api("/v1/admin/overview"),api("/v1/admin/config"),api("/v1/admin/service-tokens"),api("/v1/admin/sessions"),api("/v1/admin/roles").catch(()=>({roles:[]}))]);
     rolesCache=rolesData.roles||[];syncRoleOptions();
     const roleMap=Object.fromEntries(rolesCache.map(r=>[r.id,r.label]));
-    const rolePages=Object.fromEntries(rolesCache.map(r=>[r.id,r.admin_pages||[]]));$("#metric-users").textContent=data.counts.users;$("#metric-objects").textContent=data.counts.objects;$("#metric-bytes").textContent=formatSize(data.counts.bytes);$("#metric-storage-available").textContent=formatSize(data.storage?.available_bytes||0);$("#metric-active-uploads").textContent=data.counts.active_uploads||0;$("#metric-staged-bytes").textContent=formatSize(data.counts.staged_bytes||0);$("#metric-scan-jobs").textContent=(data.queue?.queued||0)+(data.queue?.running||0);$("#metric-audit-chain").textContent=`已验证 ${data.audit_chain?.events||0} 条`;
+    const rolePages=Object.fromEntries(rolesCache.map(r=>[r.id,r.admin_pages||[]]));$("#metric-users").textContent=data.counts.users;$("#metric-objects").textContent=data.counts.objects;$("#metric-bytes").textContent=formatSize(data.counts.bytes);$("#metric-storage-available").textContent=formatSize(data.storage?.available_bytes||0);$("#metric-active-uploads").textContent=data.counts.active_uploads||0;$("#metric-staged-bytes").textContent=formatSize(data.counts.staged_bytes||0);$("#metric-scan-jobs").textContent=(data.queue?.queued||0)+(data.queue?.running||0);$("#metric-audit-chain").textContent=`已验证 ${data.audit_chain?.events||0} 条`;const metricsTime=$("#metrics-time"); if(metricsTime) metricsTime.textContent=`数据时间 ${new Date().toLocaleTimeString()}`;
     $("#config-retention").value=config.retention_hours;$("#config-upload").value=config.max_upload_mb;$("#config-chunk").value=config.multipart_chunk_mb;$("#config-upload-session").value=config.upload_session_hours;$("#config-active-uploads").value=config.max_active_uploads_per_user;$("#config-staged-gb").value=config.max_staged_gb_per_user;$("#config-min-free-gb").value=config.min_free_gb;configureScannerSelector(config);configureClamavLimit(config);$("#config-clam-host").value=config.clamav_host;$("#config-clam-port").value=config.clamav_port;$("#config-clam-stream").value=config.clamav_stream_max_mb;$("#config-yara").value=config.yara_rules;$("#service-token-hours").max=config.service_token_max_hours;if(Number($("#service-token-hours").value)>config.service_token_max_hours)$("#service-token-hours").value=config.service_token_max_hours;
     const outboundOn=outboundAvailable();
     document.querySelectorAll("[data-outbound-only]").forEach(el=>{
@@ -489,11 +581,13 @@ async function loadAdmin(){
     if(outboundOn) try{outboundPolicy=await api("/v1/admin/outbound-policy");$("#outbound-enabled").checked=Boolean(outboundPolicy.enabled);const localOption=$("#outbound-provider").querySelector('option[value="local"]');localOption.disabled=!outboundPolicy.local_approval_allowed;$("#outbound-provider").value=outboundPolicy.approval_provider;$("#outbound-approval-hours").value=outboundPolicy.approval_timeout_hours;$("#outbound-download-hours").value=outboundPolicy.download_ttl_hours;document.querySelectorAll(".outbound-class").forEach(input=>input.checked=outboundPolicy.allowed_classifications.includes(input.value));}catch{}
     let networkPolicy=null;
     try{networkPolicy=await api("/v1/admin/network-policy");$("#inbound-cidrs").value=networkPolicy.inbound_upload_cidrs.join("\n");$("#outbound-cidrs").value=networkPolicy.outbound_upload_cidrs.join("\n");}catch{}
-    renderPolicyRules(outboundPolicy,networkPolicy,config);
+    try{state.effectivePolicy=await api("/v1/admin/effective-policy");}catch{state.effectivePolicy=null;}
+    renderPolicyRules(state.effectivePolicy);
     let accessPolicy=null;
     try{accessPolicy=await api("/v1/admin/access-policy");}catch{}
     renderAccessPolicy(accessPolicy);
-    const summary=$("#state-summary");summary.replaceChildren();Object.entries(statusNames).forEach(([key,label])=>{const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`入站 · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});Object.entries(outboundStatusNames).forEach(([key,label])=>{const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`外发 · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
+    const summary=$("#state-summary");summary.replaceChildren();(objectStateOrder.length?objectStateOrder:Object.keys(statusNames)).forEach(key=>{const label=statusNames[key]||key;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`${directionNames.inbound||"inbound"} · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});(outboundStateOrder.length?outboundStateOrder:Object.keys(outboundStatusNames)).forEach(key=>{const label=outboundStatusNames[key]||key;
+    const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`${directionNames.outbound||"outbound"} · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
     const users=$("#admin-user-rows");users.replaceChildren();const roleLabels=roleMap;
 data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
   const tr=document.createElement("tr");
@@ -546,39 +640,34 @@ data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
     if(state.page==="user-mgmt","role-mgmt") void loadRoles();
     renderPendingApprovals(data.pending_approvals||[]);
     const approvals=$("#admin-approval-rows");approvals.replaceChildren();(data.pending_approvals||[]).forEach(transfer=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("证据",()=>showApprovalEvidence(transfer)));actions.append(actionButton("预览",()=>showOutboundPreview(transfer)));actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));tr.append(cell(transfer.filename),cell(transfer.classification||"—"),cell(transfer.uploader),cell(transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"),actions);approvals.append(tr);});
-    const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(event.outcome),cell(zoneNames[event.source_zone]||event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));const detail=cell("");detail.append(actionButton("查看原因 / 详情",()=>showAuditDetail(event)));tr.append(detail);rows.append(tr);});};
-    renderEvents("#admin-event-rows",data.events||[]);
+    const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(auditOutcomes[event.outcome]||event.outcome),cell(zoneNames[event.source_zone]||auditPlaces[event.source_zone]||event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));const detail=cell("");detail.append(actionButton("查看原因 / 详情",()=>showAuditDetail(event)));tr.append(detail);rows.append(tr);});};
+    renderEvents("#admin-event-rows",(data.events||[]).slice(0,8));
     try{const audit=await api("/v1/admin/audit");renderEvents("#admin-audit-rows",audit.events||[]);}catch(err){const rows=$("#admin-audit-rows");rows.replaceChildren();const hint=document.createElement("tr");const td=document.createElement("td");td.colSpan=7;td.textContent=`审计事件加载失败：${err.message}`;hint.append(td);rows.append(hint);}
   }catch(err){toast(err.message);}
 }
 /* 通道规则表（防火墙策略表风格） */
-function renderPolicyRules(outboundPolicy,networkPolicy,config){
+function renderPolicyRules(policy){
+  // “当前生效的策略”：后端按数据库里的实际配置算出（/v1/admin/effective-policy），这里只负责显示。
   const rows=$("#policy-rules-rows"); if(!rows) return; rows.replaceChildren();
-  const cidr=(policy,key)=>{
-    if(!policy) return "仅平台管理员可见";
-    const list=policy[key];
-    if(!Array.isArray(list)||!list.length) return "未配置（拒绝全部来源）";
-    // 服务端没有记录时回落为只允许回环地址：显示成“尚未配置”，免得看起来像已经配好。
-    const loopback=["127.0.0.1/32","::1/128","127.0.0.1","::1"];
-    return list.every(value=>loopback.includes(value))?`尚未配置，目前只有服务器本机可以上传（${list.join(", ")}）`:list.join(", ");
-  };
-  // 检查动作与下载有效期读取「传输配置」里的实际设置（扫描器组合、保留时间），不写死。
-  const scannerLabels={clamav:"ClamAV",yara:"YARA",mock:"Mock"};
-  const scanners=String(config?.scanners||"").split(",").map(s=>s.trim()).filter(Boolean).map(s=>scannerLabels[s]||s).join(" + ")||"—";
-  const retention=config?.retention_hours;
-  const inboundRow=(()=>{const tr=document.createElement("tr");
-    const src=zoneCell("green");const dst=zoneCell("red");
-    tr.append(cell("1"),src,dst,cell("全部（内容类型必须可识别）"),cell(`类型识别 → ${scanners} → 放行/隔离`),cell("—"),cell("—"),
-      cell(retention?`上传后 ${retention} 小时`:"—"),cell(cidr(networkPolicy,"inbound_upload_cidrs")),
-      cell(inboundAvailable()?"放行":"关闭",inboundAvailable()?"status-enabled":"status-disabled"));
-    return tr;})();
-  rows.append(inboundRow);
-  if(outboundAvailable()&&outboundPolicy){
-    const tr=document.createElement("tr");
-    const src=zoneCell("red");const dst=zoneCell("green");
-    tr.append(cell("2"),src,dst,cell(outboundPolicy.allowed_classifications.join(", ")||"（空）"),cell("类型识别 → 扫描 → 分类 → 审批"),cell(outboundPolicy.approval_provider==="wecom"?"WeCom 企业微信":"本地审批"),cell(`${outboundPolicy.approval_timeout_hours} 小时`),cell(`${outboundPolicy.download_ttl_hours} 小时`),cell(cidr(networkPolicy,"outbound_upload_cidrs")),cell(outboundPolicy.enabled?"放行":"关闭",outboundPolicy.enabled?"status-enabled":"status-disabled"));
+  if(!policy){ rows.append(emptyRow(9,"仅平台管理员可以查看实际生效的策略。")); return; }
+  const list=values=>Array.isArray(values)&&values.length?values.join(", "):"—";
+  const step=key=>(policy.steps||{})[key]||(policy.scanner_names||{})[key]||scannerNames[key]||scannerDetailNames[key]||key;
+  let index=0;
+  for(const [direction,channel] of Object.entries(policy.directions||{})){
+    if(!channel.deployed) continue;
+    index+=1; const tr=document.createElement("tr"); const approval=channel.approval;
+    tr.append(cell(String(index)),zoneCell(channel.source_zone),zoneCell(channel.destination_zone),
+      cell((policy.classifications||{})[channel.classification]||
+        list((channel.allowed_classifications||[]).map(name=>(policy.classifications||{})[name]||name))),
+      cell((channel.steps||[]).map(step).join(" → ")),
+      cell(approval?`${(policy.approval_providers||{})[approval.provider]||approval.provider}（${approval.timeout_label}内处理）`:"不需要审批"),
+      cell(channel.download_ttl_hours?`放行后 ${channel.download_ttl_hours} 小时`:channel.retention_label||"—"),
+      cell(list(channel.upload_source_cidrs),"cidr-list"),
+      cell(channel.enabled?"启用":"关闭",channel.enabled?"status-enabled":"status-disabled"));
     rows.append(tr);
   }
+  const updated=$("#policy-updated");
+  if(updated) updated.textContent=policy.generated_at?`按实际配置生成于 ${new Date(policy.generated_at*1000).toLocaleTimeString()}`:"";
 }
 /* ---- 访问来源（只读）：管理台与统一入口的来源网段，记录在数据库里，只能在服务器上以 root 执行命令修改 ---- */
 function renderAccessPolicy(policy){
@@ -674,6 +763,7 @@ async function resetUserPassword(username){const password=window.prompt(`为 ${u
 async function updateUser(username,changes){try{await api(`/v1/admin/users/${encodeURIComponent(username)}`,{method:"PUT",json:changes});toast("账号配置已更新");await loadAdmin();}catch(err){toast(err.message);}}
 async function updateApprover(username,approver){try{await api(`/v1/admin/users/${encodeURIComponent(username)}/approver`,{method:"PUT",json:{approver}});toast(approver?"已授予平台审批员身份":"已取消平台审批员身份");await loadAdmin();}catch(err){toast(err.message);}}
 $("#outbound-policy-form")?.addEventListener("submit",async event=>{event.preventDefault();const allowed=[...document.querySelectorAll(".outbound-class:checked")].map(input=>input.value);try{await api("/v1/admin/outbound-policy",{method:"PUT",json:{enabled:$("#outbound-enabled").checked,approval_provider:$("#outbound-provider").value,approval_timeout_hours:Number($("#outbound-approval-hours").value),download_ttl_hours:Number($("#outbound-download-hours").value),allowed_classifications:allowed}});toast("外发通道策略已保存");await loadAdmin();}catch(err){toast(err.message);}});
+$("#dashboard-audit-more")?.addEventListener("click",()=>{ void showPage("governance-audit"); });
 $("#network-policy-form")?.addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/network-policy",{method:"PUT",json:{inbound_upload_cidrs:cidrLines("#inbound-cidrs"),outbound_upload_cidrs:cidrLines("#outbound-cidrs")}});toast("来源 IP 策略已保存");await loadAdmin();}catch(err){toast(err.message);}});
 function cidrLines(selector){return $(selector).value.split(/[\n,]/).map(value=>value.trim()).filter(Boolean);}
 async function revokeUserSessions(username){if(!window.confirm(`撤销 ${username} 的全部人工会话？该用户必须重新登录。`))return;try{await api(`/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,{method:"POST",json:{confirmation:username}});if(username===state.user){sessionStorage.removeItem("sfss_token");state.token="";showLogin();return;}toast("该用户的人工会话已全部撤销");await loadAdmin();}catch(err){toast(err.message);}}
@@ -681,12 +771,11 @@ $("#revoke-all-sessions").onclick=async()=>{const phrase=window.prompt("紧急�
 async function objectAction(object,action){if(action==="expire"&&!window.confirm(`让文件“${object.filename}”立即过期？`))return;try{await api(`/v1/admin/${object.direction||"objects"}/${object.id}/${action}`,{method:"POST"});toast(action==="rescan"?"重新扫描已提交":"对象已过期");await loadAdmin();}catch(err){toast(err.message);}}
 async function decideOutboundTransfer(transfer,approved){const comment=window.prompt(approved?"审批意见（批准）":"拒绝原因",approved?"同意外发":"不符合外发策略");if(comment===null)return;try{await api(`/v1/outbound/${transfer.id}/decision`,{method:"POST",json:{approved,comment}});toast(approved?"外发已批准并放行至绿区":"外发已拒绝");await loadOutbound();if(state.globalAdmin)await loadAdmin();}catch(err){toast(err.message);}}
 
-const scannerNames={clamav:"ClamAV 病毒扫描",mock:"开发模拟扫描器",yara:"YARA 规则","builtin-semiconductor":"内容分类器",integrity:"完整性校验","post-scan-integrity":"扫描后完整性",pipeline:"扫描管线","runtime-policy":"运行时策略",classifier:"内容分类","type-policy":"文件类型策略","classification-policy":"分类策略",maintenance:"扫描时限",startup:"服务重启"};
 function formatScanDetail(raw){
   let results=[];try{results=typeof raw==="string"?JSON.parse(raw):(raw||[])}catch{return String(raw||"—")}
   if(!Array.isArray(results)||!results.length)return "暂无扫描记录";
   results=results.filter(r=>r&&typeof r==="object");
-  return results.map(r=>`${scannerNames[r.scanner]||r.scanner}：${r.status==="clean"?"通过":r.status==="infected"?"命中拦截规则":r.status==="error"?"扫描或策略异常":r.status}${r.detail?`（${r.detail}）`:""}`).join("\n");
+  return results.map(r=>`${scannerDetailNames[r.scanner]||r.scanner}：${r.status==="clean"?"通过":r.status==="infected"?"命中拦截规则":r.status==="error"?"扫描或策略异常":r.status}${r.detail?`（${r.detail}）`:""}`).join("\n");
 }
 function scanReason(object){
   let details=[];try{details=typeof object.scan_detail==="string"?JSON.parse(object.scan_detail):(object.scan_detail||[])}catch{}
@@ -723,7 +812,7 @@ function appendScanReason(cell,object){
     const stage=Array.isArray(entries)&&entries.find(r=>r?.status==="running");
     const seconds=Math.max(0,Math.floor(Date.now()/1000)-(stage?.started_at||object.updated_at));
     const elapsed=seconds>=60?`${Math.floor(seconds/60)} 分 ${seconds%60} 秒`:`${seconds} 秒`;
-    const label=stage?(stage.scanner==="finalizing"?"正在汇总扫描结果":`正在执行${scannerNames[stage.scanner]||stage.scanner}`):"正在扫描（尚无阶段数据）";
+    const label=stage?(stage.scanner==="finalizing"?"正在汇总扫描结果":`正在执行${scannerDetailNames[stage.scanner]||stage.scanner}`):"正在扫描（尚无阶段数据）";
     cell.textContent=`${label} · 本阶段 ${elapsed}`;
     const bar=document.createElement("progress");
     bar.setAttribute("aria-label","扫描器完成进度");
@@ -865,7 +954,7 @@ async function downloadOutbound(transfer){if(adminTransferGuard())return;try{awa
       state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
         can_approve:Boolean(_rp.can_approve),
         can_transfer:_rp.can_transfer===1||_rp.can_transfer===true};}
-    state.userRole=me.role||"user";applyServerZones(me.zones);showApp();await loadHealth();await renderConsole();}catch{showLogin();}
+    state.userRole=me.role||"user";applyServerDirectory(me);showApp();await loadHealth();await renderConsole();}catch{showLogin();}
 })();
 
 // ---- 编辑状态（区分新增 vs 更新） ----
@@ -916,7 +1005,7 @@ async function loadZoneMgmt(){
   const zRows=$("#zone-mgmt-rows");zRows.replaceChildren();
   if(!zones.zones.length)zRows.append(emptyRow(8,"暂无手工托管的区域。当前有效区域来自部署清单。"));
   const managedData=new Set(zones.zones.filter(z=>z.kind==="data"&&z.enabled).map(z=>z.id));
-  $("#effective-zones").textContent=zones.effective_zones.map(z=>`${z.id}（${managedData.has(z.id)?"托管配置":"部署清单"}）`).join("、");
+  renderEffectiveZones(); renderRoleMatrix();
   (zones.zones||[]).forEach(z=>{const tr=document.createElement("tr");const del=document.createElement("td");
     del.append(actionButton("编辑",()=>{
       editing.zone=z.id;
@@ -960,6 +1049,8 @@ $("#zone-form")?.addEventListener("submit",async e=>{e.preventDefault();
     toast("区域已添加");closeDrawer("zone-form");await loadZoneMgmt();}catch(e){toast(e.message);}});
 
 async function loadPolicyMgmt(){
+  if(state.effectivePolicy===undefined){ try{ state.effectivePolicy=await api("/v1/admin/effective-policy"); }catch{ state.effectivePolicy=null; } }
+  renderPolicyRules(state.effectivePolicy);
   // v1 的传输流程不读取通道规则（能否传输由区域能力、角色权限和上传来源白名单决定）：
   // 本页只读展示已登记的规则，不提供添加、编辑、启停和删除。
   const data=await api("/v1/admin/channel-policies");

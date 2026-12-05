@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 13
+    SCHEMA_VERSION = 14
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -299,6 +299,14 @@ class Store:
               enabled INTEGER NOT NULL DEFAULT 1,
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL
+            );
+            -- 区域显示名：管理台上可改（v14）。不放进 system_config，因为那张表计入配置指纹，
+            -- 页面上改个名字不应该让生产部署的数据面关闭。
+            CREATE TABLE IF NOT EXISTS zone_display_names (
+              zone_id TEXT PRIMARY KEY,
+              display_name TEXT NOT NULL,
+              updated_at INTEGER NOT NULL,
+              updated_by TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS channel_policies (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
