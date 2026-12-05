@@ -377,6 +377,7 @@ class Deployment:
                             (str(self.state / "tls" / "landing"), "/etc/sfss/tls", True)},
                 **{role: {(str(self.config / f"{role}.conf"), "/etc/nginx/nginx.conf", True),
                           (str(self.config / f"sfss-in-{role}-proxy.inc"), f"/etc/nginx/sfss-in-{role}-proxy.inc", True),
+                          (str(self.config / "gateway-entrypoint.sh"), "/opt/sfss/gateway-entrypoint.sh", True),
                           (str(self.state / "tls" / role), "/etc/sfss/tls", True)} for role in ("green", "red", "admin")},
             }
             for name, expected in expected_mounts.items():
@@ -388,7 +389,12 @@ class Deployment:
                     raise ValueError(f"effective per-component mounts differ from baseline: {name}")
             for name in ("blue", "green", "red", "admin") + (("landing",) if "landing" in effective["services"] else ()):
                 service = effective["services"][name]
-                if service.get("entrypoint") != ["nginx"] or service.get("command") != ["-g", "daemon off;"]:
+                if name in ("green", "red", "admin"):
+                    # 区域网关：nginx + 心跳循环（gateway-entrypoint.sh），区域健康状态的数据来源
+                    if (service.get("entrypoint") != ["/bin/sh", "/opt/sfss/gateway-entrypoint.sh"]
+                            or service.get("command")):
+                        raise ValueError(f"effective zone gateway entrypoint differs from baseline: {name}")
+                elif service.get("entrypoint") != ["nginx"] or service.get("command") != ["-g", "daemon off;"]:
                     raise ValueError(f"effective nginx entrypoint differs from baseline: {name}")
             if effective["services"]["core"].get("entrypoint") or effective["services"]["core"].get("command"):
                 raise ValueError("core must use the sealed image's single-process entrypoint")
@@ -886,6 +892,8 @@ for name in ('server.pem','server-key.pem'):
         clamd = clamd.replace("User clamav", "# Already runs as UID10001").replace("TCPAddr 127.0.0.1", "TCPAddr 0.0.0.0")
         (self.config / "clamd.conf").write_text(clamd.replace("SelfCheck 600", "SelfCheck 30"))
         (self.config / "updater-freshclam.conf").write_text("DatabaseDirectory /var/lib/clamav\nDatabaseOwner sfss\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\nScriptedUpdates yes\nTestDatabases yes\nConnectTimeout 20\nReceiveTimeout 120\n")
+        # 区域网关的入口脚本（nginx + 心跳循环）：放进配置目录，由 compose 只读挂进 green/red/admin 容器。
+        shutil.copyfile(HERE / "gateway-entrypoint.sh", self.config / "gateway-entrypoint.sh")
         for path in self.config.iterdir():
             if path.name not in HOST_ONLY_CONFIG:
                 os.chmod(path, 0o644)
@@ -1378,6 +1386,9 @@ else:
                  "core-ca-bundle.pem")]
         if self.landing_enabled():
             paths.append(self.config / "landing.conf")
+        # 区域网关的入口脚本（nginx + 心跳循环）：存在时计入封存，被改动或删除都会在预检时暴露。
+        if (self.config / "gateway-entrypoint.sh").exists():
+            paths.append(self.config / "gateway-entrypoint.sh")
         inventory = {path.name:sha(regular(path)) for path in paths}
         inventory["compose.yaml"] = sha(HERE / "compose.yaml")
         script = """import hashlib,json,stat

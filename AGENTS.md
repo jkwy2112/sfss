@@ -73,6 +73,9 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 入口是 `stack.sh` / `keycloak.sh`，形式都是 `--env <应答文件> <命令>`；逐参数说明在 `answers.production.env.example` / `keycloak.env.example`，流程在 `PRODUCTION-DEPLOY.md` / `keycloak-standalone/README.md`。
 - 应答文件是字面量 KEY=value：值里不能有 `$`、反引号、引号。口令、私钥、客户端密钥只放私有文件（0600），应答里只写路径。
 - 改了部署包后必跑：`tests/test_docker_production.py` 与 `tests/test_deploy_kits.py`（都不需要 Docker），以及真实 Docker 的 `smoke.sh --offline-images`（约 10 分钟）。不需要验证单点登录时加 `--skip-identity`（跳过一次性 Keycloak 与登录流程，约 3 分钟）。冒烟脚本不会被单元测试导入执行，未定义的名字只能靠 `tests/test_deploy_kits.py` 的静态检查和冒烟本身发现。
+- **区域网关的入口是 `gateway-entrypoint.sh`（nginx + 每 30 秒一次的心跳）**，蓝区入口和统一入口仍是纯 nginx。心跳从容器内部访问
+  自己的 `/__heartbeat`，网关以 mTLS 身份经蓝区转给核心的 `GET /v1/gateway/heartbeat`；间隔必须与核心的
+  `SFSSService.GATEWAY_HEARTBEAT_SECONDS` 一致。管理区网关不带区域标识，身份在网关角色里。脚本由 `render()` 放进配置目录并计入封存。
 - `manage.py` 的辅助脚本是字符串、交给一次性容器执行：语法错误只会在部署时暴露，所以新增脚本要用 `script` 开头的变量名（`test_embedded_helper_scripts_are_valid_python` 只编译这些）。
 - 容器属主：核心/网关 UID 10001，Keycloak UID 1000。宿主侧不可读的目录（secrets、`state/tls` 里的私钥）只能经一次性特权容器查看或修改，不要在宿主上直接 chmod“修复”。
 - 冒烟夹具的测试证书只有两天有效：保留的实例过期后入口全断，而容器健康检查仍然全绿。

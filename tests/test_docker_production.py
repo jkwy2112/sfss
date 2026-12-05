@@ -342,6 +342,23 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertIn("10.11.70.0/24 1;", landing)
         self.assertNotIn("10.10.0.0/16", landing)
 
+    def test_render_installs_the_gateway_entrypoint_and_the_seal_covers_it(self):
+        """渲染时把入口脚本放进配置目录（服务账号只读执行）；封存清单包含它，被改动或删除后预检拒绝启动。"""
+        deployment, lock, fake = self.access_policy_fixture()
+        script = deployment.config / "gateway-entrypoint.sh"
+        (deployment.config / "core-ca-bundle.pem").write_text("placeholder written by prepare()\n")   # 封存清单要校验它
+        self.assertEqual((ROOT / "deploy/docker-production-inbound/gateway-entrypoint.sh").read_bytes(), script.read_bytes())
+        self.assertEqual(0o644, script.stat().st_mode & 0o777)
+        with patch.object(DEPLOY, "run", return_value="{}"):
+            deployment.seal_configuration()
+            deployment.validate_configuration_seal()
+            script.write_text("# tampered\n")
+            with self.assertRaisesRegex(ValueError, "configuration or TLS artifacts changed"):
+                deployment.validate_configuration_seal()
+            script.unlink()
+            with self.assertRaisesRegex(ValueError, "configuration or TLS artifacts changed"):
+                deployment.validate_configuration_seal()
+
     def test_set_access_policy_validates_before_writing_then_re_renders(self):
         deployment, lock, fake = self.access_policy_fixture()
         self.initialized(deployment)
@@ -392,6 +409,32 @@ class ProductionDeploymentTests(unittest.TestCase):
                           "--landing-green-cidrs", "", "--landing-red-cidrs", ""), calls[3])
         self.assertEqual(original, (deployment.config / "core.env").read_text())
 
+    def test_zone_gateways_run_nginx_and_a_heartbeat_loop(self):
+        """区域健康状态的数据来源：三个区域网关的入口脚本是 nginx + 每 30 秒一次的心跳，间隔与核心常量一致；
+        网关模板里的心跳路径只允许容器内部访问，并经蓝区转给核心的 /v1/gateway/heartbeat。"""
+        from sfss.service import SFSSService
+        kit = ROOT / "deploy/docker-production-inbound"
+        script = (kit / "gateway-entrypoint.sh").read_text(encoding="utf-8")
+        self.assertEqual(SFSSService.GATEWAY_HEARTBEAT_SECONDS, int(re.search(r"^HEARTBEAT_SECONDS=(\d+)$", script, flags=re.M).group(1)))
+        self.assertIn('nginx -g \'daemon off;\' &', script)                          # nginx 仍是等待的对象
+        self.assertIn('wait "$NGINX_PID"', script)
+        self.assertIn('kill -TERM "$NGINX_PID"', script)                             # 停止信号转给 nginx，在途传输照常收尾
+        self.assertIn("https://127.0.0.1:8443/__heartbeat", script)
+        for role in ("green", "red", "admin"):
+            template = (ROOT / "deploy" / "nginx" / f"{role}-inbound.conf").read_text(encoding="utf-8")
+            location = re.search(r"location = /__heartbeat \{(.*?)\n    \}", template, flags=re.S)
+            self.assertIsNotNone(location, role)
+            self.assertIn("allow 127.0.0.1; deny all;", location.group(1))             # 外部访问不到心跳路径
+            self.assertIn("rewrite ^ /v1/gateway/heartbeat break;", location.group(1))
+            self.assertIn(f"include /etc/nginx/sfss-in-{role}-proxy.inc;", location.group(1))   # 以本网关的 mTLS 身份转发
+        compose = (kit / "compose.yaml").read_text(encoding="utf-8")
+        for role in ("green", "red", "admin"):
+            block = re.search(rf"(?ms)^  {role}:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)", compose).group(0)
+            self.assertIn("entrypoint: [/bin/sh, /opt/sfss/gateway-entrypoint.sh]", block, role)
+            self.assertIn("command: []", block, role)
+            self.assertIn("config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro", block, role)
+        self.assertNotIn("gateway-entrypoint", compose[:compose.index("\n  green:\n")])   # 蓝区入口不带心跳
+
     def reviewed_compose(self, deployment, lock):
         """一份恰好符合评审基线的 compose config 输出。"""
         state, secrets, config = deployment.state, deployment.secrets, deployment.config
@@ -413,10 +456,13 @@ class ProductionDeploymentTests(unittest.TestCase):
             "blue": service(lock["NGINX_IMAGE"], [(config / "blue.conf", "/etc/nginx/nginx.conf", True),
                                                    (state / "tls/blue", "/etc/sfss/tls", True),
                                                    (state / "socket", "/run/sfss-inbound", True)], {"gateway": {}}, **nginx),
+            # 区域网关 = nginx + 心跳循环：入口是 gateway-entrypoint.sh，没有 command；蓝区入口与统一入口仍是纯 nginx。
             **{role: service(lock["NGINX_IMAGE"], [(config / f"{role}.conf", "/etc/nginx/nginx.conf", True),
                                                    (config / f"sfss-in-{role}-proxy.inc", f"/etc/nginx/sfss-in-{role}-proxy.inc", True),
+                                                   (config / "gateway-entrypoint.sh", "/opt/sfss/gateway-entrypoint.sh", True),
                                                    (state / "tls" / role, "/etc/sfss/tls", True)], {"gateway": {}},
-                              ports=[{"protocol": "tcp", "host_ip": "127.0.0.1", "target": 8443, "published": str(8443 + n)}], **nginx)
+                              ports=[{"protocol": "tcp", "host_ip": "127.0.0.1", "target": 8443, "published": str(8443 + n)}],
+                              **{**nginx, "entrypoint": ["/bin/sh", "/opt/sfss/gateway-entrypoint.sh"], "command": None})
                for n, role in enumerate(("green", "red", "admin"))},
             "landing": service(lock["NGINX_IMAGE"], [(config / "landing.conf", "/etc/nginx/nginx.conf", True),
                                                      (state / "tls/landing", "/etc/sfss/tls", True)], {"landing": {}}, **nginx),

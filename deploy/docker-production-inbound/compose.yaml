@@ -89,27 +89,39 @@ services:
       core: {condition: service_healthy}
   green:
     <<: *nginx
+    # 区域网关 = nginx + 心跳循环（gateway-entrypoint.sh）：管理台“区域健康状态”的数据来源。
+    entrypoint: [/bin/sh, /opt/sfss/gateway-entrypoint.sh]
+    command: []
     volumes:
       - ${HOST_STATE_DIR}/config/green.conf:/etc/nginx/nginx.conf:ro
       - ${HOST_STATE_DIR}/config/sfss-in-green-proxy.inc:/etc/nginx/sfss-in-green-proxy.inc:ro
+      - ${HOST_STATE_DIR}/config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro
       - ${HOST_STATE_DIR}/tls/green:/etc/sfss/tls:ro
     networks: [gateway]
     ports: ["${BIND_ADDRESS:-127.0.0.1}:${GREEN_PORT:-8443}:8443"]
     depends_on: [blue]
   red:
     <<: *nginx
+    # 区域网关 = nginx + 心跳循环（gateway-entrypoint.sh）：管理台“区域健康状态”的数据来源。
+    entrypoint: [/bin/sh, /opt/sfss/gateway-entrypoint.sh]
+    command: []
     volumes:
       - ${HOST_STATE_DIR}/config/red.conf:/etc/nginx/nginx.conf:ro
       - ${HOST_STATE_DIR}/config/sfss-in-red-proxy.inc:/etc/nginx/sfss-in-red-proxy.inc:ro
+      - ${HOST_STATE_DIR}/config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro
       - ${HOST_STATE_DIR}/tls/red:/etc/sfss/tls:ro
     networks: [gateway]
     ports: ["${BIND_ADDRESS:-127.0.0.1}:${RED_PORT:-8444}:8443"]
     depends_on: [blue]
   admin:
     <<: *nginx
+    # 区域网关 = nginx + 心跳循环（gateway-entrypoint.sh）：管理台“区域健康状态”的数据来源。
+    entrypoint: [/bin/sh, /opt/sfss/gateway-entrypoint.sh]
+    command: []
     volumes:
       - ${HOST_STATE_DIR}/config/admin.conf:/etc/nginx/nginx.conf:ro
       - ${HOST_STATE_DIR}/config/sfss-in-admin-proxy.inc:/etc/nginx/sfss-in-admin-proxy.inc:ro
+      - ${HOST_STATE_DIR}/config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro
       - ${HOST_STATE_DIR}/tls/admin:/etc/sfss/tls:ro
     networks: [gateway]
     ports: ["${BIND_ADDRESS:-127.0.0.1}:${ADMIN_PORT:-8445}:8443"]

@@ -37,7 +37,8 @@ def verify(root, project, compose, override, env):
         return json.loads([line for line in run(manager + [command, *arguments]).splitlines() if line.startswith('{')][-1])
 
     def gateway_allows():
-        return sorted(re.findall(r'(?m)^\s*allow ([^;]+);', (config / 'admin.conf').read_text()))
+        # 只统计服务器级别的放行规则（缩进 4 格）；location 里的 allow 属于别的用途，例如只对容器内部开放的心跳路径。
+        return sorted(re.findall(r'(?m)^ {0,4}allow ([^;]+);', (config / 'admin.conf').read_text()))
 
     def core_sources():
         lines = (config / 'core.env').read_text().splitlines()

@@ -939,8 +939,12 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond(200, payload)
             if method == "GET" and path == ["v1", "gateway", "heartbeat"]:
                 # 区域网关容器内的心跳（部署包 gateway-entrypoint.sh），只用于管理台判断区域“在线”。
-                # 区域身份来自可信网关链路：蓝区按网关的 mTLS 证书写入 X-SFSS-Zone，这里不读其它内容。
-                return self.respond(200, service.record_gateway_heartbeat(self.zone()))
+                # 区域身份来自可信网关链路：蓝区按网关的 mTLS 证书写入 X-SFSS-Zone 与 X-SFSS-Gateway-Role。
+                # 管理区网关不带区域（管理面没有“区域”），它的身份在网关角色里。
+                zone = self.zone()
+                if zone not in service.settings.zone_registry.ids:
+                    zone = self.gateway_role()
+                return self.respond(200, service.record_gateway_heartbeat(zone))
             if method == "GET" and path == ["ready"]:
                 service.store.one("SELECT 1 AS ok")
                 results = [self.scanner_health(scanner) for scanner in service.scanners]

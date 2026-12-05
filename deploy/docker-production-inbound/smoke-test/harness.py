@@ -256,6 +256,7 @@ def main():
         else:
             wait_ready(fixture, admin_port)
             print("QA identity provider and SSO flow skipped (--skip-identity)", flush=True)
+        run([sys.executable, package / "smoke-test/gateway_health.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/operations.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/access_policy.py",fixture,project,compose,override,compose_env])
         success = True

@@ -119,6 +119,11 @@ class ConsoleDataTests(unittest.TestCase):
         self.assertEqual("unknown", self.zones()["red"]["health"]["status"])
         self.service.gateway_seen["green"] -= self.service.GATEWAY_HEALTHY_SECONDS + 1
         self.assertEqual("stale", self.zones()["green"]["health"]["status"])
+        # 管理区网关不带区域标识，身份在网关角色里（蓝区按证书写入）
+        status, _, payload = self.request("GET", "/v1/gateway/heartbeat", headers={
+            "X-Forwarded-Proto": "https", "X-SFSS-Zone": "", "X-SFSS-Gateway-Role": "admin"})
+        self.assertEqual((200, "admin"), (status, json.loads(payload).get("zone")))
+        self.assertEqual("healthy", self.zones()["admin"]["health"]["status"])
 
     def test_existing_database_gains_the_display_name_table_on_upgrade(self):
         with tempfile.TemporaryDirectory() as fresh:
