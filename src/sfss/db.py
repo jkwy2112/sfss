@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 14
+    SCHEMA_VERSION = 15
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -308,6 +308,75 @@ class Store:
               updated_at INTEGER NOT NULL,
               updated_by TEXT NOT NULL
             );
+            -- 审批流程（v15）：独立于企业微信的平台内多级审批，只用于外发。流程在管理台配置并存在这里；
+            -- 每次外发申请在发起时保存一份流程快照，之后的修改不影响进行中的申请。
+            CREATE TABLE IF NOT EXISTS approval_workflows (
+              id INTEGER PRIMARY KEY CHECK(id=1),
+              enabled INTEGER NOT NULL DEFAULT 0,
+              name TEXT NOT NULL DEFAULT '',
+              remind_after_minutes INTEGER NOT NULL DEFAULT 0,
+              remind_repeat_minutes INTEGER NOT NULL DEFAULT 0,
+              email_notify INTEGER NOT NULL DEFAULT 0,
+              smtp_host TEXT NOT NULL DEFAULT '',
+              smtp_port INTEGER NOT NULL DEFAULT 587,
+              smtp_security TEXT NOT NULL DEFAULT 'starttls' CHECK(smtp_security IN ('starttls','ssl')),
+              smtp_username TEXT NOT NULL DEFAULT '',
+              smtp_sender TEXT NOT NULL DEFAULT '',
+              portal_url TEXT NOT NULL DEFAULT '',
+              updated_at INTEGER NOT NULL DEFAULT 0,
+              updated_by TEXT NOT NULL DEFAULT 'system'
+            );
+            CREATE TABLE IF NOT EXISTS approval_levels (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              workflow_id INTEGER NOT NULL REFERENCES approval_workflows(id) ON DELETE CASCADE,
+              level_order INTEGER NOT NULL,
+              name TEXT NOT NULL DEFAULT '',
+              UNIQUE(workflow_id, level_order)
+            );
+            CREATE TABLE IF NOT EXISTS approval_level_approvers (
+              level_id INTEGER NOT NULL REFERENCES approval_levels(id) ON DELETE CASCADE,
+              username TEXT NOT NULL,
+              PRIMARY KEY(level_id, username)
+            );
+            CREATE TABLE IF NOT EXISTS approval_requests (
+              id TEXT PRIMARY KEY REFERENCES outbound_transfers(id) ON DELETE CASCADE,
+              snapshot TEXT NOT NULL,
+              current_level INTEGER NOT NULL DEFAULT 1,
+              state TEXT NOT NULL CHECK(state IN ('pending','approved','rejected','expired')),
+              level_entered_at INTEGER NOT NULL,
+              reminded_count INTEGER NOT NULL DEFAULT 0,
+              last_reminded_at INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS approval_steps (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              request_id TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+              level_order INTEGER NOT NULL,
+              username TEXT NOT NULL,
+              decision TEXT NOT NULL CHECK(decision IN ('approved','rejected')),
+              comment TEXT NOT NULL DEFAULT '',
+              created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS approval_notifications (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              request_id TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL,
+              dedup_key TEXT NOT NULL UNIQUE,
+              recipient TEXT NOT NULL,
+              email TEXT NOT NULL DEFAULT '',
+              queued_at INTEGER NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              next_attempt_at INTEGER NOT NULL DEFAULT 0,
+              sent_at INTEGER NOT NULL DEFAULT 0,
+              error TEXT NOT NULL DEFAULT ''
+            );
+            -- 驳回后修改重提：新申请指向被驳回的原申请
+            CREATE TABLE IF NOT EXISTS outbound_links (
+              id TEXT PRIMARY KEY REFERENCES outbound_transfers(id) ON DELETE CASCADE,
+              supersedes_id TEXT NOT NULL,
+              created_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS channel_policies (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               priority INTEGER NOT NULL DEFAULT 0,
@@ -496,6 +565,12 @@ class Store:
                 db.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
             if "allowed_zones" not in user_columns:
                 db.execute("ALTER TABLE users ADD COLUMN allowed_zones TEXT NOT NULL DEFAULT '[]'")
+            # v14 → v15：用户邮箱（审批等通知用）。经 SSO 登录时取自身份源的 email 声明，也可由管理员填写。
+            if "email" not in user_columns:
+                db.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+            upload_columns = {row[1] for row in db.execute("PRAGMA table_info(upload_sessions)").fetchall()}
+            if "supersedes" not in upload_columns:
+                db.execute("ALTER TABLE upload_sessions ADD COLUMN supersedes TEXT")
                 db.execute("UPDATE users SET role='admin' WHERE global_admin=1 AND role='user'")
                 db.execute("UPDATE users SET role='approver' WHERE approver=1 AND role='user' AND global_admin=0")
 

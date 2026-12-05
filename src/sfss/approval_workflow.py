@@ -1,0 +1,385 @@
+"""平台内多级审批：独立于企业微信，只用于外发（红区 → 绿区）。
+
+- 流程定义存在数据库里，由管理台配置：有序的级别，每级指定审批人，逐级审批；同级有多人时任一人处理即通过。
+- 每次外发申请在发起时保存一份流程快照，之后修改流程不影响进行中的申请。
+- 审批历史逐条留痕；驳回后申请人可以修改文件重新提交，新旧申请的关联记在 outbound_links。
+- 通知有两种：页面待办（按当前级别的审批人查询），以及邮件（approval_notifications 排队，由维护任务发送）。
+
+这里只有数据与规则；外发状态机的推进（放行、过期等）仍由 service.Outbound… 完成。
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Dict, List, Optional, Tuple
+
+from .auth import valid_username
+
+PROVIDER = "workflow"
+MAX_LEVELS = 10
+MAX_APPROVERS_PER_LEVEL = 20
+MAX_MINUTES = 60 * 24 * 30
+# 邮件重试的退避：失败后按 1、2、4… 分钟延后，最多六次；之后不再尝试，错误留在记录里供管理员查看。
+MAX_DELIVERY_ATTEMPTS = 6
+NEVER = 2147483647
+
+EMAIL_DEFAULTS = {"notify": False, "host": "", "port": 587, "security": "starttls",
+                  "username": "", "sender": "", "portal_url": ""}
+
+
+def definition(store) -> Dict:
+    """当前配置的流程（给管理台显示与校验用）。没有配置过时返回一份停用的空流程。"""
+    row = store.one("SELECT * FROM approval_workflows WHERE id=1")
+    levels = []
+    for level in store.all("SELECT id, level_order, name FROM approval_levels WHERE workflow_id=1 ORDER BY level_order"):
+        approvers = [item["username"] for item in store.all(
+            "SELECT username FROM approval_level_approvers WHERE level_id=? ORDER BY username", (level["id"],))]
+        levels.append({"order": level["level_order"], "name": level["name"], "approvers": approvers})
+    result = {"enabled": False, "name": "", "remind_after_minutes": 0, "remind_repeat_minutes": 0,
+              "levels": levels, "email": dict(EMAIL_DEFAULTS), "updated_at": 0, "updated_by": "system"}
+    if row:
+        result.update({"enabled": bool(row["enabled"]), "name": row["name"],
+                       "remind_after_minutes": row["remind_after_minutes"],
+                       "remind_repeat_minutes": row["remind_repeat_minutes"],
+                       "email": {"notify": bool(row["email_notify"]), "host": row["smtp_host"], "port": row["smtp_port"],
+                                 "security": row["smtp_security"], "username": row["smtp_username"],
+                                 "sender": row["smtp_sender"], "portal_url": row["portal_url"]},
+                       "updated_at": row["updated_at"], "updated_by": row["updated_by"]})
+    return result
+
+
+class WorkflowError(ValueError):
+    def __init__(self, errors: List[str]):
+        super().__init__("; ".join(errors))
+        self.errors = errors
+
+
+def _text(value, label, limit, errors, *, required=False, default=""):
+    text = str(value if value is not None else "").strip()
+    if any(ord(character) < 32 or ord(character) == 127 for character in text):
+        errors.append(f"{label}不能包含控制字符")
+        return default
+    if len(text) > limit:
+        errors.append(f"{label}最多 {limit} 个字符")
+        return default
+    if required and not text:
+        errors.append(f"必须填写{label}")
+    return text or default
+
+
+def _integer(value, label, low, high, errors, *, default=0):
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        errors.append(f"{label}必须是整数")
+        return default
+    if not low <= number <= high:
+        errors.append(f"{label}必须在 {low} 到 {high} 之间")
+        return default
+    return number
+
+
+def validate(data: Dict) -> Dict:
+    """校验并规范化管理台提交的流程；任何一项不合法都整体拒绝（WorkflowError，带全部原因）。"""
+    data = data if isinstance(data, dict) else {}
+    errors: List[str] = []
+    enabled = bool(data.get("enabled"))
+    name = _text(data.get("name"), "流程名称", 64, errors)
+    remind_after = _integer(data.get("remind_after_minutes"), "提醒时间（分钟）", 0, MAX_MINUTES, errors)
+    remind_repeat = _integer(data.get("remind_repeat_minutes"), "重复提醒间隔（分钟）", 0, MAX_MINUTES, errors)
+    if remind_repeat and not remind_after:
+        errors.append("设置了重复提醒间隔就必须设置提醒时间")
+
+    raw_levels = data.get("levels")
+    if not isinstance(raw_levels, list):
+        raw_levels = []
+        errors.append("审批级别必须是一个列表")
+    if len(raw_levels) > MAX_LEVELS:
+        errors.append(f"最多 {MAX_LEVELS} 个审批级别")
+        raw_levels = raw_levels[:MAX_LEVELS]
+    levels: List[Dict] = []
+    seen_people = {}
+    for index, raw in enumerate(raw_levels, 1):
+        raw = raw if isinstance(raw, dict) else {}
+        approvers = raw.get("approvers")
+        approvers = [str(item).strip() for item in approvers if str(item).strip()] if isinstance(approvers, list) else []
+        unique = []
+        for username in approvers:
+            if username not in unique:
+                unique.append(username)
+        if enabled and not unique:
+            errors.append(f"第 {index} 级至少指定一名审批人")
+        if len(unique) > MAX_APPROVERS_PER_LEVEL:
+            errors.append(f"第 {index} 级的审批人最多 {MAX_APPROVERS_PER_LEVEL} 名")
+        for username in unique:
+            if not valid_username(username):
+                errors.append(f"第 {index} 级的审批人“{username}”不是合法的账号名")
+            elif username in seen_people:
+                errors.append(f"“{username}”不能同时是第 {seen_people[username]} 级和第 {index} 级的审批人")
+            else:
+                seen_people[username] = index
+        levels.append({"order": index, "name": _text(raw.get("name"), f"第 {index} 级的名称", 32, errors,
+                                                     default=f"第 {index} 级"), "approvers": unique})
+    if enabled and not levels:
+        errors.append("启用的流程至少需要一个审批级别")
+
+    email = data.get("email") if isinstance(data.get("email"), dict) else {}
+    host = _text(email.get("host"), "邮件服务器", 253, errors)
+    if host and ("://" in host or "/" in host or " " in host):
+        errors.append("邮件服务器只填主机名，不带协议和路径")
+    security = str(email.get("security") or EMAIL_DEFAULTS["security"])
+    if security not in ("starttls", "ssl"):
+        errors.append("邮件加密方式必须是 starttls 或 ssl")
+        security = EMAIL_DEFAULTS["security"]
+    sender = _text(email.get("sender"), "发件人", 254, errors)
+    if sender and not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", sender):
+        errors.append("发件人必须是一个邮件地址")
+    portal_url = _text(email.get("portal_url"), "门户地址", 200, errors)
+    if portal_url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?", portal_url):
+        errors.append("门户地址必须是以 https:// 开头的地址")
+    notify = bool(email.get("notify"))
+    if notify and enabled:
+        if not host:
+            errors.append("启用邮件通知必须填写邮件服务器")
+        if not sender:
+            errors.append("启用邮件通知必须填写发件人")
+    clean = {
+        "enabled": enabled, "name": name, "remind_after_minutes": remind_after, "remind_repeat_minutes": remind_repeat,
+        "levels": levels,
+        "email": {"notify": notify, "host": host, "port": _integer(email.get("port"), "邮件端口", 1, 65535, errors,
+                                                                default=EMAIL_DEFAULTS["port"]),
+                  "security": security, "username": _text(email.get("username"), "邮件账号", 128, errors),
+                  "sender": sender, "portal_url": portal_url},
+    }
+    if errors:
+        raise WorkflowError(errors)
+    return clean
+
+
+def save(store, clean: Dict, actor: str, audit=None) -> Dict:
+    """整体替换流程定义（级别与审批人随之重建）。"""
+    now = int(time.time())
+    statements: List[Tuple] = [(
+        "INSERT INTO approval_workflows(id,enabled,name,remind_after_minutes,remind_repeat_minutes,email_notify,"
+        "smtp_host,smtp_port,smtp_security,smtp_username,smtp_sender,portal_url,updated_at,updated_by) "
+        "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,name=excluded.name,"
+        "remind_after_minutes=excluded.remind_after_minutes,remind_repeat_minutes=excluded.remind_repeat_minutes,"
+        "email_notify=excluded.email_notify,smtp_host=excluded.smtp_host,smtp_port=excluded.smtp_port,"
+        "smtp_security=excluded.smtp_security,smtp_username=excluded.smtp_username,smtp_sender=excluded.smtp_sender,"
+        "portal_url=excluded.portal_url,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+        (int(clean["enabled"]), clean["name"], clean["remind_after_minutes"], clean["remind_repeat_minutes"],
+         int(clean["email"]["notify"]), clean["email"]["host"], clean["email"]["port"], clean["email"]["security"],
+         clean["email"]["username"], clean["email"]["sender"], clean["email"]["portal_url"], now, actor)),
+        ("DELETE FROM approval_levels WHERE workflow_id=1", ()),
+    ]
+    for level in clean["levels"]:
+        statements.append(("INSERT INTO approval_levels(workflow_id,level_order,name) VALUES(1,?,?)",
+                           (level["order"], level["name"])))
+    if audit is None:
+        store.transaction(statements)
+    else:
+        store.transaction_audited(tuple(statements), audit=audit)
+    # 审批人挂在新建的级别上，需要知道各级别的自增 id，所以在级别写入之后再登记。
+    links = []
+    for level in store.all("SELECT id, level_order FROM approval_levels WHERE workflow_id=1"):
+        for username in next(item["approvers"] for item in clean["levels"] if item["order"] == level["level_order"]):
+            links.append(("INSERT INTO approval_level_approvers(level_id,username) VALUES(?,?)", (level["id"], username)))
+    if links:
+        store.transaction(tuple(links))
+    return definition(store)
+
+
+def snapshot(store) -> Optional[Dict]:
+    """发起申请时使用的流程快照；流程停用或不可用时返回 None。"""
+    current = definition(store)
+    if not current["enabled"] or not current["levels"]:
+        return None
+    if any(not level["approvers"] for level in current["levels"]):
+        return None
+    return {"name": current["name"], "remind_after_minutes": current["remind_after_minutes"],
+            "remind_repeat_minutes": current["remind_repeat_minutes"],
+            "levels": [{"order": level["order"], "name": level["name"], "approvers": list(level["approvers"])}
+                       for level in current["levels"]]}
+
+
+def approvers_of(current: Dict, level: int) -> List[str]:
+    for item in current.get("levels", []):
+        if item["order"] == level:
+            return list(item["approvers"])
+    return []
+
+
+def start(store, transfer: Dict, snap: Dict, now: int = None) -> str:
+    """为一个已通过扫描与分类的外发文件发起审批；返回写进 transfer 的 approval_id。"""
+    now = int(time.time()) if now is None else now
+    store.execute_audited(
+        "INSERT INTO approval_requests(id,snapshot,current_level,state,level_entered_at,created_at,updated_at) "
+        "VALUES(?,?,1,'pending',?,?,?)", (transfer["id"], json.dumps(snap, ensure_ascii=False, sort_keys=True), now, now, now),
+        error="approval request could not be created", audit={
+            "request_id": f"approval-start-{transfer['id']}", "actor": transfer["uploader"], "action": "approval.started",
+            "object_id": transfer["id"], "outcome": "success", "source_zone": "local", "remote_addr": "local",
+            "details": {"levels": [level["name"] for level in snap["levels"]],
+                        "approvers": approvers_of(snap, 1)}})
+    queue(store, transfer["id"], "pending", approvers_of(snap, 1), level=1, now=now)
+    return f"{PROVIDER}:{transfer['id']}"
+
+
+def request(store, transfer_id: str) -> Optional[Dict]:
+    """审批实例：状态、当前级别、当前级别的审批人、完整历史。"""
+    row = store.one("SELECT * FROM approval_requests WHERE id=?", (transfer_id,))
+    if not row:
+        return None
+    snap = json.loads(row["snapshot"] or "{}")
+    history = [dict(step) for step in store.all(
+        "SELECT level_order, username, decision, comment, created_at FROM approval_steps WHERE request_id=? ORDER BY id",
+        (transfer_id,))]
+    current = next((level for level in snap.get("levels", []) if level["order"] == row["current_level"]), None)
+    return {"state": row["state"], "current_level": row["current_level"], "level_count": len(snap.get("levels", [])),
+            "level_name": current["name"] if current else "", "approvers": approvers_of(snap, row["current_level"]),
+            "workflow_name": snap.get("name", ""), "level_entered_at": row["level_entered_at"],
+            "reminded_count": row["reminded_count"], "created_at": row["created_at"], "history": history}
+
+
+def is_approver(store, username: str) -> bool:
+    return bool(store.one("SELECT 1 AS ok FROM approval_level_approvers WHERE username=?", (username,)))
+
+
+def is_designated(store, username: str) -> bool:
+    """是否为审批人：流程定义里有这个人，或进行中的申请里仍有等他处理的级别。
+
+    后一种情况覆盖“流程改了、人被换掉，但他在途的申请还没办完”：否则这些申请会显示给一个进不了待办页的人。
+    """
+    return is_approver(store, username) or bool(pending_for(store, username))
+
+
+def check_approvers(store, clean: Dict) -> None:
+    """审批人必须是能登录处理待办的人：服务账号（自动化传输用的令牌身份）不能作为审批人。"""
+    people = sorted({name for level in clean["levels"] for name in level["approvers"]})
+    rows = store.all("SELECT username FROM users WHERE principal_type<>'human' AND username IN (%s)"
+                     % ",".join("?" * len(people)), people) if people else []
+    if rows:
+        raise WorkflowError(["服务账号不能作为审批人：" + "、".join(row["username"] for row in rows)])
+
+
+def pending_for(store, username: str) -> List[Dict]:
+    """页面待办：当前级别的审批人里有这个人的、仍在审批中的申请。
+
+    附带审批人判断时要看的证据（类型、哈希、扫描结论、外发用途）；文件内容不在这里，也不经区域门户下发。
+    """
+    result = []
+    rows = store.all("SELECT r.id, r.snapshot, r.current_level, r.level_entered_at, r.created_at, r.reminded_count, "
+                     "t.filename, t.uploader, t.size, t.sha256, t.media_type, t.type_conflict, t.scan_detail, "
+                     "t.classification, t.purpose, t.approval_expires_at "
+                     "FROM approval_requests r JOIN outbound_transfers t ON t.id=r.id "
+                     "WHERE r.state='pending' AND t.state='pending_approval' ORDER BY r.created_at")
+    for row in rows:
+        snap = json.loads(row["snapshot"] or "{}")
+        if username not in approvers_of(snap, row["current_level"]):
+            continue
+        current = next((level for level in snap.get("levels", []) if level["order"] == row["current_level"]), {})
+        result.append({"id": row["id"], "filename": row["filename"], "uploader": row["uploader"], "size": row["size"],
+                       "sha256": row["sha256"], "media_type": row["media_type"], "type_conflict": row["type_conflict"],
+                       "scan_detail": row["scan_detail"], "classification": row["classification"], "purpose": row["purpose"],
+                       "approval_expires_at": row["approval_expires_at"], "current_level": row["current_level"],
+                       "level_count": len(snap.get("levels", [])), "level_name": current.get("name", ""),
+                       "approvers": approvers_of(snap, row["current_level"]), "level_entered_at": row["level_entered_at"],
+                       "created_at": row["created_at"], "reminded_count": row["reminded_count"]})
+    return result
+
+
+def record_decision(store, transfer_id: str, level: int, username: str, decision: str, comment: str, now: int = None) -> None:
+    now = int(time.time()) if now is None else now
+    store.execute("INSERT INTO approval_steps(request_id,level_order,username,decision,comment,created_at) VALUES(?,?,?,?,?,?)",
+                  (transfer_id, level, username, decision, comment, now))
+
+
+def advance(store, transfer_id: str, level: int, now: int = None) -> None:
+    now = int(time.time()) if now is None else now
+    store.execute("UPDATE approval_requests SET current_level=?, level_entered_at=?, reminded_count=0, last_reminded_at=0, "
+                  "updated_at=? WHERE id=?", (level, now, now, transfer_id))
+
+
+def finish(store, transfer_id: str, state: str, now: int = None) -> None:
+    now = int(time.time()) if now is None else now
+    store.execute("UPDATE approval_requests SET state=?, updated_at=? WHERE id=?", (state, now, transfer_id))
+
+
+def queue(store, transfer_id: str, kind: str, recipients: List[str], *, level: int = 0, seq: int = 0,
+          now: int = None) -> int:
+    """把一封通知排进发送队列。dedup_key 保证同一级别、同一种通知、同一个人只排一次；提醒按次数区分。"""
+    now = int(time.time()) if now is None else now
+    count = 0
+    for username in recipients:
+        user = store.one("SELECT email FROM users WHERE username=?", (username,))
+        key = f"{kind}:{transfer_id}:{level}:{seq}:{username}"          # 提醒按第几次区分
+        try:
+            store.execute("INSERT INTO approval_notifications(request_id,kind,dedup_key,recipient,email,queued_at,next_attempt_at) "
+                          "VALUES(?,?,?,?,?,?,?)", (transfer_id, kind, key, username, (user or {}).get("email", ""), now, now))
+            count += 1
+        except Exception:
+            # 重复排队（同一级别已通知过）直接忽略；其它错误照常抛出
+            if store.one("SELECT 1 AS ok FROM approval_notifications WHERE dedup_key=?", (key,)):
+                continue
+            raise
+    return count
+
+
+def due_reminders(store, now: int = None) -> List[Dict]:
+    """到了提醒时间的审批中申请：每个级别在停留超过设定时间后提醒一次（设了间隔则重复）。返回并记账。"""
+    now = int(time.time()) if now is None else now
+    due = []
+    rows = store.all("SELECT id, snapshot, current_level, level_entered_at, reminded_count, last_reminded_at "
+                     "FROM approval_requests WHERE state='pending'")
+    for row in rows:
+        snap = json.loads(row["snapshot"] or "{}")
+        after = int(snap.get("remind_after_minutes") or 0)
+        repeat = int(snap.get("remind_repeat_minutes") or 0)
+        if after <= 0 or (row["reminded_count"] and not repeat):
+            continue
+        interval = after if not row["reminded_count"] else repeat
+        since = row["level_entered_at"] if not row["reminded_count"] else row["last_reminded_at"]
+        if now - since < interval * 60:
+            continue
+        count = row["reminded_count"] + 1
+        store.execute("UPDATE approval_requests SET reminded_count=?, last_reminded_at=?, updated_at=? WHERE id=?",
+                      (count, now, now, row["id"]))
+        due.append({"id": row["id"], "level": row["current_level"], "count": count,
+                    "approvers": approvers_of(snap, row["current_level"])})
+    return due
+
+
+def link(store, new_id: str, old_id: str, now: int = None) -> None:
+    now = int(time.time()) if now is None else now
+    store.execute("INSERT INTO outbound_links(id,supersedes_id,created_at) VALUES(?,?,?)", (new_id, old_id, now))
+
+
+def links(store, transfer_id: str) -> Dict:
+    """重新提交的关联：supersedes 是它取代的那次申请，superseded_by 是取代它的那次。"""
+    row = store.one("SELECT supersedes_id FROM outbound_links WHERE id=?", (transfer_id,))
+    newer = store.one("SELECT id FROM outbound_links WHERE supersedes_id=? ORDER BY created_at DESC LIMIT 1", (transfer_id,))
+    return {"supersedes": row["supersedes_id"] if row else None, "superseded_by": newer["id"] if newer else None}
+
+
+def resubmittable(store, transfer_id: str, actor: str) -> Dict:
+    """被驳回且属于本人的申请才能重新提交；文件必须还在。"""
+    transfer = store.one("SELECT id, uploader, state, storage_path FROM outbound_transfers WHERE id=?", (transfer_id,))
+    if not transfer or transfer["uploader"] != actor:
+        raise WorkflowError(["只能重新提交本人的外发申请"])
+    if transfer["state"] != "approval_rejected":
+        raise WorkflowError(["只有被驳回的外发申请才能重新提交"])
+    if not transfer["storage_path"]:
+        raise WorkflowError(["原申请的文件已按保留策略清除，请作为新的外发申请重新上传"])
+    return dict(transfer)
+
+
+def delivery_problems(store) -> List[Dict]:
+    """最近没送到、也不会再自己变好的邮件（给管理台显示）：还在重试的，和已经停止重试的（超过次数、
+    没有邮箱地址、邮件未启用）。附带申请的文件名，管理员看得出是哪一份申请的通知。"""
+    return [dict(row) for row in store.all(
+        "SELECT n.request_id, t.filename, n.kind, n.recipient, n.attempts, n.error, n.queued_at, "
+        "CASE WHEN n.next_attempt_at>=? THEN 'stopped' ELSE 'retrying' END AS delivery_state "
+        "FROM approval_notifications n JOIN outbound_transfers t ON t.id=n.request_id "
+        "WHERE n.error<>'' AND n.sent_at=0 ORDER BY n.id DESC LIMIT 50", (NEVER,))]

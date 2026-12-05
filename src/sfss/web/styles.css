@@ -384,13 +384,14 @@ dialog::backdrop { background: var(--xt-backdrop) }
   .console { grid-template-columns: 1fr }
   .sidenav { position: static; height: auto; flex-direction: row; flex-wrap: wrap; gap: 6px;
              border-right: 0; border-bottom: 1px solid var(--xt-card-border) }
-  .nav-group { display: flex; align-items: center; gap: 6px; margin: 0 }
+  /* 横向导航：一组放不下时在组内折行，导航项保持完整（不收缩成只剩图标）。 */
+  .nav-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 }
   .nav-group-toggle { display: none }
   .nav-group.collapsed .nav-group-items { display: grid }
   .nav-group-items { display: contents }
   .nav-group:after { content: "·"; color: var(--xt-text-muted); margin: 0 2px }
   .nav-group:last-child:after { content: "" }
-  .nav-item { width: auto; padding: 8px 11px }
+  .nav-item { flex: none; width: auto; padding: 8px 11px }
   .nav-item.active:before { display: none }
   .sidenav-foot { display: none }
   .zone-brief-item { grid-template-columns: 1fr; gap: 6px }
@@ -513,3 +514,25 @@ dialog::backdrop { background: var(--xt-backdrop) }
   .channel-meta { grid-template-columns: 1fr }
   .channel-meta dd { margin-bottom: 6px }
 }
+
+/* ---------- 审批：待办徽标、审批进度、流程配置里的级别编辑、审批意见对话框 ---------- */
+.count-badge { margin-left: 6px; padding: 0 7px; border-radius: 999px; font-size: 13px; font-weight: 700; line-height: 20px;
+  color: var(--xt-text-inverse); background: var(--xt-brand); font-variant-numeric: tabular-nums }
+.approval-progress { display: block; margin-top: 4px; color: var(--xt-text-muted); max-width: 320px; white-space: normal }
+.provider-note { font-weight: 400; color: var(--xt-text-muted) }
+.approval-levels { display: grid; gap: 12px; padding: 4px 20px 16px }
+.approval-level { display: grid; grid-template-columns: 28px minmax(140px, 1fr) minmax(220px, 2fr) auto; gap: 12px;
+  align-items: end; padding: 12px; border: 1px solid var(--xt-divider); border-radius: var(--xt-radius-standard);
+  background: var(--xt-bg) }
+.approval-level label { display: grid; gap: 6px; font-size: 13px; font-weight: 700 }
+.approval-level input, .approval-level select { border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard);
+  padding: 8px 10px; font-size: 13px; background: var(--xt-surface); color: var(--xt-text); min-height: var(--xt-touch) }
+.approval-level-order { font-size: 16px; font-weight: 800; color: var(--xt-text-muted); align-self: center }
+.approval-level .small-action { margin-right: 0 }
+.decision-comment { display: block; font-size: 13px; font-weight: 700; margin: 14px 0 16px }
+.decision-comment textarea { display: block; width: 100%; margin-top: 6px; border: 1px solid var(--xt-border);
+  border-radius: var(--xt-radius-standard); padding: 10px 12px; font: inherit; font-size: 14px; font-weight: 400;
+  background: var(--xt-surface); color: var(--xt-text); resize: vertical }
+.decision-comment textarea:focus-visible { outline: none; border-color: var(--xt-accent-strong) }
+.decision-actions { gap: 10px }
+@media (max-width: 767px) { .approval-level { grid-template-columns: 1fr } }

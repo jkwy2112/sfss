@@ -150,6 +150,12 @@ AUDIT_ACTIONS: Dict[str, str] = {
     'upload.session.completed': '完成上传会话',
     'upload.session.completion_reset': '重置上传会话',
     'upload.session.expired': '上传会话过期',
+    'approval.started': '发起外发审批',
+    'approval.decision': '外发审批决定',
+    'approval.pending.list': '查看待我审批',
+    'admin.approval_workflow.read': '查看审批流程',
+    'admin.approval_workflow.update': '修改审批流程',
+    'admin.approval_requests.read': '查看审批申请',
 }
 
 # 部署模式
@@ -209,7 +215,23 @@ PAGES: Dict[str, str] = {
     'role-mgmt': '角色管理',
     'system-tokens': '服务令牌',
     'storage-mgmt': '存储管理',
+    'approval-flow': '审批流程',
+    'approvals': '待我审批',
 }
+
+# 审批：提供者与申请状态
+APPROVAL_PROVIDERS: Dict[str, str] = {'local': '本地审批', 'wecom': '企业微信', 'workflow': '审批流程（平台内逐级审批）'}
+APPROVAL_STATES: Dict[str, str] = {'pending': '审批中', 'approved': '已通过', 'rejected': '已驳回', 'expired': '已过期'}
+# 审批人在某一级做出的决定
+APPROVAL_DECISIONS: Dict[str, str] = {'approved': '批准', 'rejected': '拒绝'}
+# 通知类型（站内待办与邮件共用）
+APPROVAL_NOTICES: Dict[str, str] = {'pending': '待审批通知', 'reminder': '超时提醒', 'next_level': '进入下一级通知',
+                                    'approved': '已批准通知', 'rejected': '已驳回通知', 'expired': '已过期通知'}
+# 一封通知的投递状态：等待重试，或已停止重试（超过次数、没有邮箱地址、邮件未启用）
+APPROVAL_DELIVERY: Dict[str, str] = {'retrying': '等待重试', 'stopped': '已停止重试'}
+# 邮件服务器的加密方式
+SMTP_SECURITY: Dict[str, str] = {'starttls': 'STARTTLS（587 等端口）', 'ssl': 'SSL/TLS（465 等端口）'}
+
 
 # 审计记录里的结果与位置（“区域”一列除区域外还会出现隔离区、维护任务、启动过程等）
 AUDIT_OUTCOMES: Dict[str, str] = {
@@ -233,8 +255,11 @@ DATA_PORTAL_LOGIN = "登录{name}文件门户"
 def vocabulary() -> Dict[str, dict]:
     """下发给前端的全部显示文字。"""
     return {
-        "zones": ZONES, "capabilities": CAPABILITIES, "kinds": KINDS, "zone_sources": ZONE_SOURCES, "zone_health": ZONE_HEALTH, "object_states": OBJECT_STATES, "outbound_states": OUTBOUND_STATES, "audit_actions": AUDIT_ACTIONS, "deployment_modes": DEPLOYMENT_MODES, "directions": DIRECTIONS, "scanners": SCANNERS, "scanner_details": SCANNER_DETAILS, "pages": PAGES, "audit_outcomes": AUDIT_OUTCOMES, "audit_places": AUDIT_PLACES,
+        "zones": ZONES, "capabilities": CAPABILITIES, "kinds": KINDS, "zone_sources": ZONE_SOURCES, "zone_health": ZONE_HEALTH, "object_states": OBJECT_STATES, "outbound_states": OUTBOUND_STATES, "audit_actions": AUDIT_ACTIONS, "deployment_modes": DEPLOYMENT_MODES, "directions": DIRECTIONS, "scanners": SCANNERS, "scanner_details": SCANNER_DETAILS, "pages": PAGES, "approval_providers": APPROVAL_PROVIDERS, "approval_states": APPROVAL_STATES, "audit_outcomes": AUDIT_OUTCOMES, "audit_places": AUDIT_PLACES,
         "object_state_order": OBJECT_STATE_ORDER, "outbound_state_order": OUTBOUND_STATE_ORDER,
+        "approval_providers": APPROVAL_PROVIDERS, "approval_states": APPROVAL_STATES,
+        "approval_decisions": APPROVAL_DECISIONS, "approval_notices": APPROVAL_NOTICES,
+        "approval_delivery": APPROVAL_DELIVERY, "smtp_security": SMTP_SECURITY,
         "portal_titles": {**PORTAL_TITLES, **{
             zone_id: {"brand": DATA_PORTAL_BRAND.format(name=name), "login": DATA_PORTAL_LOGIN.format(name=name)}
             for zone_id, name in ZONES.items() if zone_id not in PORTAL_TITLES and zone_id != "development"}},

@@ -17,6 +17,7 @@ from .config import Settings
 from .db import MutationConflictError, Store
 from . import access_policy
 from . import labels
+from . import approval_workflow, notify_email
 from .jobs import JobQueue
 from .payload_store import StorageError, StorageIntegrityError, build_payload_store
 from .scanners import Scanner
@@ -237,7 +238,7 @@ class SFSSService:
 
     def create_upload_session(self, direction: str, filename: str, total_size: int,
                               actor: str, expected_sha256: Optional[str] = None,
-                              purpose: Optional[str] = None, audit=None) -> Dict:
+                              purpose: Optional[str] = None, audit=None, supersedes: Optional[str] = None) -> Dict:
         self.require_workflow(direction)
         self._require_active_user(actor)
         if direction == "outbound" and not self.outbound_policy()["enabled"]:
@@ -247,6 +248,10 @@ class SFSSService:
         if not self._valid_filename(filename):
             raise ServiceError(400, "invalid filename")
         justification = self._validated_purpose(direction, purpose)
+        if direction == "outbound" and supersedes:
+            # 驳回后修改重提：只能重新提交本人的、被驳回的申请，且原文件必须还在。
+            try: approval_workflow.resubmittable(self.store, str(supersedes), actor)
+            except approval_workflow.WorkflowError as exc: raise ServiceError(409, exc.errors[0]) from exc
         maximum = int(self.store.get_config("max_upload_bytes", str(self.settings.max_upload_bytes)))
         if total_size <= 0 or total_size > maximum:
             raise ServiceError(413, "invalid or excessive file size")
@@ -289,9 +294,10 @@ class SFSSService:
             target.mkdir(mode=0o700)
             try:
                 statement = (
-                    "INSERT INTO upload_sessions(id,actor,direction,filename,total_size,chunk_size,expected_sha256,purpose,state,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO upload_sessions(id,actor,direction,filename,total_size,chunk_size,expected_sha256,purpose,state,created_at,updated_at,expires_at,supersedes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (upload_id, actor, direction, filename, total_size, chunk_size, expected,
-                     justification, "uploading", now, now, now + max(300, session_ttl)),
+                     justification, "uploading", now, now, now + max(300, session_ttl),
+                     str(supersedes) if direction == "outbound" and supersedes else None),
                 )
                 audited = (dict(audit) if audit is not None else {
                     "request_id":f"upload-session-created-{upload_id}", "actor":actor,
@@ -558,6 +564,8 @@ class SFSSService:
                         "purpose":session.get("purpose") or ""}})
         except Exception:
             shutil.rmtree(target_dir, ignore_errors=True); raise
+        if session.get("supersedes"):
+            approval_workflow.link(self.store, object_id, session["supersedes"])
         return self.get_outbound(object_id)
 
     def outbound_policy(self) -> Dict:
@@ -628,7 +636,9 @@ class SFSSService:
         if not isinstance(allowed, list) or not allowed or not set(allowed).issubset({"GDS", "FPGA_BITFILE", "GENERAL"}):
             raise ServiceError(400, "invalid outbound classifications")
         provider = str(data.get("approval_provider", "local"))
-        if provider not in {"local", "wecom"}: raise ServiceError(400, "invalid approval provider")
+        if provider not in {"local", "wecom", "workflow"}: raise ServiceError(400, "invalid approval provider")
+        if provider == "workflow" and bool(data.get("enabled", False)) and approval_workflow.snapshot(self.store) is None:
+            raise ServiceError(400, "the approval workflow is not configured: enable it with at least one level and one approver per level")
         if provider == "local" and not self.settings.allow_local_approval:
             raise ServiceError(400, "local outbound approval is disabled by the platform security policy")
         if provider == "wecom" and bool(data.get("enabled", False)):
@@ -745,16 +755,31 @@ class SFSSService:
                 "source_zone": zone_with("outbound_upload"), "destination_zone": zone_with("outbound_download"),
                 "steps": ["type_detection", *scanners, "classify", "approval", "release"],
                 "allowed_classifications": json.loads(policy["allowed_classifications"]),
-                "approval": {"provider": policy["approval_provider"], "timeout_hours": policy["approval_timeout_hours"],
-                             "timeout_label": f"{policy['approval_timeout_hours']} 小时"},
+                "approval": self._approval_summary(policy),
                 "download_ttl_hours": policy["download_ttl_hours"],
                 "upload_source_cidrs": json.loads(network["outbound_upload_cidrs"])}
         result["directions"]["outbound"] = outbound
         result["steps"] = {"type_detection": "内容类型识别", "classify": "分类", "approval": "审批", "release": "放行 / 隔离"}
         result["classifications"] = {"recognized_types_only": "全部（内容类型必须可识别）",
                                      **{name: name for name in ("GDS", "FPGA_BITFILE", "GENERAL")}}
-        result["approval_providers"] = {"local": "本地审批", "wecom": "企业微信"}
+        # 审批方式的名称与顺序都由后端下发（词汇表 labels.APPROVAL_PROVIDERS 是唯一来源）：
+        # 通道策略页和审批方式下拉框都只渲染这两项。
+        result["approval_providers"] = dict(labels.APPROVAL_PROVIDERS)
+        result["approval_provider_order"] = list(labels.APPROVAL_PROVIDERS)
         return result
+
+    def _approval_summary(self, policy: Dict) -> Dict:
+        """实际生效的审批方式：名称、时限；平台内审批流程时附带流程的名称、级别数和是否启用。"""
+        provider = policy["approval_provider"]
+        summary = {"provider": provider, "provider_label": labels.APPROVAL_PROVIDERS.get(provider, provider),
+                   "timeout_hours": policy["approval_timeout_hours"], "timeout_label": f"{policy['approval_timeout_hours']} 小时"}
+        if provider == approval_workflow.PROVIDER:
+            definition = approval_workflow.definition(self.store)
+            summary["workflow"] = {"name": definition["name"], "enabled": definition["enabled"],
+                                  "level_count": len(definition["levels"]),
+                                  # 流程没启用时申请不会等人，直接隔离：让管理员在策略表里就看到这个矛盾。
+                                  "ready": definition["enabled"] and bool(definition["levels"])}
+        return summary
 
     def outbound_transition(self, transfer_id: str, target: str, **fields):
         self.require_workflow("outbound")
@@ -787,12 +812,15 @@ class SFSSService:
         return row
 
     def upload_outbound(self, filename: str, stream: BinaryIO, size: int, actor: str,
-                        audit=None) -> Dict:
+                        audit=None, supersedes: Optional[str] = None) -> Dict:
         self.require_workflow("outbound")
         self._require_active_user(actor)
         if not self._valid_filename(filename): raise ServiceError(400, "invalid filename")
         policy = self.outbound_policy()
         if not policy["enabled"]: raise ServiceError(403, "outbound transfer is disabled by platform policy")
+        if supersedes:
+            try: approval_workflow.resubmittable(self.store, str(supersedes), actor)
+            except approval_workflow.WorkflowError as exc: raise ServiceError(409, exc.errors[0]) from exc
         maximum = int(self.store.get_config("max_upload_bytes", str(self.settings.max_upload_bytes)))
         if size <= 0 or size > maximum: raise ServiceError(413, "invalid or excessive content length")
         self.require_storage_capacity(size)
@@ -834,6 +862,7 @@ class SFSSService:
         except Exception:
             if not self.store.one("SELECT id FROM outbound_transfers WHERE id=?", (transfer_id,)): shutil.rmtree(target_dir, ignore_errors=True)
             raise
+        if supersedes: approval_workflow.link(self.store, transfer_id, str(supersedes))
         self.queue.submit(self.scan_outbound, transfer_id)
         return self.get_outbound(transfer_id)
 
@@ -992,9 +1021,16 @@ class SFSSService:
                 self.outbound_transition(transfer_id, "quarantined", classification=classification.category, scan_detail=json.dumps(details, sort_keys=True))
                 self.audit_outbound_scan(transfer, "quarantined", details); return
             self.outbound_transition(transfer_id, "classified", classification=classification.category, scan_detail=json.dumps(details, sort_keys=True))
-            provider = (LocalApprovalProvider() if policy["approval_provider"] == "local"
-                        else WeComApprovalProvider(self.settings))
-            approval_id = provider.create(self.get_outbound(transfer_id))
+            if policy["approval_provider"] == approval_workflow.PROVIDER:
+                approval_id, problem = self.start_workflow_approval(self.get_outbound(transfer_id))
+                if approval_id is None:
+                    details.append({"scanner": "approval-workflow", "status": "error", "detail": problem})
+                    self.outbound_transition(transfer_id, "quarantined", scan_detail=json.dumps(details, sort_keys=True))
+                    self.audit_outbound_scan(transfer, "quarantined", details); return
+            else:
+                provider = (LocalApprovalProvider() if policy["approval_provider"] == "local"
+                            else WeComApprovalProvider(self.settings))
+                approval_id = provider.create(self.get_outbound(transfer_id))
             self.outbound_transition(transfer_id, "pending_approval", approval_id=approval_id,
                                      approval_expires_at=int(time.time()) + int(policy["approval_timeout_hours"]) * 3600)
             self.audit_outbound_scan(transfer, "pending_approval", details)
@@ -1028,13 +1064,112 @@ class SFSSService:
           object_id=transfer["id"], outcome=outcome,
           source_zone="isolation", remote_addr="local", details={"results": details})
 
-    def decide_outbound(self, transfer_id: str, approved: bool, comment: str, actor: str) -> Dict:
+    def decide_outbound(self, transfer_id: str, approved: bool, comment: str, actor: str,
+                        via_data_zone: bool = False) -> Dict:
+        """审批决定。平台内审批流程由当前级别的指定审批人逐级处理；其余提供者沿用原有规则。"""
+        transfer = self.get_outbound(transfer_id)
+        if transfer["approval_provider"] == approval_workflow.PROVIDER:
+            return self.decide_workflow(transfer, approved, comment, actor)
+        if via_data_zone:
+            raise ServiceError(403, "approval decisions are available only from the management plane")
         if not (self.store.is_approver(actor) or self.store.is_global_admin(actor)):
             raise ServiceError(403, "platform approver required")
-        transfer = self.get_outbound(transfer_id)
         if transfer["approval_provider"] != "local":
             raise ServiceError(403, "enterprise approval transfers cannot be decided locally")
         return self._apply_outbound_decision(transfer, approved, comment, actor)
+
+    # ---- 平台内多级审批（独立于企业微信，只用于外发）-------------------------------------------
+    def start_workflow_approval(self, transfer: Dict):
+        """扫描与分类通过后发起审批：保存当时的流程快照。返回 (approval_id, 不能发起的原因)；
+        发不起时原因为一段说明，调用方据此隔离该文件，不让它去等一个没人能处理的结果。"""
+        snap = approval_workflow.snapshot(self.store)
+        if snap is None:
+            return None, "审批流程未启用或没有可用的审批人，申请未进入审批"
+        # 申请人不能审批自己的申请：每一级去掉申请人之后必须还剩至少一名审批人。
+        # 否则这份申请会停在一个只有申请人本人能处理的级别上——要么等他自批，要么干等到过期。
+        for level in snap["levels"]:
+            level["approvers"] = [name for name in level["approvers"] if name != transfer["uploader"]]
+        if any(not level["approvers"] for level in snap["levels"]):
+            return None, "审批流程里有一级除申请人外没有其他审批人，申请未进入审批"
+        return approval_workflow.start(self.store, transfer, snap), None
+
+    def decide_workflow(self, transfer: Dict, approved: bool, comment: str, actor: str) -> Dict:
+        """当前级别的指定审批人批准或驳回。批准后进入下一级；最后一级批准后放行到绿区。"""
+        transfer_id = transfer["id"]
+        comment = str(comment)
+        if len(comment) > 1000: raise ServiceError(400, "approval comment is too long")
+        request = approval_workflow.request(self.store, transfer_id)
+        if request is None: raise ServiceError(404, "approval request not found")
+        if transfer["state"] != "pending_approval" or request["state"] != "pending":
+            raise ServiceError(409, "transfer is not pending approval")
+        # 职责分离：申请人不能审批自己的申请。发起审批时申请人已从各级名单里去掉，这里再明确拒绝一次。
+        if actor == transfer["uploader"]:
+            raise ServiceError(403, "the applicant cannot decide their own request")
+        if actor not in request["approvers"]:
+            raise ServiceError(403, "only the approvers of the current level may decide this request")
+        policy = self.outbound_policy()
+        if (not policy["enabled"] or policy["approval_provider"] != transfer["approval_provider"] or
+                transfer["classification"] not in set(json.loads(policy["allowed_classifications"]))):
+            raise ServiceError(409, "current outbound policy no longer permits this transfer")
+        now = int(time.time())
+        if transfer["approval_expires_at"] <= now:
+            self.outbound_transition(transfer_id, "expired")
+            approval_workflow.finish(self.store, transfer_id, "expired", now)
+            approval_workflow.queue(self.store, transfer_id, "expired", [transfer["uploader"]])
+            raise ServiceError(409, "approval request expired")
+        level = request["current_level"]
+        approval_workflow.record_decision(self.store, transfer_id, level, actor, "approved" if approved else "rejected", comment, now)
+        self.store.audit(request_id=f"approval-decision-{transfer_id}-{level}-{now}", actor=actor,
+                         action="approval.decision", object_id=transfer_id,
+                         outcome="approved" if approved else "rejected", source_zone="isolation", remote_addr="local",
+                         details={"level": level, "level_name": request["level_name"], "comment": comment})
+        if not approved:
+            approval_workflow.finish(self.store, transfer_id, "rejected", now)
+            self.outbound_transition(transfer_id, "approval_rejected", approval_actor=actor, approval_comment=comment)
+            approval_workflow.queue(self.store, transfer_id, "rejected", [transfer["uploader"]])
+            return self.get_outbound(transfer_id)
+        if level < request["level_count"]:
+            approval_workflow.advance(self.store, transfer_id, level + 1, now)
+            nxt = approval_workflow.request(self.store, transfer_id)
+            approval_workflow.queue(self.store, transfer_id, "pending", nxt["approvers"], level=level + 1)
+            approval_workflow.queue(self.store, transfer_id, "next_level", [transfer["uploader"]])
+            return self.get_outbound(transfer_id)
+        approval_workflow.finish(self.store, transfer_id, "approved", now)
+        approved_transfer = self._apply_outbound_decision(transfer, True, comment, actor)
+        approval_workflow.queue(self.store, transfer_id, "approved", [transfer["uploader"]])
+        return approved_transfer
+
+    def smtp_password_present(self) -> bool:
+        """邮件口令文件是否就绪：只检查存在、类型与权限，不读出内容。"""
+        try:
+            info = os.stat(self.settings.smtp_password_file)
+            return stat.S_ISREG(info.st_mode) and not (stat.S_IMODE(info.st_mode) & 0o077)
+        except OSError:
+            return False
+
+    def approval_view(self, transfer_id: str):
+        """给前端显示的审批进度与历史；不是平台内审批的申请没有这一项。"""
+        return approval_workflow.request(self.store, transfer_id)
+
+    def service_approvals(self, now: int) -> Dict[str, int]:
+        """维护任务里处理审批的两件事：超时提醒排队、发送到期的邮件。任何失败都不影响审批本身。"""
+        stats = {"approval_reminders": 0, "approval_emails_sent": 0, "approval_emails_failed": 0}
+        try:
+            for reminder in approval_workflow.due_reminders(self.store, now):
+                approval_workflow.queue(self.store, reminder["id"], "reminder", reminder["approvers"],
+                                        level=reminder["level"], seq=reminder["count"], now=now)
+                stats["approval_reminders"] += 1
+            for row in self.store.all("SELECT r.id FROM approval_requests r JOIN outbound_transfers t ON t.id=r.id "
+                                      "WHERE r.state='pending' AND t.state='expired'"):
+                approval_workflow.finish(self.store, row["id"], "expired", now)
+                approval_workflow.queue(self.store, row["id"], "expired",
+                                        [self.store.one("SELECT uploader FROM outbound_transfers WHERE id=?", (row["id"],))["uploader"]])
+            result = notify_email.flush(self.store, self.settings.smtp_password_file, now)
+            stats["approval_emails_sent"] = result["sent"]
+            stats["approval_emails_failed"] = result["failed"]
+        except Exception as exc:  # 通知只是辅助：记录后继续下一次维护
+            self.last_maintenance_error = f"approval notifications: {type(exc).__name__}: {exc}"[:300]
+        return stats
 
     def _apply_outbound_decision(self, transfer: Dict, approved: bool,
                                  comment: str, actor: str) -> Dict:
@@ -1737,6 +1872,7 @@ class SFSSService:
           (now, now, now)) if self.workflow_enabled("outbound") else []
         for transfer in outbound_due:
             self.expire_outbound(transfer["id"]); stats["outbound_expired"] += 1
+        stats.update(self.service_approvals(now))
         cutoff = now - max(0, self.settings.purge_grace_seconds)
         purge_tables = (([("objects", "object.payload_purged")] if self.workflow_enabled("inbound") else []) +
                         ([("outbound_transfers", "outbound.payload_purged")] if self.workflow_enabled("outbound") else []))

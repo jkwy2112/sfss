@@ -70,6 +70,7 @@
             <button class="nav-item" data-page="transfer-upload" type="button" id="nav-upload"><span class="nav-ico">↑</span><span class="nav-label">上传文件</span></button>
             <button class="nav-item" data-page="transfer-submit" type="button" id="nav-submit"><span class="nav-ico">→</span><span class="nav-label">提交外发</span></button>
             <button class="nav-item" data-page="transfer-download" type="button" id="nav-download"><span class="nav-ico">↓</span><span class="nav-label">已放行文件</span></button>
+            <button class="nav-item" data-page="approvals" type="button" id="nav-approvals"><span class="nav-ico">✓</span><span class="nav-label">待我审批</span><span id="approvals-badge" class="count-badge" hidden></span></button>
           </div>
         </div>
 
@@ -96,6 +97,7 @@
         <div class="nav-group admin-only">
           <button class="nav-group-toggle" type="button" aria-expanded="true">系统<span class="chev">▾</span></button>
           <div class="nav-group-items">
+            <button class="nav-item" data-page="approval-flow" type="button" id="nav-approval-flow"><span class="nav-ico">✓</span><span class="nav-label">审批流程</span></button>
             <button class="nav-item" data-page="system-config" type="button"><span class="nav-ico">⚙</span><span class="nav-label">传输配置</span></button>
             <button class="nav-item" data-page="user-mgmt" type="button"><span class="nav-ico">ϖ</span><span class="nav-label">用户管理</span></button>
             <button class="nav-item" data-page="role-mgmt" type="button"><span class="nav-ico">⚿</span><span class="nav-label">角色管理</span></button>
@@ -257,10 +259,11 @@
           <div class="table-card card"><div class="table-heading"><h3>当前生效的策略</h3><span id="policy-updated">按实际配置生成</span></div>
             <div class="table-wrap"><table><thead><tr><th>#</th><th>源区域</th><th>目的区域</th><th>允许分类</th><th>检查动作</th><th>审批</th><th>有效期</th><th>来源 IP 范围</th><th>状态</th></tr></thead><tbody id="policy-rules-rows"></tbody></table></div>
             <p class="table-note">来源 IP 范围在「传输配置」的“上传来源白名单”里修改；检查动作与保留时间在同一页的“安全、扫描与大文件传输策略”里修改；外发方向的各项在下面的表单里修改。</p></div>
-          <form id="outbound-policy-form" class="card config-form" data-outbound-only><div class="config-title"><div><h3>外发通道规则 · 红⇒绿</h3><p>对所有用户生效。企业微信审批已预留；本地审批请选择 Local 本地审批。</p></div><button class="primary" type="submit">保存外发策略</button></div>
+          <form id="outbound-policy-form" class="card config-form" data-outbound-only><div class="config-title"><div><h3>外发通道规则 · 红⇒绿</h3><p>对所有用户生效。审批方式在下方选择：平台内逐级审批在「审批流程」页配置，企业微信在「企微工作流」页配置。</p></div><button class="primary" type="submit">保存外发策略</button></div>
             <div class="config-fields">
               <label class="check-label"><input id="outbound-enabled" type="checkbox"> 启用外发通道</label>
-              <label>审批提供者<select id="outbound-provider"><option value="local">Local 本地审批</option><option value="wecom">WeCom 企业微信</option></select></label>
+              <label>审批方式<!-- 选项、名称与顺序由后端下发（/v1/admin/effective-policy），页面里不写死；app.js 的 renderApprovalProviders。 -->
+                <select id="outbound-provider"></select><small id="outbound-provider-note" class="provider-note"></small></label>
               <label>审批超时（小时）<input id="outbound-approval-hours" type="number" min="1" max="720"></label>
               <label>绿区下载有效期（小时）<input id="outbound-download-hours" type="number" min="1" max="8760"></label>
               <label class="check-label"><input class="outbound-class" type="checkbox" value="GDS"> GDS</label>
@@ -328,11 +331,14 @@
           <div class="flow card"><span class="zone red">选择文件</span><i>→</i><span>扫描与分类</span><i>→</i><span>审批</span><i>→</i><span class="zone green">绿区可下载</span></div>
           <form id="outbound-upload-form" class="upload card">
             <div><h3>提交外发</h3><p>提交后进入审批流程。请填写外发用途，审批员将据此判断。</p></div>
+            <!-- 驳回后修改重提：沿用本表单，上传时带上被驳回的那次申请（app.js 的 startResubmit / cancelResubmit）。 -->
+            <input id="outbound-supersedes" type="hidden">
             <input id="outbound-file" type="file" required>
             <label class="purpose-label">外发用途（必填）<textarea id="outbound-purpose" rows="3" maxlength="500" required placeholder="交付客户 X 的 GDS 出片，工单 #12345"></textarea></label>
             <button class="primary" type="submit">提交外发审批</button>
           </form>
           <p id="outbound-upload-result" role="status" aria-live="polite"></p>
+          <p id="outbound-resubmit-note" class="table-note" role="status" aria-live="polite" hidden><span id="outbound-resubmit-text"></span> <button id="outbound-resubmit-cancel" class="secondary small-action" type="button">取消重新提交</button></p>
           <div class="table-card card">
             <div class="table-heading"><h3>我的外发记录</h3><span>状态、审批人、有效期</span></div>
             <div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>状态</th><th>详情</th><th>审批人</th><th>有效期</th><th>操作</th></tr></thead><tbody id="outbound-rows"></tbody></table></div>
@@ -364,9 +370,15 @@
 
         
 
-        <!-- 待审批外发 -->
-        <section id="page-approvals" class="page admin-page" hidden>
-          <div class="table-card card"><div class="table-heading"><h3>待审批外发</h3><span>平台审批员可处理全部待审批申请</span></div><div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>申请人</th><th>截止时间</th><th>操作</th></tr></thead><tbody id="admin-approval-rows"></tbody></table></div></div>
+<!-- 待我审批（区域门户）：待办来自 /v1/approvals/pending；审批人是域用户，在绿区、红区门户处理，
+             审批决定经 /v1/outbound/<id>/decision（app.js 末尾“审批”一节：loadApprovals、openDecisionDialog）。
+             旧的“待审批外发”管理表已并入仪表盘的外发记录与「审批流程」页的审批申请表。 -->
+        <section id="page-approvals" class="page" hidden>
+          <div class="card info"><h3>审批规则</h3><p>每一级由指定的审批人处理，同级多人任一人处理即通过；最后一级批准后文件放行到绿区。驳回时请写明需要修改什么，申请人可以修改文件后重新提交。</p></div>
+          <div class="table-card card">
+            <div class="table-heading"><h3>等我处理</h3><span id="approvals-status">只显示当前级别由你处理的申请</span></div>
+            <div class="table-wrap"><table><thead><tr><th>文件</th><th>申请人</th><th>分类</th><th>当前级别</th><th>进入本级别时间</th><th>审批时限</th><th>操作</th></tr></thead><tbody id="approval-todo-rows"></tbody></table></div>
+          </div>
         </section>
 
         <!-- 对象处置 -->
@@ -411,6 +423,38 @@
         <!-- 扫描器与病毒库 -->
         <section id="page-governance-scanners" class="page admin-page" hidden>
           <div class="card info" id="clamav-database-panel"><div class="config-title"><div><h3>ClamAV 病毒库管理</h3><p>手动检查并更新病毒库。扫描器加载的新版本会在下方显示。</p></div><div><button id="clamav-version-refresh" class="secondary" type="button">刷新版本</button><button id="clamav-database-update" class="primary" type="button" disabled>检查并更新病毒库</button></div></div><form id="clamav-database-upload-form"><label>离线病毒库文件（官方签名 CVD）<input id="clamav-database-file" type="file" accept=".cvd" required></label><label>病毒库类型<select id="clamav-database-kind"><option value="daily.cvd">daily.cvd（日更新库）</option><option value="main.cvd">main.cvd（基础库）</option><option value="bytecode.cvd">bytecode.cvd（字节码库）</option></select></label><button id="clamav-database-upload" class="secondary" type="submit" disabled>上传并验证更新</button><p>单个文件上限 512 MiB。验证官方签名、库类型和版本后才安装；上传失败保留原库。</p><p id="clamav-upload-status" role="status" aria-live="polite"></p></form><p id="clamav-database-version">正在查询版本…</p><p id="clamav-update-status" role="status" aria-live="polite"></p><details><summary>更新日志</summary><pre id="clamav-update-log" class="report-body"></pre></details></div>
+        </section>
+
+<!-- 审批流程（管理台）：流程定义存在数据库里，经 /v1/admin/approval-workflow 读写（app.js 末尾“审批流程配置”一节）。 -->
+        <section id="page-approval-flow" class="page admin-page" hidden>
+          <form id="approval-flow-form" class="card config-form">
+            <div class="config-title"><div><h3>外发审批流程</h3><p>逐级审批：每一级由指定的审批人处理，同级多人任一人处理即通过，最后一级批准后放行。申请发起时保存当时的流程，之后修改不影响进行中的申请。</p></div><button class="primary" type="submit">保存流程</button></div>
+            <div class="config-fields">
+              <label class="check-label"><input id="approval-flow-enabled" type="checkbox"> 启用审批流程</label>
+              <label>流程名称<input id="approval-flow-name" maxlength="64" placeholder="外发审批" autocomplete="off"></label>
+              <label>进入某级多久后提醒（分钟，0 表示不提醒）<input id="approval-remind-after" type="number" min="0" max="43200"></label>
+              <label>提醒重复间隔（分钟，0 表示每级只提醒一次）<input id="approval-remind-repeat" type="number" min="0" max="43200"></label>
+            </div>
+            <div class="table-heading"><h3>审批级别</h3><button class="secondary" type="button" id="approval-level-add">添加级别</button></div>
+            <p class="table-note">按从上到下的顺序逐级审批。每级至少一名审批人；同一人不能出现在两个级别；服务账号不能作为审批人。</p>
+            <div id="approval-levels" class="approval-levels"></div>
+            <div class="table-heading"><h3>邮件通知</h3></div>
+            <div class="config-fields">
+              <label class="check-label"><input id="approval-email-notify" type="checkbox"> 向审批人和申请人发送邮件</label>
+              <label>邮件服务器（主机名）<input id="approval-smtp-host" maxlength="253" placeholder="smtp.example.internal" autocomplete="off"></label>
+              <label>端口<input id="approval-smtp-port" type="number" min="1" max="65535"></label>
+              <label>加密方式<select id="approval-smtp-security"></select></label>
+              <label>邮件账号（可选）<input id="approval-smtp-username" maxlength="128" autocomplete="off"></label>
+              <label>发件人<input id="approval-smtp-sender" maxlength="254" placeholder="sfss@example.internal" autocomplete="off"></label>
+              <label>审批人门户地址（写进邮件）<input id="approval-portal-url" maxlength="200" placeholder="https://red.example.internal:8444/red" autocomplete="off"></label>
+            </div>
+            <p class="table-note" id="approval-password-status"></p>
+          </form>
+          <p id="approval-flow-status" class="table-note" role="status" aria-live="polite"></p>
+          <div class="table-card card"><div class="table-heading"><h3>未送到的邮件</h3><span>发送失败或没有邮箱地址的通知</span></div>
+            <div class="table-wrap"><table><thead><tr><th>文件</th><th>通知</th><th>收件人</th><th>投递状态</th><th>尝试次数</th><th>原因</th></tr></thead><tbody id="approval-delivery-rows"></tbody></table></div></div>
+          <div class="table-card card"><div class="table-heading"><h3>审批申请</h3><span>最近 200 条，含审批进度与处理结果</span></div>
+            <div class="table-wrap"><table><thead><tr><th>文件</th><th>申请人</th><th>审批状态</th><th>当前级别 / 处理结果</th><th>提交时间</th><th>审批时限</th></tr></thead><tbody id="approval-request-rows"></tbody></table></div></div>
         </section>
 
         <!-- 传输配置 -->

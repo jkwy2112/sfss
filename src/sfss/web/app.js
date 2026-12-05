@@ -15,6 +15,8 @@ let statusNames = {}, outboundStatusNames = {}, actionNames = {};
 let zoneNames = {}, capabilityNames = {}, kindNames = {}, zoneSourceNames = {}, zoneHealthNames = {};
 let pageNames = {}, modeNames = {}, directionNames = {}, scannerNames = {}, scannerDetailNames = {};
 let auditOutcomes = {}, auditPlaces = {}, objectStateOrder = [], outboundStateOrder = [];
+let approvalStates = {}, approvalDecisions = {}, approvalNotices = {}, approvalDelivery = {}, smtpSecurity = {};
+let approvalUsersCache = [];   // 审批流程页的审批人候选：用户管理列表里的普通账号（loadAdmin 填充）
 
 /* ---- 区域目录与显示文字：全部来自后端接口 ----
  * 登录后 /v1/me 的 zones、labels、portal_titles 字段填充这里的内容。前端不再自带区域清单、通道说明、
@@ -34,7 +36,8 @@ function applyLabels(labels){
     object_states:statusNames, outbound_states:outboundStatusNames, audit_actions:actionNames, deployment_modes:modeNames,
     directions:directionNames, scanners:scannerNames, scanner_details:scannerDetailNames, pages:pageNames,
     audit_outcomes:auditOutcomes, audit_places:auditPlaces, object_state_order:objectStateOrder,
-    outbound_state_order:outboundStateOrder} = labels);
+    outbound_state_order:outboundStateOrder, approval_states:approvalStates, approval_decisions:approvalDecisions,
+    approval_notices:approvalNotices, approval_delivery:approvalDelivery, smtp_security:smtpSecurity} = labels);
 }
 function applyServerDirectory(me){
   applyLabels(me.labels); applyServerZones(me.zones);
@@ -51,6 +54,7 @@ const PAGES = {
   "transfer-upload":    { eyebrow:"UPLOAD",     title:"上传文件",         subtitle:"上传进入隔离扫描，通过后红区可下载" },
   "transfer-submit":    { eyebrow:"SUBMIT",     title:"提交外发",         subtitle:"提交外发审批，通过后绿区可下载" },
   "transfer-download":  { eyebrow:"DOWNLOAD",   title:"已放行文件",       subtitle:"按当前区域显示可下载的已放行文件" },
+  "approvals":          { eyebrow:"APPROVALS",  title:"待我审批",         subtitle:"外发申请按审批流程逐级处理；同级任一人处理即通过" },
   "zones":              { eyebrow:"ZONES",      title:"区域总览",         subtitle:"区域是信任边界；跨区通道默认拒绝" },
   "zone-mgmt":          { eyebrow:"MANAGE",     title:"区域管理",         subtitle:"隔离容器与区域增删改（立即生效）" },
   "policy-mgmt":        { eyebrow:"MANAGE",     title:"通道策略",         subtitle:"按实际配置生成的通道策略；登记的规则只读" },
@@ -64,6 +68,7 @@ const PAGES = {
   "role-mgmt":          { eyebrow:"SYSTEM",     title:"角色管理",         subtitle:"内置角色 + 自定义角色增删改查" },
   "system-tokens":      { eyebrow:"SYSTEM",     title:"服务令牌",         subtitle:"Agent 自动化传输令牌" },
   "storage-mgmt":       { eyebrow:"SYSTEM",     title:"存储管理",         subtitle:"S3 载荷存储配置" },
+  "approval-flow":      { eyebrow:"SYSTEM",     title:"审批流程",         subtitle:"外发的逐级审批：级别、审批人、提醒与邮件通知" },
 };
 const ADMIN_PAGES = new Set(["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects","governance-sessions","governance-audit","governance-scanners","system-config","user-mgmt","role-mgmt","system-tokens","storage-mgmt"]);
 /* 角色数据全部来自后端 /v1/admin/roles，前端不写死任何角色定义 */
@@ -194,7 +199,7 @@ document.addEventListener("DOMContentLoaded",async()=>{
 });
 $("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
-function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; sessionStorage.removeItem("sfss_token"); showLogin(); }
+function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
   // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。
@@ -239,7 +244,7 @@ loadPortalTitle();
 
 $("#login-form")?.addEventListener("submit",async event=>{
   event.preventDefault(); const error=$("#login-error"); error.hidden=true;
-  try{ const result=await api("/v1/auth/login",{method:"POST",json:{username:$("#username").value,password:$("#password").value}}); state.sessionGeneration++;clearLoginForm(); state.token=result.token||"";state.cookieSession=result.session_transport==="cookie";if(state.token)sessionStorage.setItem("sfss_token",state.token);else sessionStorage.removeItem("sfss_token"); const me=await api("/v1/me");applyAuthBackend(me.auth_backend);state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
+  try{ const result=await api("/v1/auth/login",{method:"POST",json:{username:$("#username").value,password:$("#password").value}}); state.sessionGeneration++;clearLoginForm(); state.token=result.token||"";state.cookieSession=result.session_transport==="cookie";if(state.token)sessionStorage.setItem("sfss_token",state.token);else sessionStorage.removeItem("sfss_token"); const me=await api("/v1/me");applyAuthBackend(me.auth_backend);state.user=me.username;state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.approvalApprover=Boolean(me.approval_approver);state.deploymentMode=me.deployment_mode||"combined";
     if(me.role_permissions){var _rp=me.role_permissions;
       state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
         can_approve:Boolean(_rp.can_approve),
@@ -277,6 +282,10 @@ function pageVisible(page){
   if(page==="transfer-download") return !isAdmin&&(transferAllowed("inbound_download")||transferAllowed("outbound_download"));
   if(page==="zones") return hasPage||adminPages.includes("zone-mgmt");
   if(page==="dashboard") return isAdmin||adminPages.length>0;
+  // 待我审批：外发已部署，且本账号是审批流程里的指定审批人（审批人是域用户，在区域门户处理待办）
+  if(page==="approvals") return outboundAvailable()&&Boolean(state.approvalApprover);
+  // 审批流程只能由平台管理员配置（后端同样只接受平台管理员）
+  if(page==="approval-flow") return isAdmin;
   // 管理页面按角色权限过滤
   if(ADMIN_PAGES.has(page)||["zone-mgmt","policy-mgmt","wecom-mgmt"].includes(page)) return hasPage;
   return false;
@@ -344,6 +353,7 @@ async function loadPage(page){
     else if(page==="transfer-download"){
       await loadDownloadPage();
     }
+    else if(page==="approvals"){ await loadApprovals(); }
     else if(page==="zones"){ await loadZonesPage(); }
     else if(page==="zone-mgmt"){ await loadZoneMgmt(); }
     else if(page==="policy-mgmt"){ await loadPolicyMgmt(); }
@@ -352,6 +362,7 @@ async function loadPage(page){
     else if(page==="storage-mgmt"){ await loadStorageMgmt(); }
     else if(page==="system-config"){ void loadContentTypes(); }
     else if(page==="user-mgmt"||page==="role-mgmt"){ await loadAdmin(); void loadRoles(); }
+    else if(page==="approval-flow"){ await loadAdmin(); await loadApprovalFlow(); }
     else if(ADMIN_PAGES.has(page)){ await loadAdmin(); }
   }catch(err){ toast(err.message); }
 }
@@ -377,6 +388,7 @@ $("#page-refresh").onclick=async()=>{ await loadPage(state.page); toast("当前�
 
 async function renderConsole(){
   refreshNav();
+  void refreshApprovalBadge();
   await showPage("dashboard");
 }
 
@@ -578,16 +590,17 @@ async function loadAdmin(){
       if(!el.classList.contains("page")) el.hidden=!outboundOn;
     });
     let outboundPolicy=null;
-    if(outboundOn) try{outboundPolicy=await api("/v1/admin/outbound-policy");$("#outbound-enabled").checked=Boolean(outboundPolicy.enabled);const localOption=$("#outbound-provider").querySelector('option[value="local"]');localOption.disabled=!outboundPolicy.local_approval_allowed;$("#outbound-provider").value=outboundPolicy.approval_provider;$("#outbound-approval-hours").value=outboundPolicy.approval_timeout_hours;$("#outbound-download-hours").value=outboundPolicy.download_ttl_hours;document.querySelectorAll(".outbound-class").forEach(input=>input.checked=outboundPolicy.allowed_classifications.includes(input.value));}catch{}
+    if(outboundOn) try{outboundPolicy=await api("/v1/admin/outbound-policy");$("#outbound-enabled").checked=Boolean(outboundPolicy.enabled);$("#outbound-approval-hours").value=outboundPolicy.approval_timeout_hours;$("#outbound-download-hours").value=outboundPolicy.download_ttl_hours;document.querySelectorAll(".outbound-class").forEach(input=>input.checked=outboundPolicy.allowed_classifications.includes(input.value));}catch{}
     let networkPolicy=null;
     try{networkPolicy=await api("/v1/admin/network-policy");$("#inbound-cidrs").value=networkPolicy.inbound_upload_cidrs.join("\n");$("#outbound-cidrs").value=networkPolicy.outbound_upload_cidrs.join("\n");}catch{}
     try{state.effectivePolicy=await api("/v1/admin/effective-policy");}catch{state.effectivePolicy=null;}
-    renderPolicyRules(state.effectivePolicy);
+    renderPolicyRules(state.effectivePolicy);renderApprovalProviders(outboundPolicy);
     let accessPolicy=null;
     try{accessPolicy=await api("/v1/admin/access-policy");}catch{}
     renderAccessPolicy(accessPolicy);
     const summary=$("#state-summary");summary.replaceChildren();(objectStateOrder.length?objectStateOrder:Object.keys(statusNames)).forEach(key=>{const label=statusNames[key]||key;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`${directionNames.inbound||"inbound"} · ${label}`;const count=document.createElement("strong");count.textContent=data.states[key]||0;item.append(name,count);summary.append(item);});(outboundStateOrder.length?outboundStateOrder:Object.keys(outboundStatusNames)).forEach(key=>{const label=outboundStatusNames[key]||key;
     const countValue=data.outbound_states?.[key]||0;if(!countValue)return;const item=document.createElement("div");item.className="state-item";const name=document.createElement("span");name.textContent=`${directionNames.outbound||"outbound"} · ${label}`;const count=document.createElement("strong");count.textContent=countValue;item.append(name,count);summary.append(item);});
+    approvalUsersCache=data.users.filter(user=>!user.username.startsWith("system:")&&user.principal_type!=="service");
     const users=$("#admin-user-rows");users.replaceChildren();const roleLabels=roleMap;
 data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
   const tr=document.createElement("tr");
@@ -611,6 +624,7 @@ data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
     }));
     // SSO 部署：口令只能在主机上用命令设置；持有本地口令的本机应急管理员不能在网页上停用或删除
     const emergency=state.authBackend==="oidc"&&(user.local_account===1||user.local_account===true);
+    actions.append(actionButton("邮箱",()=>setUserEmail(user)));
     if(state.authBackend!=="oidc") actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));
     if(user.username!==state.user&&!emergency){
       actions.append(actionButton(user.enabled?"停用":"启用",()=>updateUser(user.username,{enabled:!user.enabled}),user.enabled));
@@ -639,7 +653,6 @@ data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
     const objects=$("#admin-object-rows");objects.replaceChildren();const managedObjects=[...data.objects.map(item=>({...item,direction:"objects"})),...(data.outbound_objects||[]).map(item=>({...item,direction:"outbound"}))];managedObjects.forEach(object=>{const tr=document.createElement("tr");const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${object.state}`;badge.textContent=(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state;status.append(badge);const actions=document.createElement("td");if(object.state==="quarantined")actions.append(actionButton("重新扫描",()=>objectAction(object,"rescan")));if(object.direction==="outbound"&&object.state==="quarantined")actions.append(actionButton("预览",()=>showOutboundPreview(object)));const expirable=object.direction==="outbound"?["pending_scan","quarantined","pending_approval","approval_rejected","released_to_green"]:["released","quarantined","rejected"];if(expirable.includes(object.state))actions.append(actionButton("立即过期",()=>objectAction(object,"expire"),true));if(!actions.childNodes.length)actions.textContent="—";tr.append(cell(object.filename),cell(object.uploader),cell(`${object.direction==="outbound"?"外发":"入站"} · ${object.media_type}`),status,scanDetailsCell(object),cell(formatSize(object.size)),actions);objects.append(tr);});
     if(state.page==="user-mgmt","role-mgmt") void loadRoles();
     renderPendingApprovals(data.pending_approvals||[]);
-    const approvals=$("#admin-approval-rows");approvals.replaceChildren();(data.pending_approvals||[]).forEach(transfer=>{const tr=document.createElement("tr");const actions=document.createElement("td");actions.append(actionButton("证据",()=>showApprovalEvidence(transfer)));actions.append(actionButton("预览",()=>showOutboundPreview(transfer)));actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));tr.append(cell(transfer.filename),cell(transfer.classification||"—"),cell(transfer.uploader),cell(transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"),actions);approvals.append(tr);});
     const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(auditOutcomes[event.outcome]||event.outcome),cell(zoneNames[event.source_zone]||auditPlaces[event.source_zone]||event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));const detail=cell("");detail.append(actionButton("查看原因 / 详情",()=>showAuditDetail(event)));tr.append(detail);rows.append(tr);});};
     renderEvents("#admin-event-rows",(data.events||[]).slice(0,8));
     try{const audit=await api("/v1/admin/audit");renderEvents("#admin-audit-rows",audit.events||[]);}catch(err){const rows=$("#admin-audit-rows");rows.replaceChildren();const hint=document.createElement("tr");const td=document.createElement("td");td.colSpan=7;td.textContent=`审计事件加载失败：${err.message}`;hint.append(td);rows.append(hint);}
@@ -660,7 +673,7 @@ function renderPolicyRules(policy){
       cell((policy.classifications||{})[channel.classification]||
         list((channel.allowed_classifications||[]).map(name=>(policy.classifications||{})[name]||name))),
       cell((channel.steps||[]).map(step).join(" → ")),
-      cell(approval?`${(policy.approval_providers||{})[approval.provider]||approval.provider}（${approval.timeout_label}内处理）`:"不需要审批"),
+      cell(approvalRuleText(policy,channel),"wrap"),
       cell(channel.download_ttl_hours?`放行后 ${channel.download_ttl_hours} 小时`:channel.retention_label||"—"),
       cell(list(channel.upload_source_cidrs),"cidr-list"),
       cell(channel.enabled?"启用":"关闭",channel.enabled?"status-enabled":"status-disabled"));
@@ -769,7 +782,6 @@ function cidrLines(selector){return $(selector).value.split(/[\n,]/).map(value=>
 async function revokeUserSessions(username){if(!window.confirm(`撤销 ${username} 的全部人工会话？该用户必须重新登录。`))return;try{await api(`/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,{method:"POST",json:{confirmation:username}});if(username===state.user){sessionStorage.removeItem("sfss_token");state.token="";showLogin();return;}toast("该用户的人工会话已全部撤销");await loadAdmin();}catch(err){toast(err.message);}}
 $("#revoke-all-sessions").onclick=async()=>{const phrase=window.prompt("紧急操作会让所有人员立即重新登录。请输入：REVOKE ALL HUMAN SESSIONS");if(phrase!=="REVOKE ALL HUMAN SESSIONS")return;try{await api("/v1/admin/sessions/revoke-all",{method:"POST",json:{confirmation:phrase}});sessionStorage.removeItem("sfss_token");state.token="";showLogin();}catch(err){toast(err.message);}};
 async function objectAction(object,action){if(action==="expire"&&!window.confirm(`让文件“${object.filename}”立即过期？`))return;try{await api(`/v1/admin/${object.direction||"objects"}/${object.id}/${action}`,{method:"POST"});toast(action==="rescan"?"重新扫描已提交":"对象已过期");await loadAdmin();}catch(err){toast(err.message);}}
-async function decideOutboundTransfer(transfer,approved){const comment=window.prompt(approved?"审批意见（批准）":"拒绝原因",approved?"同意外发":"不符合外发策略");if(comment===null)return;try{await api(`/v1/outbound/${transfer.id}/decision`,{method:"POST",json:{approved,comment}});toast(approved?"外发已批准并放行至绿区":"外发已拒绝");await loadOutbound();if(state.globalAdmin)await loadAdmin();}catch(err){toast(err.message);}}
 
 function formatScanDetail(raw){
   let results=[];try{results=typeof raw==="string"?JSON.parse(raw):(raw||[])}catch{return String(raw||"—")}
@@ -893,11 +905,11 @@ async function showOutboundPreview(transfer){
 }
 
 async function sha256Hex(blob){const bytes=await blob.arrayBuffer();const digest=await crypto.subtle.digest("SHA-256",bytes);return [...new Uint8Array(digest)].map(value=>value.toString(16).padStart(2,"0")).join("");}
-async function multipartUpload(file,direction,progress,purpose){
+async function multipartUpload(file,direction,progress,purpose,supersedes=null){
   const key=`sfss-upload:${direction}:${state.user}:${file.name}:${file.size}:${file.lastModified}`;const zoneHeaders={"X-SFSS-Zone":direction==="inbound"?"green":"red"};let session;
   const saved=localStorage.getItem(key);
   if(saved){try{session=await api(`/v1/uploads/${saved}`,{headers:zoneHeaders});if(session.state!=="uploading")throw new Error("closed");}catch{localStorage.removeItem(key);session=null;}}
-  if(!session){const payload={direction,filename:file.name,total_size:file.size};if(direction==="outbound"&&purpose)payload.purpose=purpose;session=await api("/v1/uploads",{method:"POST",headers:zoneHeaders,json:payload});localStorage.setItem(key,session.id);}
+  if(!session){const payload={direction,filename:file.name,total_size:file.size};if(direction==="outbound"&&purpose)payload.purpose=purpose;if(direction==="outbound"&&supersedes)payload.supersedes=supersedes;session=await api("/v1/uploads",{method:"POST",headers:zoneHeaders,json:payload});localStorage.setItem(key,session.id);}
   const completed=new Set((session.parts||[]).map(part=>part.part_number));let next=1;let uploaded=session.received_bytes||0;progress(uploaded,file.size);
   async function worker(){while(true){const number=next++;if(number>session.part_count)return;if(completed.has(number))continue;const start=(number-1)*session.chunk_size;const part=file.slice(start,Math.min(file.size,start+session.chunk_size));const hash=await sha256Hex(part);await api(`/v1/uploads/${session.id}/parts/${number}`,{method:"PUT",body:part,headers:{...zoneHeaders,"Content-Type":"application/octet-stream","X-Part-SHA256":hash}});uploaded+=part.size;progress(uploaded,file.size);}}
   await Promise.all(Array.from({length:Math.min(4,session.part_count)},()=>worker()));
@@ -905,7 +917,8 @@ async function multipartUpload(file,direction,progress,purpose){
 }
 function uploadProgress(button,prefix){return(done,total)=>{const percent=Math.floor(done*100/total);button.textContent=`${prefix} ${percent}%`;};}
 $("#upload-form")?.addEventListener("submit",async event=>{event.preventDefault();const file=$("#file-input").files[0];if(!file)return;const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{$("#upload-result").textContent="正在上传…";toast("正在分片上传至隔离区…");await multipartUpload(file,"inbound",uploadProgress(button,"上传中"));event.target.reset();$("#upload-result").textContent="上传完成，扫描任务已提交。结果和原因会显示在下方文件列表。";toast("上传完成，扫描任务已提交");await loadObjects();}catch(err){$("#upload-result").textContent=`上传失败：${err.message}。可重新选择同一文件继续。`;toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并扫描";}});
-$("#outbound-upload-form")?.addEventListener("submit",async event=>{event.preventDefault();const file=$("#outbound-file").files[0];if(!file)return;const purpose=($("#outbound-purpose").value||"").trim();if(!purpose){toast("请填写外发用途，审批员将据此判断");return;}const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{$("#outbound-upload-result").textContent="正在上传…";toast("正在从红区分片上传…");await multipartUpload(file,"outbound",uploadProgress(button,"上传中"),purpose);event.target.reset();$("#outbound-upload-result").textContent="外发申请已提交，结果和原因会显示在下方列表。";toast("外发申请已提交");await loadOutbound();}catch(err){$("#outbound-upload-result").textContent=`上传失败：${err.message}。可重新选择同一文件继续。`;toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并发起审批";}});
+$("#outbound-upload-form")?.addEventListener("submit",async event=>{event.preventDefault();const file=$("#outbound-file").files[0];if(!file)return;const purpose=($("#outbound-purpose").value||"").trim();if(!purpose){toast("请填写外发用途，审批员将据此判断");return;}const button=event.submitter||event.target.querySelector("button");button.disabled=true;try{$("#outbound-upload-result").textContent="正在上传…";toast("正在从红区分片上传…");const supersedes=$("#outbound-supersedes")?.value||null;
+    await multipartUpload(file,"outbound",uploadProgress(button,"上传中"),purpose,supersedes);event.target.reset();cancelResubmit();$("#outbound-upload-result").textContent="外发申请已提交，结果和原因会显示在下方列表。";toast("外发申请已提交");await loadOutbound();}catch(err){$("#outbound-upload-result").textContent=`上传失败：${err.message}。可重新选择同一文件继续。`;toast(`${err.message}，可重新选择同一文件继续`);}finally{button.disabled=false;button.textContent="上传并发起审批";}});
 
 async function loadOutbound(append=false){
   if(state.outboundLoading){if(!append)state.outboundRefreshPending=true;return;}
@@ -918,11 +931,21 @@ async function loadOutbound(append=false){
   data.transfers.filter(transfer=>portal!=="green"||transfer.state==="released_to_green").forEach(transfer=>{
     const tr=document.createElement("tr");const file=document.createElement("td");file.className="file-cell";
     const strong=document.createElement("strong");strong.textContent=transfer.filename;
-    const small=document.createElement("small");small.textContent=transfer.sha256.slice(0,12)+"…";file.append(strong,small);
+    const links=transfer.links||{};
+    const small=document.createElement("small");small.textContent=transfer.sha256.slice(0,12)+"…"
+      +(links.supersedes?" · 修改后重新提交的申请":links.superseded_by?" · 已有重新提交的申请":"");file.append(strong,small);
     const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${transfer.state}`;badge.textContent=outboundStatusNames[transfer.state]||transfer.state;status.append(badge);
+    const progress=approvalProgress(transfer);
+    if(progress){const note=document.createElement("small");note.className="approval-progress";note.textContent=progress;status.append(note);}
     const actions=document.createElement("td");
-    const canDecide=(portal==="combined"||portal==="admin")&&transfer.state==="pending_approval"&&(state.approver||state.globalAdmin);
-    if(canDecide){actions.append(actionButton("批准",()=>decideOutboundTransfer(transfer,true)));actions.append(actionButton("拒绝",()=>decideOutboundTransfer(transfer,false),true));}
+    // 平台内审批流程：当前级别的指定审批人才能批准或拒绝（名单来自接口的 approval.approvers，在所在门户即可处理）；
+    // 旧的本地审批仍只由角色审批员在开发控制台或管理台处理（后端对区域门户的本地审批决定返回 403）。
+    const canDecide=transfer.state==="pending_approval"&&portal!=="green"&&(
+      transfer.approval?(transfer.approval.approvers||[]).includes(state.user)
+      :(portal==="combined"||portal==="admin")&&(state.approver||state.globalAdmin));
+    if(canDecide){actions.append(actionButton("批准",()=>openDecisionDialog(transfer,true)));actions.append(actionButton("拒绝",()=>openDecisionDialog(transfer,false),true));}
+    if(transfer.approval)actions.append(actionButton("审批记录",()=>showApprovalHistory(transfer)));
+    if(transfer.resubmittable&&transfer.uploader===state.user&&portal!=="green")actions.append(actionButton("修改后重新提交",()=>startResubmit(transfer)));
     if(portal!=="red"&&transfer.state==="released_to_green"&&transfer.uploader===state.user)actions.append(actionButton("绿区下载",()=>downloadOutbound(transfer)));
     if(!actions.childNodes.length)actions.textContent="—";
     const expiry=transfer.download_expires_at||transfer.approval_expires_at;
@@ -949,7 +972,7 @@ async function downloadOutbound(transfer){if(adminTransferGuard())return;try{awa
       location.replace(entrance==="admin"?"/admin":`/${entrance}`); return;
     }
   }
-  try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;applyAuthBackend(me.auth_backend);state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.deploymentMode=me.deployment_mode||"combined";
+  try{const me=await api("/v1/me");state.cookieSession=!state.token;state.user=me.username;applyAuthBackend(me.auth_backend);state.globalAdmin=me.global_admin;state.approver=Boolean(me.approver);state.approvalApprover=Boolean(me.approval_approver);state.deploymentMode=me.deployment_mode||"combined";
     if(me.role_permissions){var _rp=me.role_permissions;
       state.rolePermissions={admin_pages:_rp.admin_pages||[],capabilities:_rp.capabilities||[],
         can_approve:Boolean(_rp.can_approve),
@@ -1190,6 +1213,8 @@ setInterval(()=>{
   if(document.hidden||(!state.token&&!state.cookieSession))return;
   if(state.page==="transfer-upload"&&state.objectCount<=100)void loadObjects();
   if(state.page==="transfer-submit"&&state.outboundCount<=100)void loadOutbound();
+  if(state.page==="approvals")void loadApprovals();
+  if(state.approvalApprover&&outboundAvailable())void refreshApprovalBadge();
 },300000);
 
 // Only accelerate refresh while a visible transfer list has unfinished scans.
@@ -1445,3 +1470,298 @@ $("#role-form-save")?.addEventListener("click",async()=>{
     editing.role=null;closeDrawer("role-form");await loadRoles();
   }catch(e){toast(e.message)}
 });
+
+/* ---- 审批：待我审批（区域门户）、审批决定与记录、审批流程配置（管理台）----
+ * 数据全部来自接口：待办 /v1/approvals/pending；审批决定 /v1/outbound/<id>/decision；
+ * 流程定义 /v1/admin/approval-workflow；全部申请 /v1/admin/approval-requests；
+ * 审批人身份随 /v1/me 的 approval_approver 下发，状态、决定、通知类型的名称都来自 labels。
+ * 审批人是域用户，在绿区、红区门户的“待我审批”里处理；申请人被驳回后可在“提交外发”里修改重提。 */
+function clockText(value){ return value ? new Date(value * 1000).toLocaleString() : "—"; }
+function levelText(approval){
+  return `第 ${approval.current_level}/${approval.level_count} 级${approval.level_name ? `（${approval.level_name}）` : ""}`;
+}
+function approversText(approval){ return (approval.approvers || []).join("、") || "—"; }
+function approvalProgress(transfer){
+  const approval = transfer.approval; if(!approval) return "";
+  const name = approvalStates[approval.state] || approval.state;
+  return approval.state === "pending" ? `${name} · ${levelText(approval)} · 待 ${approversText(approval)} 处理` : name;
+}
+function setApprovalBadge(count){
+  const badge = $("#approvals-badge"); if(!badge) return;
+  badge.textContent = String(count); badge.hidden = !(count > 0);
+}
+async function refreshApprovalBadge(){
+  if(!state.approvalApprover || !outboundAvailable()){ setApprovalBadge(0); return; }
+  try{ setApprovalBadge(((await api("/v1/approvals/pending")).requests || []).length); }
+  catch{ setApprovalBadge(0); }
+}
+async function loadApprovals(){
+  const rows = $("#approval-todo-rows"); if(!rows) return;
+  rows.replaceChildren();
+  let requests = [];
+  try{ requests = (await api("/v1/approvals/pending")).requests || []; }
+  catch(err){ toast(err.message); }
+  setApprovalBadge(requests.length);
+  const status = $("#approvals-status");
+  if(status) status.textContent = requests.length ? `共 ${requests.length} 份等你处理；过了审批时限会自动过期` : "当前没有等你处理的申请";
+  if(!requests.length){ rows.append(emptyRow(7, "当前没有等你处理的申请。")); return; }
+  requests.forEach(item=>{
+    const tr = document.createElement("tr");
+    const file = document.createElement("td"); file.className = "file-cell";
+    const strong = document.createElement("strong"); strong.textContent = item.filename;
+    const small = document.createElement("small"); small.textContent = `${formatSize(item.size)} · ${clockText(item.created_at)} 提交`;
+    file.append(strong, small);
+    const actions = document.createElement("td");
+    actions.append(actionButton("证据", ()=>showApprovalEvidence(item)));
+    actions.append(actionButton("批准", ()=>openDecisionDialog(item, true)));
+    actions.append(actionButton("拒绝", ()=>openDecisionDialog(item, false), true));
+    tr.append(file, cell(item.uploader), cell(item.classification || "—"), cell(levelText(item)),
+              cell(clockText(item.level_entered_at)), cell(clockText(item.approval_expires_at)), actions);
+    rows.append(tr);
+  });
+}
+async function refreshAfterDecision(){
+  await loadApprovals();
+  await loadOutbound();
+  if(state.globalAdmin) await loadAdmin();
+}
+function openDecisionDialog(transfer, approved){
+  document.querySelectorAll("dialog.report-dialog").forEach(existing=>existing.remove());
+  const dialog = document.createElement("dialog"); dialog.className = "report-dialog";
+  const heading = document.createElement("h3"); heading.textContent = `${approved ? "批准" : "拒绝"}：${transfer.filename}`;
+  const meta = document.createElement("p"); meta.className = "report-body";
+  meta.textContent = [
+    `申请人：${transfer.uploader}`, `大小：${formatSize(transfer.size)}`, `分类：${transfer.classification || "未分类"}`,
+    `外发用途：${transfer.purpose || "（未填写）"}`, "", "扫描结论：", formatScanDetail(transfer.scan_detail), "",
+    approved ? "批准后进入下一级；最后一级批准后文件放行到绿区。" : "驳回后申请人可以修改文件重新提交，请写明需要修改什么。"
+  ].join("\n");
+  const label = document.createElement("label"); label.className = "decision-comment";
+  label.textContent = approved ? "审批意见（可选）" : "驳回原因（必填）";
+  const textarea = document.createElement("textarea"); textarea.rows = 4; textarea.maxLength = 1000;
+  label.append(textarea);
+  const actions = document.createElement("div"); actions.className = "report-actions decision-actions";
+  const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "secondary"; cancel.textContent = "取消";
+  cancel.onclick = ()=>dialog.close();
+  const confirm = document.createElement("button"); confirm.type = "button";
+  confirm.className = approved ? "primary" : "secondary danger";
+  confirm.textContent = approved ? "确认批准" : "确认拒绝";
+  confirm.onclick = async ()=>{
+    const comment = (textarea.value || "").trim();
+    if(!approved && !comment){ toast("请填写驳回原因"); textarea.focus(); return; }
+    confirm.disabled = true;
+    try{
+      await api(`/v1/outbound/${transfer.id}/decision`, {method:"POST", json:{approved, comment}});
+      toast(approved ? "已批准" : "已驳回");
+      dialog.close();
+      await refreshAfterDecision();
+    }catch(err){ toast(err.message); confirm.disabled = false; }
+  };
+  actions.append(cancel, confirm);
+  dialog.append(heading, meta, label, actions);
+  dialog.addEventListener("close", ()=>dialog.remove());
+  document.body.append(dialog); dialog.showModal(); textarea.focus();
+}
+function showApprovalHistory(transfer){
+  const approval = transfer.approval || {};
+  const history = approval.history || [];
+  const lines = [`流程：${approval.workflow_name || "—"} · 状态：${approvalStates[approval.state] || approval.state || "—"}`];
+  if(approval.state === "pending") lines.push(`当前：${levelText(approval)} · 待 ${approversText(approval)} 处理`);
+  history.forEach(step=>lines.push(
+    `第 ${step.level_order} 级 · ${step.username} · ${approvalDecisions[step.decision] || step.decision}${step.comment ? `：${step.comment}` : ""} · ${clockText(step.created_at)}`));
+  if(!history.length) lines.push("尚无处理记录");
+  openEvidenceDialog(`审批记录 · ${transfer.filename}`, lines);
+}
+/* 驳回后修改重提：沿用“提交外发”的表单，上传时带上被驳回的那次申请（multipartUpload → POST /v1/uploads 的 supersedes）。 */
+function startResubmit(transfer){
+  const input = $("#outbound-supersedes"); if(!input) return;
+  input.value = transfer.id;
+  $("#outbound-resubmit-text").textContent = `正在重新提交“${transfer.filename}”的修改版：请选择修改后的文件并填写外发用途，然后提交。`;
+  $("#outbound-resubmit-note").hidden = false;
+  $("#outbound-file")?.focus();
+}
+function cancelResubmit(){
+  const input = $("#outbound-supersedes"); if(!input) return;
+  input.value = "";
+  $("#outbound-resubmit-text").textContent = "";
+  $("#outbound-resubmit-note").hidden = true;
+}
+
+/* ---- 审批流程配置（管理台）：流程定义存在数据库里，经 /v1/admin/approval-workflow 读写 ---- */
+function approverLabel(user){
+  // 选项里带上邮箱和状态：选了没有邮箱的人，审批通知就送不到他。
+  const notes = [user.enabled === 0 || user.enabled === false ? "已停用" : "", user.email ? "" : "未设邮箱"].filter(Boolean);
+  return user.username + (user.email ? `（${user.email}）` : "") + (notes.length ? ` · ${notes.join("，")}` : "");
+}
+function approvalLevelRow(level, index){
+  const row = document.createElement("div"); row.className = "approval-level";
+  const order = document.createElement("span"); order.className = "approval-level-order"; order.textContent = String(index + 1);
+  const nameLabel = document.createElement("label"); nameLabel.textContent = "级别名称";
+  const nameInput = document.createElement("input"); nameInput.maxLength = 32; nameInput.className = "approval-level-name";
+  nameInput.value = level.name || ""; nameInput.placeholder = `第 ${index + 1} 级`;
+  nameLabel.append(nameInput);
+  const approversLabel = document.createElement("label"); approversLabel.textContent = "审批人（可多选；任一人处理即通过）";
+  const select = document.createElement("select"); select.multiple = true; select.className = "approval-level-approvers";
+  const chosen = level.approvers || [];
+  const known = approvalUsersCache.filter(user=>!chosen.includes(user.username));
+  // 已选的人排在前面；不在账号列表里的人（例如尚未登录过企业 SSO 的账号）也保留，不会被静默丢掉。
+  chosen.concat(known.map(user=>user.username)).forEach(username=>{
+    const user = approvalUsersCache.find(item=>item.username === username);
+    const option = document.createElement("option"); option.value = username;
+    option.textContent = user ? approverLabel(user) : username;
+    option.selected = chosen.includes(username);
+    select.append(option);
+  });
+  approversLabel.append(select);
+  const remove = actionButton("删除级别", ()=>{ row.remove(); renumberApprovalLevels(); }, true);
+  row.append(order, nameLabel, approversLabel, remove);
+  return row;
+}
+function renumberApprovalLevels(){
+  document.querySelectorAll("#approval-levels .approval-level").forEach((row, index)=>{
+    row.querySelector(".approval-level-order").textContent = String(index + 1);
+    row.querySelector(".approval-level-name").placeholder = `第 ${index + 1} 级`;
+  });
+}
+function renderApprovalLevels(levels){
+  const container = $("#approval-levels"); if(!container) return;
+  container.replaceChildren();
+  (levels && levels.length ? levels : [{}]).forEach((level, index)=>container.append(approvalLevelRow(level, index)));
+}
+function renderApprovalDeliveryProblems(problems){
+  const rows = $("#approval-delivery-rows"); if(!rows) return;
+  rows.replaceChildren();
+  if(!problems.length){ rows.append(emptyRow(6, "没有未送到的邮件。")); return; }
+  problems.forEach(problem=>{
+    const tr = document.createElement("tr");
+    tr.append(cell(problem.filename || "—"), cell(approvalNotices[problem.kind] || problem.kind), cell(problem.recipient),
+              cell(approvalDelivery[problem.delivery_state] || problem.delivery_state || "—"),
+              cell(String(problem.attempts)), cell(problem.error || "—"));
+    rows.append(tr);
+  });
+}
+async function loadApprovalRequests(){
+  const rows = $("#approval-request-rows"); if(!rows) return;
+  rows.replaceChildren();
+  let requests = [];
+  try{ requests = (await api("/v1/admin/approval-requests")).requests || []; }
+  catch(err){ toast(err.message); }
+  if(!requests.length){ rows.append(emptyRow(6, "还没有外发审批申请。")); return; }
+  requests.forEach(item=>{
+    const approval = item.approval || {};
+    const history = approval.history || [];
+    const last = history[history.length - 1];
+    const outcome = item.request_state === "pending" ? `${levelText(approval)} · 待 ${approversText(approval)} 处理`
+      : last ? `第 ${last.level_order}/${approval.level_count} 级 · ${last.username} · ${approvalDecisions[last.decision] || last.decision}${last.comment ? `：${last.comment}` : ""}`
+      : "—";
+    const tr = document.createElement("tr");
+    tr.append(cell(item.filename), cell(item.uploader), cell(approvalStates[item.request_state] || item.request_state || "—"),
+              cell(outcome, "wrap"), cell(clockText(item.created_at)),
+              cell(item.request_state === "pending" ? clockText(item.approval_expires_at) : "—"));
+    rows.append(tr);
+  });
+}
+async function loadApprovalFlow(){
+  if(!$("#approval-flow-form")) return;
+  let data;
+  try{ data = await api("/v1/admin/approval-workflow"); }
+  catch(err){ toast(err.message); return; }
+  const workflow = data.workflow || {};
+  const email = workflow.email || {};
+  $("#approval-flow-enabled").checked = Boolean(workflow.enabled);
+  $("#approval-flow-name").value = workflow.name || "";
+  $("#approval-remind-after").value = workflow.remind_after_minutes || 0;
+  $("#approval-remind-repeat").value = workflow.remind_repeat_minutes || 0;
+  const security = $("#approval-smtp-security"); security.replaceChildren();
+  Object.entries(smtpSecurity).forEach(([value, text])=>{
+    const option = document.createElement("option"); option.value = value; option.textContent = text; security.append(option);
+  });
+  $("#approval-email-notify").checked = Boolean(email.notify);
+  $("#approval-smtp-host").value = email.host || "";
+  $("#approval-smtp-port").value = email.port || 587;
+  security.value = email.security || "starttls";
+  $("#approval-smtp-username").value = email.username || "";
+  $("#approval-smtp-sender").value = email.sender || "";
+  $("#approval-portal-url").value = email.portal_url || "";
+  // 口令文件在不在由后端如实报告；这里只说明该做什么，不替它下结论。
+  $("#approval-password-status").textContent = data.password_file_present
+    ? "邮件口令文件已就绪。口令只在服务器的私有文件里，不进数据库。"
+    : "邮件口令文件尚未就绪：在服务器主机上以 root 执行 stack.sh smtp-password 放入口令。在此之前邮件不会发出，原因列在下方。";
+  renderApprovalLevels(workflow.levels || []);
+  renderApprovalDeliveryProblems(data.delivery_problems || []);
+  await loadApprovalRequests();
+}
+async function setUserEmail(user){
+  const email = window.prompt(`设置 ${user.username} 的邮箱（用于审批等通知；留空清除）`, user.email || "");
+  if(email === null) return;
+  try{
+    await api(`/v1/admin/users/${encodeURIComponent(user.username)}`, {method:"PUT", json:{email:email.trim()}});
+    toast("邮箱已保存");
+    await loadAdmin();
+  }catch(err){ toast(err.message); }
+}
+/* 审批方式的下拉框与说明：选项、名称、顺序都来自 /v1/admin/effective-policy，页面里不写死。 */
+function renderApprovalProviders(policy){
+  const select = $("#outbound-provider"); if(!select) return;
+  const effective = state.effectivePolicy || {};
+  select.replaceChildren();
+  (effective.approval_provider_order || []).forEach(value=>{
+    const option = document.createElement("option"); option.value = value;
+    option.textContent = (effective.approval_providers || {})[value] || value;
+    // 本地审批被平台安全策略禁用（生产模式）时置灰：与后端的拒绝一致。
+    if(value === "local") option.disabled = !policy || !policy.local_approval_allowed;
+    select.append(option);
+  });
+  if(policy) select.value = policy.approval_provider;
+  renderApprovalProviderNote();
+}
+function renderApprovalProviderNote(){
+  const note = $("#outbound-provider-note"); if(!note) return;
+  const summary = (((state.effectivePolicy || {}).directions || {}).outbound || {}).approval;
+  const flow = summary && summary.provider === $("#outbound-provider").value ? summary.workflow : null;
+  note.textContent = flow
+    ? `${flow.name || "未命名流程"} · ${flow.level_count} 级${flow.ready ? "" : " · 流程未启用或没有级别，外发申请会被隔离"}`
+    : "";
+}
+function approvalRuleText(policy,channel){const approval=channel.approval;if(!approval)return "不需要审批";const base=`${approval.provider_label||(policy.approval_providers||{})[approval.provider]||approval.provider}（${approval.timeout_label}内处理）`;const flow=approval.workflow;return flow?`${base} · ${flow.name||"未命名流程"} · ${flow.level_count} 级${flow.ready?"":" · 流程未启用或没有级别，外发申请会被隔离"}`:base;}
+$("#approval-level-add")?.addEventListener("click", ()=>{
+  const levels = $("#approval-levels");
+  const row = approvalLevelRow({}, levels.querySelectorAll(".approval-level").length);
+  levels.append(row);
+  row.querySelector(".approval-level-name")?.focus();
+});
+$("#approval-flow-form")?.addEventListener("submit", async event=>{
+  event.preventDefault();
+  const field = id => $(id);
+  const levels = [...document.querySelectorAll("#approval-levels .approval-level")].map(row=>({
+    name: row.querySelector(".approval-level-name").value,
+    approvers: [...row.querySelector(".approval-level-approvers").selectedOptions].map(option=>option.value)
+  }));
+  const payload = {
+    enabled: field("#approval-flow-enabled").checked, name: field("#approval-flow-name").value,
+    remind_after_minutes: Number(field("#approval-remind-after").value || 0),
+    remind_repeat_minutes: Number(field("#approval-remind-repeat").value || 0),
+    levels,
+    email: {notify: field("#approval-email-notify").checked, host: field("#approval-smtp-host").value,
+            port: Number(field("#approval-smtp-port").value || 587), security: field("#approval-smtp-security").value,
+            username: field("#approval-smtp-username").value, sender: field("#approval-smtp-sender").value,
+            portal_url: field("#approval-portal-url").value}
+  };
+  const status = $("#approval-flow-status");
+  status.textContent = "正在保存…";
+  const button = event.submitter || event.target.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try{
+    await api("/v1/admin/approval-workflow", {method:"PUT", json:payload});
+    status.textContent = "审批流程已保存。新的申请按新流程审批，进行中的申请不受影响。";
+    toast("审批流程已保存");
+    // 审批方式的下拉框与“当前生效的策略”表都随流程变化：整页重新读取接口。
+    await loadAdmin();
+    await loadApprovalFlow();
+  }catch(err){
+    // 后端一次给出全部原因；逐条显示，不靠一闪而过的提示。
+    status.textContent = `没有保存：${err.message}`;
+    toast(err.message);
+  }finally{ button.disabled = false; }
+});
+$("#outbound-provider")?.addEventListener("change", ()=>renderApprovalProviderNote());
+$("#outbound-resubmit-cancel")?.addEventListener("click", cancelResubmit);

@@ -44,6 +44,7 @@ from .scanners import build_scanners
 from .service import SFSSService, ServiceError
 from . import __version__
 from . import labels
+from . import approval_workflow
 
 
 class BoundedThreadingMixIn(socketserver.ThreadingMixIn):
@@ -146,6 +147,16 @@ def public_outbound(obj):
             "approval_provider", "approval_id", "approval_actor", "approval_comment", "created_at",
             "updated_at", "approval_expires_at", "download_expires_at", "purpose", "cancel_requested")
     return {key: obj.get(key) for key in keys}
+
+
+def outbound_view(service, obj):
+    """外发申请的对外视图。平台内审批的申请附带审批进度、完整历史和重新提交的关联（文件路径不外露）。"""
+    view = public_outbound(obj)
+    if obj.get("approval_provider") == approval_workflow.PROVIDER:
+        view["approval"] = service.approval_view(obj["id"])
+        view["links"] = approval_workflow.links(service.store, obj["id"])
+        view["resubmittable"] = obj["state"] == "approval_rejected" and bool(obj.get("storage_path"))
+    return view
 
 
 def public_upload(session):
@@ -470,6 +481,9 @@ def make_handler(service: SFSSService, authenticator):
                                               role="admin" if is_admin else "user")
                 elif is_admin and not service.store.is_global_admin(username):
                     service.store.ensure_user(username, global_admin=True, role="admin")
+                email = str(claims.get("email") or "").strip()
+                if email and email != service.store.one("SELECT email FROM users WHERE username=?", (username,))["email"]:
+                    service.store.execute("UPDATE users SET email=? WHERE username=?", (email, username))
                 zone = entry["zone"]
                 token = authenticator.sessions.issue(username, zone,
                     audit=self.audit_payload(username, "session.login", "success",
@@ -576,13 +590,14 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(403, "gateway identity and asserted zone do not match")
                 if registry.is_management(role) and self.zone() in registry.data_ids:
                     raise ServiceError(403, "management gateway cannot assert a data zone")
+                # 审批决定（/v1/outbound/<id>/decision）不再只限管理面：平台内审批流程的审批人是域用户，在区域门户
+                # 处理待办。处理器按提供者区分——本地审批与企业微信仍只接受管理面。
                 management_route = (
                     path in ([f"{zone_id}"] for zone_id in registry.management_ids) or
                     path == ["v1", "admin"] or path[:2] == ["v1", "admin"] or
                     path in (["ready"], ["metrics"], ["v1", "integrations", "wecom", "callback"]) or
                     (method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"] and
-                     registry.is_management(self.gateway_role())) or
-                    (len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "decision")
+                     registry.is_management(self.gateway_role()))
                 )
                 if management_route and not registry.is_management(role):
                     raise ServiceError(403, "operation is available only through the management gateway")
@@ -747,7 +762,7 @@ def make_handler(service: SFSSService, authenticator):
             self.audit("approval-relay", "outbound.approval.callback", result["status"],
                        transfer["id"],
                        {"event_id":event.get("event_id"), "approval_id":event.get("approval_id")})
-            return self.respond(200, {**result, "transfer":public_outbound(transfer)})
+            return self.respond(200, {**result, "transfer":outbound_view(service, transfer)})
 
         def validate_request_framing(self):
             lengths = self.headers.get_all("Content-Length", [])
@@ -1079,6 +1094,8 @@ def make_handler(service: SFSSService, authenticator):
                                           },
                                           "deployment_mode":service.settings.deployment_mode,
                                           "auth_backend":service.settings.auth_backend,
+                                          # 是否为审批流程里的指定审批人：决定区域门户是否显示“待我审批”。
+                                          "approval_approver": approval_workflow.is_designated(service.store, actor),
                                           # 区域目录、显示文字与门户标题都由后端下发：前端不再自带这些数据。
                                           "zones": service.effective_zones(),
                                           "labels": labels.vocabulary(),
@@ -1256,7 +1273,7 @@ def make_handler(service: SFSSService, authenticator):
                     "SELECT state,COUNT(*) AS count FROM outbound_transfers GROUP BY state"
                 )} if outbound_enabled else {}
                 users = service.store.all("""
-                    SELECT u.username,u.global_admin,u.approver,u.principal_type,u.role,u.allowed_zones,
+                    SELECT u.username,u.global_admin,u.approver,u.principal_type,u.role,u.allowed_zones,u.email,
                            (u.enabled AND COALESCE(a.enabled,1)) AS enabled,
                            (a.username IS NOT NULL) AS local_account,
                            (SELECT COUNT(*) FROM objects o WHERE o.uploader=u.username) +
@@ -1281,7 +1298,7 @@ def make_handler(service: SFSSService, authenticator):
                                           "counts": counts, "states": states, "outbound_states": outbound_states,
                                           "users": users, "objects": objects,
                                           "outbound_objects": outbound_objects,
-                                          "pending_approvals": [public_outbound(row) for row in pending_approvals],
+                                          "pending_approvals": [outbound_view(service, row) for row in pending_approvals],
                                           "events": events, "audit_chain": audit_chain,
                                           "storage": storage,
                                           "queue": service.queue.health() if hasattr(service.queue, "health") else {}})
@@ -1652,6 +1669,18 @@ def make_handler(service: SFSSService, authenticator):
                         "SELECT username, role, global_admin, approver, enabled FROM users WHERE username=?",
                         (username,))
                     return self.respond(200, dict(updated))
+                if "email" in data:
+                    # 邮箱用于审批等通知；经 SSO 登录的账号会在下次登录时被身份源的邮箱覆盖。
+                    email = str(data["email"]).strip()
+                    local, sep, domain = email.partition("@")
+                    if email and not (sep and local and "." in domain and len(email) <= 254
+                                      and all(ord(character) > 32 for character in email)):
+                        raise ServiceError(400, "invalid email address")
+                    service.store.transaction_audited((("UPDATE users SET email=? WHERE username=?", (email, username)),),
+                        audit=self.audit_payload(actor, "admin.user.update", "success", object_id=username,
+                                                 details={"username": username, "changed": ["email"]}))
+                    data = {key: value for key, value in data.items() if key != "email"}
+                    if not data: return self.respond(200, {"status": "updated"})
                 allowed = {"password", "enabled", "global_admin"}
                 if not data or not set(data).issubset(allowed):
                     raise ServiceError(400, "local account update contains unsupported fields")
@@ -1770,7 +1799,7 @@ def make_handler(service: SFSSService, authenticator):
                 else: raise ServiceError(404, "unknown outbound action")
                 transfer = service.get_outbound(transfer_id)
                 self.audit(actor, f"admin.outbound.{action}", "success", object_id=transfer_id)
-                return self.respond(202 if action == "rescan" else 200, public_outbound(transfer))
+                return self.respond(202 if action == "rescan" else 200, outbound_view(service, transfer))
 
             if (method == "GET" and len(path) == 5 and path[:3] == ["v1", "admin", "outbound"]
                     and path[4] == "preview"):
@@ -1853,7 +1882,7 @@ def make_handler(service: SFSSService, authenticator):
                 service.cancel_scan(path[2], actor)
                 transfer = service.get_outbound(path[2])
                 self.audit(actor, "scan.cancelled", "success", object_id=path[2])
-                return self.respond(200, public_outbound(transfer))
+                return self.respond(200, outbound_view(service, transfer))
 
             if method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"]:
                 transfer_id = path[2]
@@ -1875,7 +1904,7 @@ def make_handler(service: SFSSService, authenticator):
                         service.store.is_global_admin(actor) or service.store.is_approver(actor)):
                     raise ServiceError(404, "outbound transfer not found")
                 self.audit(actor, "outbound.read_metadata", "success", transfer_id)
-                return self.respond(200, public_outbound(transfer))
+                return self.respond(200, outbound_view(service, transfer))
 
             if method == "GET" and path == ["v1", "outbound"]:
                 limit, cursor = self.list_parameters()
@@ -1895,7 +1924,7 @@ def make_handler(service: SFSSService, authenticator):
                 rows, next_cursor = self.paged_rows(
                     "outbound_transfers", where, parameters, limit, cursor)
                 self.audit(actor, "outbound.list", "success", details={"count":len(rows)})
-                return self.respond(200, {"transfers": [public_outbound(row) for row in rows],
+                return self.respond(200, {"transfers": [outbound_view(service, row) for row in rows],
                                          "next_cursor": next_cursor})
 
             if method == "POST" and path == ["v1", "outbound"]:
@@ -1909,21 +1938,22 @@ def make_handler(service: SFSSService, authenticator):
                 if not service._valid_filename(filename): raise ServiceError(400, "valid X-Filename header required")
                 try: length = int(self.headers.get("Content-Length", "0"))
                 except ValueError as exc: raise ServiceError(400, "invalid Content-Length") from exc
+                supersedes = (parse_qs(urlparse(self.path).query).get("supersedes") or [""])[0]
                 transfer = service.upload_outbound(
                     filename, self.rfile, length, actor,
                     audit=self.audit_payload(actor, "outbound.upload", "accepted",
-                                             details={"filename":filename, "size":length}))
+                                             details={"filename":filename, "size":length}),
+                    supersedes=supersedes or None)
                 self._body_consumed = True
-                return self.respond(202, public_outbound(transfer))
+                return self.respond(202, outbound_view(service, transfer))
 
             if method == "POST" and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "decision":
                 data = self.read_json()
-                if service.settings.zone_registry.is_data(self.zone()):
-                    raise ServiceError(403, "approval decisions are available only from the management plane")
                 if not isinstance(data.get("approved"), bool): raise ServiceError(400, "approved must be boolean")
-                transfer = service.decide_outbound(path[2], data["approved"], str(data.get("comment", ""))[:1000], actor)
+                transfer = service.decide_outbound(path[2], data["approved"], str(data.get("comment", ""))[:1000], actor,
+                                                   via_data_zone=service.settings.zone_registry.is_data(self.zone()))
                 self.audit(actor, "outbound.approval.decision", "approved" if data["approved"] else "rejected", path[2])
-                return self.respond(200, public_outbound(transfer))
+                return self.respond(200, outbound_view(service, transfer))
 
             if method in {"GET", "HEAD"} and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "download":
                 if not self.zone_has("outbound_download"):
@@ -1949,7 +1979,7 @@ def make_handler(service: SFSSService, authenticator):
                 except (TypeError, ValueError) as exc: raise ServiceError(400, "invalid total_size") from exc
                 session = service.create_upload_session(direction, str(data.get("filename", "")),
                                                         total_size, actor, data.get("expected_sha256"),
-                                                        purpose=data.get("purpose"),
+                                                        supersedes=data.get("supersedes"), purpose=data.get("purpose"),
                                                         audit=self.audit_payload(
                                                             actor, "upload.session.create", "success",
                                                             details={"direction":direction,
@@ -2002,7 +2032,7 @@ def make_handler(service: SFSSService, authenticator):
                 record = service.complete_upload_session(path[2], actor)
                 self.audit(actor, "upload.session.complete", "success", record["id"],
                            {"upload_id": path[2], "direction": session["direction"], "sha256": record["sha256"]})
-                return self.respond(202, public_object(record) if session["direction"] == "inbound" else public_outbound(record))
+                return self.respond(202, public_object(record) if session["direction"] == "inbound" else outbound_view(service, record))
 
             if method == "GET" and path == ["v1", "admin", "outbound-policy"]:
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
@@ -2043,6 +2073,39 @@ def make_handler(service: SFSSService, authenticator):
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 self.audit(actor, "platform.access_policy.read", "success")
                 return self.respond(200, service.access_policy)
+
+            if method == "GET" and path == ["v1", "approvals", "pending"]:
+                # 页面待办：当前级别的审批人里有这个人的、仍在审批中的申请（区域门户可访问）。
+                pending = approval_workflow.pending_for(service.store, actor)
+                self.audit(actor, "approval.pending.list", "success", details={"count": len(pending)})
+                return self.respond(200, {"requests": pending})
+
+            if method in {"GET", "PUT"} and path == ["v1", "admin", "approval-workflow"]:
+                # 审批流程的定义：平台管理员在管理台配置，存在数据库里。
+                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
+                if method == "GET":
+                    self.audit(actor, "admin.approval_workflow.read", "success")
+                    return self.respond(200, {"workflow": approval_workflow.definition(service.store),
+                                              "delivery_problems": approval_workflow.delivery_problems(service.store),
+                                              "password_file_present": service.smtp_password_present()})
+                try:
+                    clean = approval_workflow.validate(self.read_json())
+                    approval_workflow.check_approvers(service.store, clean)
+                except approval_workflow.WorkflowError as exc:
+                    raise ServiceError(400, "; ".join(exc.errors)) from exc
+                workflow = approval_workflow.save(service.store, clean, actor, audit=self.audit_payload(
+                    actor, "admin.approval_workflow.update", "success",
+                    details={"enabled": clean["enabled"], "levels": len(clean["levels"]), "email_notify": clean["email"]["notify"]}))
+                return self.respond(200, {"workflow": workflow})
+
+            if method == "GET" and path == ["v1", "admin", "approval-requests"]:
+                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
+                rows = service.store.all("SELECT t.id, t.filename, t.uploader, t.state, t.created_at, t.approval_expires_at, "
+                                         "r.state AS request_state, r.current_level FROM approval_requests r "
+                                         "JOIN outbound_transfers t ON t.id=r.id ORDER BY t.created_at DESC LIMIT 200")
+                self.audit(actor, "admin.approval_requests.read", "success", details={"count": len(rows)})
+                return self.respond(200, {"requests": [
+                    {**dict(row), "approval": service.approval_view(row["id"])} for row in rows]})
 
             if method == "GET" and path == ["v1", "admin", "effective-policy"]:
                 # 按实际配置算出的通道策略：区域总览与通道策略页只渲染这份结果。

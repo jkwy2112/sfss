@@ -133,7 +133,7 @@ class ConsoleDataTests(unittest.TestCase):
                 db.execute("DROP TABLE zone_display_names")
                 db.execute("UPDATE schema_metadata SET version=13 WHERE id=1")
             store = Store(path)
-            self.assertEqual((14, 1), (store.schema_version(), store.one(
+            self.assertEqual((15, 1), (store.schema_version(), store.one(
                 "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='zone_display_names'")["n"]))
 
 

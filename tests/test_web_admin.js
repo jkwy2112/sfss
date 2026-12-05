@@ -309,7 +309,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   const part = (from, to) => code.slice(code.indexOf(from), code.indexOf(to));
   let i;
   vm.createContext(ctx);
-  vm.runInContext(['function cell(', 'function zoneCell(', 'function actionButton(', 'function zoneName('].map(line).join('\n') + '\n' +
+  vm.runInContext(['function cell(', 'function zoneCell(', 'function actionButton(', 'function zoneName(', 'function approvalRuleText('].map(line).join('\n') + '\n' +
     part('/* ---- 区域目录与显示文字：全部来自后端接口 ----', 'function zoneName(') + '\n' +
     part('/* ---- 区域总览：区域清单与健康状态来自', '/* ---- 管理员数据加载') + '\n' +
     part('function renderPolicyRules(', '/* ---- 访问来源（只读）') + '\n' +
@@ -363,6 +363,21 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   ctx.renderPolicyRules(policy);
   assert.deepEqual(rowTexts('#policy-rules-rows'), ['1', '研发办公区', '红区', '全部（内容类型必须可识别）', '内容类型识别 → Mock → 放行 / 隔离',
     '不需要审批', '上传后 7 天', '10.11.14.0/24, 10.13.14.0/24', '启用']);
+  // 审批一列：审批方式的名称、流程名、级别数和“流程没配好”的提示全部来自接口，前端不自己拼词
+  const workflowPolicy = {...policy, approval_providers: {local: '本地审批', workflow: '审批流程（平台内逐级审批）'},
+    directions: {...policy.directions, outbound: {deployed: true, enabled: true, source_zone: 'red', destination_zone: 'green',
+      steps: ['type_detection', 'release'], allowed_classifications: ['GENERAL'], upload_source_cidrs: [],
+      approval: {provider: 'workflow', provider_label: '审批流程（平台内逐级审批）', timeout_label: '24 小时',
+                 workflow: {name: '外发审批', level_count: 2, ready: true}}}}};
+  ctx.renderPolicyRules(workflowPolicy);
+  assert.equal(rowTexts('#policy-rules-rows', 1)[5], '审批流程（平台内逐级审批）（24 小时内处理） · 外发审批 · 2 级');
+  workflowPolicy.directions.outbound.approval.workflow.ready = false;          // 审批方式指向一个没启用的流程：如实提示申请会被隔离
+  ctx.renderPolicyRules(workflowPolicy);
+  assert.match(rowTexts('#policy-rules-rows', 1)[5], / · 流程未启用或没有级别，外发申请会被隔离$/);
+  workflowPolicy.directions.outbound.approval = {provider: 'wecom', timeout_label: '8 小时'};   // 旧方式只给名称和时限
+  workflowPolicy.approval_providers.wecom = '企业微信';
+  ctx.renderPolicyRules(workflowPolicy);
+  assert.equal(rowTexts('#policy-rules-rows', 1)[5], '企业微信（8 小时内处理）');
   ctx.renderPolicyRules(null);
   assert.equal(get('#policy-rules-rows').children[0].span, 9);
   assert.equal(cards[1].children.length, 2, 'an undeployed direction shows no empty settings');
@@ -375,6 +390,342 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.deepEqual(rowTexts('#role-matrix-rows', 0), ['平台管理员', '—', '可审批', '全部', '全部管理权限']);
   assert.deepEqual(rowTexts('#role-matrix-rows', 1), ['绿区用户', '文件传入上传', '—', '—', '仅绿区操作']);
   console.log('Zone overview, channel policy and zone management: every displayed value comes from backend APIs OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
+// ---- 审批：待我审批、审批决定对话框、审批记录、驳回后重新提交、审批流程配置 ----
+// 在假 DOM 里执行 app.js 末尾“审批”一节、外发列表的行渲染和上传表单的提交处理器：显示文字来自 labels，
+// 数据来自接口。审批人是域用户、在区域门户处理待办，这条路在开发控制台的页面上走不到，只能靠行为断言。
+(async () => {
+  const pages = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const section = id => pages.slice(pages.indexOf(`<section id="${id}"`), pages.indexOf('</section>', pages.indexOf(`<section id="${id}"`)));
+  const todoPage = section('page-approvals');
+  const flowSection = section('page-approval-flow');
+  assert.match(todoPage, /<tbody id="approval-todo-rows"><\/tbody>/);
+  assert.doesNotMatch(todoPage, /admin-page/, 'the to-do page belongs to the zone portals, not to the admin console');
+  assert.match(flowSection, /class="page admin-page"/, 'the workflow definition is an admin-console page');
+  assert.match(pages, /data-page="approvals"[^>]*id="nav-approvals"><span class="nav-ico">✓<\/span><span class="nav-label">待我审批<\/span><span id="approvals-badge" class="count-badge" hidden>/);
+  for (const id of ['approval-flow-form', 'approval-flow-enabled', 'approval-flow-name', 'approval-remind-after', 'approval-remind-repeat',
+                    'approval-level-add', 'approval-levels', 'approval-email-notify', 'approval-smtp-host', 'approval-smtp-port',
+                    'approval-smtp-security', 'approval-smtp-username', 'approval-smtp-sender', 'approval-portal-url', 'approval-password-status',
+                    'approval-flow-status', 'approval-delivery-rows', 'approval-request-rows'])
+    assert.ok(flowSection.includes(`id="${id}"`), id);
+  for (const id of ['outbound-supersedes', 'outbound-resubmit-note', 'outbound-resubmit-cancel'])
+    assert.ok(section('page-transfer-submit').includes(`id="${id}"`), `${id} lives in 提交外发, where a rejected request is resubmitted`);
+  assert.ok(section('page-policy-mgmt').includes('id="outbound-provider-note"'), 'the approval provider is chosen in 通道策略');
+  // 页面里不再写死审批方式、加密方式和审批人：两个下拉框是空的，选项全部由接口下发
+  assert.match(flowSection, /<select id="approval-smtp-security"><\/select>/);
+  assert.match(pages, /<select id="outbound-provider"><\/select>/);
+  assert.doesNotMatch(code, /decideOutboundTransfer|admin-approval-rows|Local 本地审批|WeCom 企业微信/);
+  assert.match(code, /state\.approvalApprover=Boolean\(me\.approval_approver\)/);
+  assert.match(code, /approval_states:approvalStates, approval_decisions:approvalDecisions,\s*approval_notices:approvalNotices, approval_delivery:approvalDelivery, smtp_security:smtpSecurity/);
+  assert.match(code, /api\("\/v1\/admin\/approval-workflow",\s*\{method:"PUT",\s*json:payload\}\)/);
+  assert.match(code, /api\(`\/v1\/outbound\/\$\{transfer\.id\}\/decision`,\s*\{method:"POST",\s*json:\{approved,\s*comment\}\}\)/);
+
+  // 可见性：待我审批只给指定审批人（且外发已部署）；审批流程页只给平台管理员
+  {
+    const nav = {state: {rolePermissions: {admin_pages: []}, approvalApprover: false}, currentZone: 'red', zoneCatalog: [],
+                 ADMIN_PAGES: new Set(), inboundAvailable: () => true, outboundAvailable: () => true};
+    vm.runInNewContext(code.slice(code.indexOf('function transferAllowed('), code.indexOf('function refreshNav(')), nav);
+    assert.equal(nav.pageVisible('approvals'), false);
+    nav.state.approvalApprover = true;
+    assert.equal(nav.pageVisible('approvals'), true);
+    nav.outboundAvailable = () => false;
+    assert.equal(nav.pageVisible('approvals'), false, 'no to-do page while outbound is not deployed');
+    nav.outboundAvailable = () => true;
+    assert.equal(nav.pageVisible('approval-flow'), false);
+    nav.state.rolePermissions.admin_pages = ['approval-flow'];
+    assert.equal(nav.pageVisible('approval-flow'), false, 'a page grant on a role is not enough: the API accepts platform administrators only');
+    nav.state.rolePermissions.admin_pages = ['*'];
+    assert.equal(nav.pageVisible('approval-flow'), true);
+    assert.equal(nav.pageVisible('approvals'), true, 'an administrator who is also a designated approver keeps the to-do page');
+    nav.state.approvalApprover = false;
+    assert.equal(nav.pageVisible('approvals'), false, 'being an administrator does not make an account an approver');
+  }
+
+  // ---- 假 DOM：够用的元素模型（append / remove / querySelector / select 的已选项 / 事件监听） ----
+  const makeNode = (tag = 'div') => {
+    const el = {tagName: tag.toUpperCase(), children: [], parent: null, hidden: false, value: '', textContent: '', className: '', disabled: false,
+                checked: false, selected: false, open: false, multiple: false, id: '', files: [], listeners: {},
+      append(...items) { for (const item of items) { if (item && typeof item === 'object') item.parent = el; el.children.push(item); } },
+      replaceChildren(...items) { el.children = []; el.append(...items); },
+      remove() { if (el.parent) el.parent.children = el.parent.children.filter(child => child !== el); el.parent = null; },
+      addEventListener(type, handler) { el.listeners[type] = handler; },
+      querySelector(selector) { return findAll(el, selector)[0] || null; },
+      querySelectorAll(selector) { return findAll(el, selector); },
+      focus() {}, showModal() { el.open = true; }, close() { el.open = false; if (el.listeners.close) el.listeners.close({}); }};
+    if (tag === 'select') Object.defineProperty(el, 'selectedOptions', {get: () => el.children.filter(option => option.selected)});
+    Object.defineProperty(el, 'childNodes', {get: () => el.children});
+    return el;
+  };
+  const matches = (el, simple) => {
+    const tag = /^[a-z]+/.exec(simple), id = /#([\w-]+)/.exec(simple), classes = [...simple.matchAll(/\.([\w-]+)/g)].map(m => m[1]),
+          attrs = [...simple.matchAll(/\[([\w-]+)="([^"]*)"\]/g)];
+    return (!tag || el.tagName === tag[0].toUpperCase()) && (!id || el.id === id[1])
+      && classes.every(name => String(el.className).split(/\s+/).includes(name)) && attrs.every(([, name, value]) => el[name] === value);
+  };
+  const findAll = (node, selector) => selector.split(',').flatMap(part => {
+    const chain = part.trim().split(/\s+/), found = [];
+    const walk = (el, depth) => { for (const child of el.children) {
+      if (matches(child, chain[depth])) { if (depth === chain.length - 1) found.push(child); else walk(child, depth + 1); }
+      walk(child, depth); } };
+    walk(node, 0);
+    return found;
+  });
+  const body = makeNode('body');
+  const els = new Map();
+  const get = id => { if (!els.has(id)) { const node = makeNode(['#outbound-provider', '#approval-smtp-security'].includes(id) ? 'select' : 'div');
+                             node.id = id.slice(1); els.set(id, node); body.append(node); } return els.get(id); };
+  const textOf = el => el.children.length ? el.children.map(textOf).join('') : (el.textContent || '');
+  const texts = el => el.children.map(textOf);
+  const calls = [], toasts = [], evidence = [], replies = {};
+  let outbound = {transfers: []};
+  replies['/v1/outbound'] = () => outbound;                                           // 外发列表（审批后也刷新）
+  const ctx = {$: get, document: {createElement: tag => makeNode(tag), body, querySelectorAll: selector => findAll(body, selector)},
+    state: {user: 'approver1', approvalApprover: true, approver: false, globalAdmin: 0, effectivePolicy: null}, portal: 'red',
+    outboundAvailable: () => true, URLSearchParams, window: {prompt: () => null}, scannerDetailNames: {}, approvalUsersCache: [],
+    outboundStatusNames: {pending_approval: '待审批', approval_rejected: '审批拒绝'},
+    approvalStates: {pending: '审批中', approved: '已通过', rejected: '已驳回', expired: '已过期'},
+    approvalDecisions: {approved: '批准', rejected: '拒绝'}, approvalNotices: {pending: '待审批通知', reminder: '超时提醒'},
+    approvalDelivery: {retrying: '等待重试', stopped: '已停止重试'},
+    smtpSecurity: {starttls: 'STARTTLS（587 等端口）', ssl: 'SSL/TLS（465 等端口）'},
+    scanDetailsCell: () => ctx.cell('扫描'), multipartUpload: async (...args) => { calls.push({multipart: args}); },
+    uploadProgress: () => () => {}, loadAdmin: async () => { calls.push({refreshed: 'admin'}); },
+    showApprovalEvidence: transfer => evidence.push(['evidence', transfer.id]),
+    openEvidenceDialog: (title, lines) => evidence.push([title, lines]),
+    api: async (path, options = {}) => {
+      calls.push({path, method: options.method || 'GET', json: options.json ? JSON.parse(JSON.stringify(options.json)) : undefined});
+      const key = Object.keys(replies).sort((a, b) => b.length - a.length).find(k => path === k || path.startsWith(`${k}?`) || path.startsWith(`${k}/`));
+      if (key && replies[key] instanceof Error) throw replies[key];
+      return key && typeof replies[key] === 'function' ? replies[key](options) : key ? replies[key] : undefined; },
+    toast: message => toasts.push(message)};
+  const plain = value => JSON.parse(JSON.stringify(value));                     // vm 是另一个 realm：先归一化再比较
+  const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
+  const fn = marker => { const i = code.indexOf(marker), open = code.indexOf('{', i); let depth = 0, j = open;   // 按花括号配对截出一个函数
+    for (; j < code.length; j++) { if (code[j] === '{') depth++; else if (code[j] === '}' && --depth === 0) break; }
+    return code.slice(i, j + 1); };
+  vm.createContext(ctx);
+  vm.runInContext(['function cell(', 'function actionButton(', 'function formatSize('].map(line).join('\n') + '\n' +
+    fn('function emptyRow(') + fn('function formatScanDetail(') + fn('async function loadOutbound(append=false){') + '\n' +
+    code.slice(code.indexOf('/* ---- 审批：待我审批（区域门户）')), ctx);
+  assert.match(fn('async function multipartUpload('), /if\(direction==="outbound"&&supersedes\)payload\.supersedes=supersedes;/,
+    'a resubmission reaches POST /v1/uploads as supersedes');
+
+  // ---- 外发列表：进度、谁能处理、审批记录、修改后重新提交 ----
+  const history = [{level_order: 1, username: 'approver2', decision: 'approved', comment: '同意，注意脱敏', created_at: 1700000000}];
+  outbound = {transfers: [
+    {id: 'w-1', filename: 'a.txt', sha256: 'aaaaaaaaaaaaaaaaaaa', uploader: 'alice', state: 'pending_approval', classification: 'GENERAL',
+     approval: {state: 'pending', current_level: 1, level_count: 2, level_name: '部门主管', approvers: ['approver1', 'approver2'], history: [], workflow_name: '外发审批'},
+     links: {supersedes: 'w-0', superseded_by: null}},
+    {id: 'w-2', filename: 'b.txt', sha256: 'bbbbbbbbbbbbbbbbbbb', uploader: 'bob', state: 'pending_approval',
+     approval: {state: 'pending', current_level: 2, level_count: 2, level_name: '安全负责人', approvers: ['approver3'], history, workflow_name: '外发审批'}, links: {}},
+    {id: 'w-3', filename: 'c.txt', sha256: 'ccccccccccccccccccc', uploader: 'approver1', state: 'approval_rejected', resubmittable: true,
+     approval: {state: 'rejected', history: [{level_order: 1, username: 'approver2', decision: 'rejected', comment: '含内部项目代号', created_at: 2}]}, links: {}},
+    {id: 'w-4', filename: 'd.txt', sha256: 'ddddddddddddddddddd', uploader: 'alice', state: 'approval_rejected', resubmittable: true, links: {}},
+    {id: 'l-1', filename: 'legacy.txt', sha256: 'eeeeeeeeeeeeeeeeeee', uploader: 'alice', state: 'pending_approval'}]};
+  await ctx.loadOutbound();
+  const rows = () => get('#outbound-rows').children, rowLabels = tr => [...tr.children[6].children].map(button => button.textContent);
+  assert.equal(rows().length, 5);
+  assert.equal(textOf(rows()[0].children[0].children[1]), 'aaaaaaaaaaaa… · 修改后重新提交的申请');
+  assert.equal(textOf(rows()[0].children[2].children[1]), '审批中 · 第 1/2 级（部门主管） · 待 approver1、approver2 处理');
+  assert.deepEqual(rowLabels(rows()[0]), ['批准', '拒绝', '审批记录']);               // 我是当前级别的指定审批人
+  assert.equal(textOf(rows()[1].children[2].children[1]), '审批中 · 第 2/2 级（安全负责人） · 待 approver3 处理');
+  assert.deepEqual(rowLabels(rows()[1]), ['审批记录']);                              // 不在我这一级：只看记录
+  assert.deepEqual(rowLabels(rows()[2]), ['审批记录', '修改后重新提交']);              // 本人被驳回的申请
+  assert.deepEqual(rowLabels(rows()[3]), []);                                        // 别人的申请不能替他重新提交
+  assert.deepEqual(rowLabels(rows()[4]), []);                                        // 旧的本地审批在区域门户不能处理（与后端的 403 一致）
+  [...rows()[1].children[6].children][0].onclick();
+  assert.deepEqual(plain(evidence.pop()), ['审批记录 · b.txt', ['流程：外发审批 · 状态：审批中', '当前：第 2/2 级（安全负责人） · 待 approver3 处理',
+    '第 1 级 · approver2 · 批准：同意，注意脱敏 · ' + new Date(1700000000 * 1000).toLocaleString()]]);
+  ctx.portal = 'combined'; ctx.state.approver = true; ctx.state.user = 'alice';       // 开发控制台里的角色审批员
+  await ctx.loadOutbound();
+  assert.deepEqual(rowLabels(rows()[4]), ['批准', '拒绝']);
+  assert.deepEqual(rowLabels(rows()[0]), ['审批记录']);                              // 平台内审批仍只认指定审批人，角色审批员身份不叠加
+  ctx.state.approver = false;
+
+  // ---- 驳回后修改重提：沿用上传表单，把被驳回的那次申请带进分片上传，提交后清掉关联 ----
+  const uploadStart = code.indexOf('$("#outbound-upload-form")?.addEventListener');
+  vm.runInContext(code.slice(uploadStart, code.indexOf('}});', uploadStart) + 4), ctx);
+  const form = get('#outbound-upload-form'); form.reset = () => {};
+  ctx.startResubmit({id: 'w-2', filename: 'b.txt'});
+  assert.equal(get('#outbound-supersedes').value, 'w-2');
+  assert.equal(get('#outbound-resubmit-note').hidden, false);
+  assert.match(get('#outbound-resubmit-text').textContent, /^正在重新提交“b\.txt”的修改版/);
+  get('#outbound-file').files = [{name: 'b-fixed.txt', size: 5}]; get('#outbound-purpose').value = '已脱敏，重新提交';
+  await form.listeners.submit({preventDefault() {}, target: form, submitter: makeNode('button')});
+  const upload = calls.filter(call => call.multipart).pop();
+  assert.deepEqual([upload.multipart[1], upload.multipart[3], upload.multipart[4]], ['outbound', '已脱敏，重新提交', 'w-2']);
+  assert.deepEqual([get('#outbound-supersedes').value, get('#outbound-resubmit-note').hidden, get('#outbound-resubmit-text').textContent], ['', true, '']);
+  ctx.startResubmit({id: 'w-3', filename: 'c.txt'});
+  get('#outbound-resubmit-cancel').listeners.click();
+  assert.deepEqual([get('#outbound-supersedes').value, get('#outbound-resubmit-note').hidden], ['', true]);
+
+  // ---- 待我审批：列表、徽标、决定对话框 ----
+  const pending = [
+    {id: 'w-1', filename: 'a.txt', uploader: 'alice', size: 23, classification: 'GENERAL', purpose: '交付客户 X 的 GDS 出片', created_at: 1700000000,
+     current_level: 1, level_count: 2, level_name: '部门主管', level_entered_at: 1700000100, approval_expires_at: 1700864000},
+    {id: 'w-9', filename: 'd.txt', uploader: 'dan', size: 2300, classification: null, purpose: '', created_at: 1700000000,
+     current_level: 2, level_count: 3, level_name: '', level_entered_at: 0, approval_expires_at: null}];
+  replies['/v1/approvals/pending'] = {requests: pending};
+  await ctx.loadApprovals();
+  const todo = () => get('#approval-todo-rows').children, todoActions = tr => [...tr.children[6].children];
+  assert.equal(todo().length, 2);
+  assert.match(textOf(todo()[0].children[0]), /^a\.txt23 B · .+ 提交$/);
+  assert.deepEqual([textOf(todo()[0].children[1]), textOf(todo()[0].children[2]), textOf(todo()[0].children[3])], ['alice', 'GENERAL', '第 1/2 级（部门主管）']);
+  assert.deepEqual(texts(todo()[1]).slice(1, 6), ['dan', '—', '第 2/3 级', '—', '—']);
+  assert.deepEqual(todoActions(todo()[0]).map(button => button.textContent), ['证据', '批准', '拒绝']);
+  assert.deepEqual([get('#approvals-badge').textContent, get('#approvals-badge').hidden], ['2', false]);
+  assert.match(get('#approvals-status').textContent, /^共 2 份等你处理/);
+  todoActions(todo()[0])[0].onclick();
+  assert.deepEqual(plain(evidence.pop()), ['evidence', 'w-1']);                      // 审批前可以看证据（类型、哈希、扫描结论、用途）
+  const dialog = () => body.children.find(child => child.tagName === 'DIALOG');
+  const confirmOf = current => current.children[3].children[1], commentOf = current => current.children[2].children[0];
+  const decisions = () => calls.filter(call => call.path && call.path.endsWith('/decision'));
+  todoActions(todo()[1]).find(button => button.textContent === '拒绝').onclick();
+  let current = dialog();
+  assert.equal(current.open, true);
+  assert.equal(textOf(current.children[0]), '拒绝：d.txt');
+  assert.match(textOf(current.children[1]), /申请人：dan\n[\s\S]*外发用途：（未填写）\n\n扫描结论：\n暂无扫描记录\n\n驳回后申请人可以修改文件重新提交/);
+  await confirmOf(current).onclick();
+  assert.deepEqual([decisions().length, toasts.pop()], [0, '请填写驳回原因']);              // 驳回必须写原因
+  commentOf(current).value = '  含内部项目代号，请脱敏后重提  ';
+  await confirmOf(current).onclick();
+  assert.deepEqual(decisions().pop(), {path: '/v1/outbound/w-9/decision', method: 'POST', json: {approved: false, comment: '含内部项目代号，请脱敏后重提'}});
+  assert.equal(current.parent, null);                                                    // 对话框关闭后移除
+  assert.equal(dialog(), undefined);
+  todoActions(todo()[0]).find(button => button.textContent === '批准').onclick();
+  current = dialog();
+  assert.match(textOf(current.children[1]), /外发用途：交付客户 X 的 GDS 出片[\s\S]*批准后进入下一级；最后一级批准后文件放行到绿区。$/);
+  replies['/v1/outbound/w-1/decision'] = new Error('只有当前级别的审批人可以处理');
+  calls.length = 0;
+  await confirmOf(current).onclick();
+  assert.deepEqual([toasts.pop(), confirmOf(current).disabled, current.open], ['只有当前级别的审批人可以处理', false, true]);   // 失败：留在对话框里，可以重试
+  assert.equal(calls.some(call => call.refreshed === 'admin'), false, 'a zone user has nothing to refresh in the admin console');
+  delete replies['/v1/outbound/w-1/decision'];
+  ctx.state.globalAdmin = 1;                                                            // 审批后外发列表与管理台总览一起刷新
+  await confirmOf(current).onclick();
+  assert.deepEqual(decisions().pop(), {path: '/v1/outbound/w-1/decision', method: 'POST', json: {approved: true, comment: ''}});
+  assert.equal(current.parent, null);
+  assert.equal(calls.some(call => call.refreshed === 'admin'), true);
+  ctx.state.globalAdmin = 0;
+  replies['/v1/approvals/pending'] = {requests: []};
+  await ctx.loadApprovals();
+  assert.match(textOf(todo()[0]), /当前没有等你处理的申请/);
+  assert.deepEqual([get('#approvals-badge').hidden, get('#approvals-badge').textContent], [true, '0']);
+  replies['/v1/approvals/pending'] = {requests: pending};
+  await ctx.refreshApprovalBadge();
+  assert.equal(get('#approvals-badge').hidden, false);
+  ctx.state.approvalApprover = false;                                                     // 不是审批人：不请求待办，徽标不显示
+  calls.length = 0;
+  await ctx.refreshApprovalBadge();
+  assert.deepEqual([calls.length, get('#approvals-badge').hidden], [0, true]);
+
+  // ---- 审批流程配置（管理台）：读取、编辑、保存、失败原因 ----
+  ctx.portal = 'admin';
+  ctx.approvalUsersCache = [{username: 'alice', email: 'alice@example.internal', enabled: 1}, {username: 'bob', enabled: 1},
+                            {username: 'carol', enabled: 0, email: ''}];
+  const definition = {enabled: true, name: '外发审批', remind_after_minutes: 60, remind_repeat_minutes: 0,
+    levels: [{order: 1, name: '部门主管', approvers: ['alice', 'bob']}, {order: 2, name: '安全负责人', approvers: ['sso-first-login']}],
+    email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss', sender: 'sfss@example.internal',
+            portal_url: 'https://red.example.internal/red'}};
+  const problems = [{request_id: 'w-1', filename: 'a.txt', kind: 'reminder', recipient: 'bob', attempts: 3, error: '该账号没有邮箱地址', delivery_state: 'stopped'},
+                    {request_id: 'w-2', filename: 'b.txt', kind: 'pending', recipient: 'alice@example.internal', attempts: 1, error: 'ConnectionRefusedError', delivery_state: 'retrying'}];
+  const requests = [
+    {id: 'w-1', filename: 'a.txt', uploader: 'alice', created_at: 1700000000, approval_expires_at: 1700864000, request_state: 'pending', current_level: 1,
+     approval: {state: 'pending', current_level: 1, level_count: 2, level_name: '部门主管', approvers: ['alice', 'bob'], history: []}},
+    {id: 'w-3', filename: 'c.txt', uploader: 'carol', created_at: 1700000000, approval_expires_at: null, request_state: 'rejected',
+     approval: {state: 'rejected', level_count: 2, history: [{level_order: 1, username: 'bob', decision: 'rejected', comment: '缺少审批单号', created_at: 5}]}},
+    {id: 'w-4', filename: 'd.txt', uploader: 'dan', created_at: 1700000000, approval_expires_at: 1700864000, request_state: 'expired', approval: {state: 'expired', history: []}}];
+  const flow = present => ({workflow: JSON.parse(JSON.stringify(definition)), delivery_problems: present ? [] : problems, password_file_present: present});
+  replies['/v1/admin/approval-workflow'] = {workflow: definition, delivery_problems: problems, password_file_present: false};
+  replies['/v1/admin/approval-requests'] = {requests};
+  await ctx.loadApprovalFlow();
+  assert.deepEqual(['#approval-flow-enabled', '#approval-email-notify'].map(id => get(id).checked), [true, true]);
+  assert.deepEqual(['#approval-flow-name', '#approval-remind-after', '#approval-remind-repeat', '#approval-smtp-host', '#approval-smtp-port',
+                    '#approval-smtp-security', '#approval-smtp-username', '#approval-smtp-sender', '#approval-portal-url'].map(id => get(id).value),
+                   ['外发审批', 60, 0, 'smtp.example.internal', 465, 'ssl', 'sfss', 'sfss@example.internal', 'https://red.example.internal/red']);   // 假 DOM 的输入框不会转成字符串
+  assert.deepEqual(get('#approval-smtp-security').children.map(option => option.textContent), ['STARTTLS（587 等端口）', 'SSL/TLS（465 等端口）']);
+  assert.match(get('#approval-password-status').textContent, /尚未就绪[\s\S]*stack\.sh smtp-password/);
+  const levels = () => get('#approval-levels').children;
+  assert.equal(levels().length, 2);
+  assert.deepEqual(texts(levels()[0]).slice(0, 1), ['1']);
+  assert.equal(levels()[0].children[1].children[0].value, '部门主管');
+  assert.deepEqual(levels()[0].children[2].children[0].children.map(option => [option.value, option.selected, option.textContent]),
+                   [['alice', true, 'alice（alice@example.internal）'], ['bob', true, 'bob · 未设邮箱'], ['carol', false, 'carol · 已停用，未设邮箱']]);
+  assert.deepEqual(levels()[1].children[2].children[0].children.slice(0, 2).map(option => [option.value, option.selected]),
+                   [['sso-first-login', true], ['alice', false]]);                        // 还没登录过 SSO 的审批人不会被静默丢掉
+  assert.deepEqual(texts(get('#approval-delivery-rows').children[0]), ['a.txt', '超时提醒', 'bob', '已停止重试', '3', '该账号没有邮箱地址']);
+  assert.deepEqual(texts(get('#approval-delivery-rows').children[1]).slice(0, 4), ['b.txt', '待审批通知', 'alice@example.internal', '等待重试']);
+  assert.deepEqual(texts(get('#approval-request-rows').children[0]), ['a.txt', 'alice', '审批中', '第 1/2 级（部门主管） · 待 alice、bob 处理',
+    new Date(1700000000 * 1000).toLocaleString(), new Date(1700864000 * 1000).toLocaleString()]);
+  assert.deepEqual(texts(get('#approval-request-rows').children[1]).slice(2, 4), ['已驳回', '第 1/2 级 · bob · 拒绝：缺少审批单号']);
+  assert.deepEqual(texts(get('#approval-request-rows').children[2]).slice(2), ['已过期', '—', new Date(1700000000 * 1000).toLocaleString(), '—']);
+  // 添加一级并保存：提交的就是页面上编辑的内容；成功后整页重新读接口
+  get('#approval-level-add').listeners.click();
+  assert.equal(levels().length, 3);
+  const added = levels()[2];
+  assert.equal(added.children[1].children[0].placeholder, '第 3 级');
+  added.children[1].children[0].value = '第三级';
+  added.children[2].children[0].children.find(option => option.value === 'carol').selected = true;
+  get('#approval-remind-after').value = '90';
+  const save = makeNode('button'); save.type = 'submit';
+  const flowForm = get('#approval-flow-form'); flowForm.replaceChildren(save);
+  await flowForm.listeners.submit({preventDefault() {}, target: flowForm, submitter: save});
+  assert.deepEqual(calls.filter(call => call.path === '/v1/admin/approval-workflow' && call.method === 'PUT').pop().json,
+                   {enabled: true, name: '外发审批', remind_after_minutes: 90, remind_repeat_minutes: 0,
+                    levels: [{name: '部门主管', approvers: ['alice', 'bob']}, {name: '安全负责人', approvers: ['sso-first-login']},
+                             {name: '第三级', approvers: ['carol']}],
+                    email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss',
+                            sender: 'sfss@example.internal', portal_url: 'https://red.example.internal/red'}});
+  assert.deepEqual([save.disabled, get('#approval-flow-status').textContent.slice(0, 7)], [false, '审批流程已保存']);
+  assert.equal(calls.some(call => call.refreshed === 'admin'), true);
+  assert.equal(levels().length, 2);                                                      // 保存后按接口返回的内容重新渲染
+  // 删除级别后重新编号
+  levels()[0].children[3].onclick();
+  assert.deepEqual(levels().map(level => textOf(level.children[0])), ['1']);
+  assert.equal(levels()[0].children[1].children[0].value, '安全负责人');
+  // 后端一次给出全部原因：逐条留在页面上，不重新读接口，也不丢掉已填内容
+  const before = calls.length;
+  replies['/v1/admin/approval-workflow'] = new Error('第 3 级的审批人“bad name!”不是合法的账号名; 启用的流程至少需要一个审批级别');
+  await flowForm.listeners.submit({preventDefault() {}, target: flowForm, submitter: save});
+  assert.equal(get('#approval-flow-status').textContent, '没有保存：第 3 级的审批人“bad name!”不是合法的账号名; 启用的流程至少需要一个审批级别');
+  assert.equal(toasts.pop().includes('bad name!'), true);
+  assert.deepEqual([save.disabled, levels().length, calls.slice(before).some(call => call.refreshed === 'admin')], [false, 1, false]);
+  // 口令文件就绪、没有未送到的邮件
+  replies['/v1/admin/approval-workflow'] = flow(true);
+  await ctx.loadApprovalFlow();
+  assert.match(get('#approval-password-status').textContent, /^邮件口令文件已就绪/);
+  assert.match(textOf(get('#approval-delivery-rows').children[0]), /没有未送到的邮件/);
+
+  // ---- 审批方式的下拉框与说明：选项、名称、顺序、置灰都来自实际生效的策略 ----
+  const effective = {approval_providers: {local: '本地审批', wecom: '企业微信', workflow: '审批流程（平台内逐级审批）'},
+                     approval_provider_order: ['local', 'wecom', 'workflow'],
+                     directions: {outbound: {approval: {provider: 'workflow', workflow: {name: '外发审批', level_count: 2, ready: true}}}}};
+  ctx.state.effectivePolicy = effective;
+  ctx.renderApprovalProviders({approval_provider: 'workflow', local_approval_allowed: false});
+  assert.deepEqual(get('#outbound-provider').children.map(option => [option.value, option.textContent, option.disabled]),
+                   [['local', '本地审批', true], ['wecom', '企业微信', false], ['workflow', '审批流程（平台内逐级审批）', false]]);
+  assert.deepEqual([get('#outbound-provider').value, get('#outbound-provider-note').textContent], ['workflow', '外发审批 · 2 级']);
+  get('#outbound-provider').value = 'local'; get('#outbound-provider').listeners.change();
+  assert.equal(get('#outbound-provider-note').textContent, '');
+  get('#outbound-provider').value = 'workflow';
+  effective.directions.outbound.approval.workflow.ready = false; get('#outbound-provider').listeners.change();
+  assert.match(get('#outbound-provider-note').textContent, /流程未启用或没有级别，外发申请会被隔离/);
+  ctx.renderApprovalProviders({approval_provider: 'local', local_approval_allowed: true});
+  assert.equal(get('#outbound-provider').children[0].disabled, false);
+  ctx.state.effectivePolicy = null;
+  ctx.renderApprovalProviders(null);                                                     // 外发未部署：不留任何写死的选项
+  assert.equal(get('#outbound-provider').children.length, 0);
+
+  // ---- 账号邮箱：经管理接口保存，随后刷新用户列表 ----
+  ctx.window.prompt = () => '  alice@example.internal ';
+  replies['/v1/admin/users/alice'] = {status: 'updated'};
+  await ctx.setUserEmail({username: 'alice'});
+  assert.deepEqual(calls.filter(call => call.path === '/v1/admin/users/alice').pop(), {path: '/v1/admin/users/alice', method: 'PUT', json: {email: 'alice@example.internal'}});
+  ctx.window.prompt = () => null;                                                        // 取消：不发请求
+  const prompts = calls.length;
+  await ctx.setUserEmail({username: 'alice'});
+  assert.equal(calls.length, prompts);
+  console.log('Approval UI: to-do list, decision dialog, history, resubmission, workflow configuration and provider options come from backend APIs OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----

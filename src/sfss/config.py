@@ -134,6 +134,7 @@ class Settings:
     sso_issuer_url: str = ""
     sso_client_id: str = "sfss-web"
     sso_client_secret_file: str = ""
+    smtp_password_file: str = "/run/credentials/sfss-inbound/smtp-password"   # 审批邮件的口令文件（只放主机私有文件）
     sso_allow_insecure_endpoint: bool = False
     approval_relay_url: str = ""
     approval_relay_ca_file: str = ""
@@ -226,6 +227,7 @@ class Settings:
             sso_issuer_url=os.getenv("SFSS_SSO_ISSUER_URL", "").strip(),
             sso_client_id=os.getenv("SFSS_SSO_CLIENT_ID", "sfss-web").strip(),
             sso_client_secret_file=os.getenv("SFSS_SSO_CLIENT_SECRET_FILE", "").strip(),
+            smtp_password_file=os.getenv("SFSS_SMTP_PASSWORD_FILE", "/run/credentials/sfss-inbound/smtp-password").strip(),
             sso_allow_insecure_endpoint=os.getenv(
                 "SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "false"
             ).lower() in {"1", "true", "yes"},
