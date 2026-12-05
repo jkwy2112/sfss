@@ -242,6 +242,11 @@ class RenderingTests(unittest.TestCase):
         self.assertIn(r"^/v1/(me|objects)$", admin)
         self.assertNotIn("^/v1/admin/", green)
         self.assertNotIn("^/v1/admin/", red)
+        # 平台内审批的审批人是域用户，在两个数据区门户处理待办：待办列表只读、审批决定只写；管理接口仍不经过数据区
+        for gateway in (green, red):
+            self.assertIn("location ~ ^/v1/approvals/pending$ { limit_except GET { deny all; }", gateway)
+            self.assertIn("location ~ ^/v1/outbound/[^/]+/decision$ { limit_except POST { deny all; }", gateway)
+        self.assertNotIn("/v1/approvals/", admin)      # 管理面看全部申请走 /v1/admin/approval-requests
 
     def test_local_mode_publishes_ports_without_macvlan(self):
         zones = list(DEFAULT_ZONES)

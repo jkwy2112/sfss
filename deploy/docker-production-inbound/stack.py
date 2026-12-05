@@ -17,6 +17,7 @@
   renew             更换一张企业 CA 签发的证书（门户 / 统一入口）
   pki rotate        轮换内部 mTLS 证书
   admin-password    设置或重置本地应急管理员 admin 的口令（只能在主机上执行，交互式输入）
+  smtp-password     设置或更换审批邮件的 SMTP 口令（只能在主机上执行，交互式输入两遍；写入私有文件，不用重启）
   revoke-local-password  撤销一个账号的本地口令（--username；此后只能经企业 SSO 登录）
   access-policy     显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段；网页只读）
   set-access-policy 修改网络访问白名单（只能以 root 在本机执行；写入数据库、重新渲染并重启）
@@ -26,6 +27,7 @@
 本入口复用同目录 manage.py 的全部受审操作，不绕过它的生产门禁。
 """
 import argparse
+import getpass
 import importlib.util
 import json
 import os
@@ -151,8 +153,9 @@ class Stack:
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
             path.chmod(0o700)
 
-    def manage(self, command, *arguments, output=False):
-        result = sh(["bash", HERE / "manage.sh", "--env", self.answers, command, *arguments], check=False)
+    def manage(self, command, *arguments, output=False, data=None):
+        # data：交给 manage.sh 标准输入的内容（目前只有 smtp-password 的口令）。
+        result = sh(["bash", HERE / "manage.sh", "--env", self.answers, command, *arguments], check=False, data=data)
         if result.returncode:
             lines = (result.stdout + result.stderr).decode("utf-8", "replace").strip().splitlines()
             raise DeployError(f"manage.sh {command} failed:\n    " + "\n    ".join(lines[-6:]))
@@ -585,6 +588,21 @@ class Stack:
         self.manage("up", output=True)
         self.wait_healthy()
 
+    def smtp_password(self):
+        """设置或更换审批邮件的 SMTP 口令：在终端里输入两遍，经一次性容器写进私有文件。
+
+        口令只经标准输入传给 manage.sh，不出现在命令行参数、应答文件、日志或审计里。核心只在真的要发信时才读这个
+        文件：不用停服、不用重启，也不用重新封存（这个文件不计入配置封存）。邮件通知本身在管理台「审批流程」页开启。
+        """
+        log("sets or replaces the SMTP password used for approval e-mail; type it twice")
+        first = getpass.getpass("SMTP password: ")
+        second = getpass.getpass("SMTP password (repeat): ")
+        require(first and first == second, "the two entries must match and must not be empty")
+        result = self.manage("smtp-password", output=True, data=first.encode("ascii") + b"\n")
+        require(result.get("stored") is True, "manage.sh smtp-password did not confirm that the password was stored")
+        print("SMTP password stored in the deployment's private directory. The core picks it up the next time it sends "
+              "mail; no restart and no re-seal are needed.", flush=True)
+
     def revoke_local_password(self, username):
         """撤销一个账号的本地口令（此后只能经企业 SSO 登录）。口令表不计入配置指纹，无需重新封存。"""
         require(username and " " not in username, "--username must be a single account name")
@@ -683,6 +701,7 @@ COMMANDS = {
     "renew": "更换一张企业 CA 证书：--role green|red|admin|landing --certificate 文件 --private-key 文件",
     "pki rotate": "轮换内部 mTLS 证书（--renew-ca 同时更换内部 CA）",
     "admin-password": "设置或重置本地应急管理员 admin 的口令（只能在主机上执行；交互式输入；不存在时创建该账号）",
+    "smtp-password": "设置或更换审批邮件的 SMTP 口令（只能在主机上执行；交互式输入两遍；写入私有文件，不用重启）",
     "revoke-local-password": "撤销一个账号的本地口令：--username <账号>（此后只能经企业 SSO 登录）",
     "access-policy": "显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段；网页只读）",
     "set-access-policy": "修改网络访问白名单（只能以 root 在本机执行）：--management-cidrs 与/或 --landing-green-cidrs + --landing-red-cidrs；写入数据库、重新渲染并重启",
@@ -771,6 +790,8 @@ def main(argv=None):
             stack.renew(args.role, args.certificate, args.private_key)
         elif args.command == "admin-password":
             stack.admin_password()
+        elif args.command == "smtp-password":
+            stack.smtp_password()
         elif args.command == "revoke-local-password":
             stack.revoke_local_password(args.username)
         elif args.command == "access-policy":

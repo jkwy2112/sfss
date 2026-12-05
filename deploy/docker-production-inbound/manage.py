@@ -1134,6 +1134,51 @@ else:
         self.offline()
         return self.admin("revoke-local-password", "--data-dir", "/srv/sfss-inbound", "--username", username)
 
+    def smtp_password(self):
+        """把审批邮件的 SMTP 口令写进私有文件 secrets/smtp-password（属主 10001、权限 0400）。
+
+        口令从标准输入读一行（stack.sh smtp-password 在终端里输入两遍后传入）：不经过命令行参数，不在主机上落盘，
+        也不进日志或审计。私有目录对宿主不可读，所以经一次性容器以服务账号写入，不在宿主上直接改属主或权限。
+        写入是原子的；核心只在真的要发信时才读这个文件，所以不用重启，也不用重新封存（见 configuration_inventory）。
+        """
+        secret = sys.stdin.buffer.readline().rstrip(b"\r\n")
+        # 不接受空格和控制字符：口令里的空格几乎总是输入失误（例如粘贴时带上的），而失败只会表现为登录被拒。
+        if not secret or len(secret) > 256 or any(byte < 33 or byte > 126 for byte in secret):
+            raise ValueError("the SMTP password must be 1-256 printable ASCII characters without spaces, on a single line")
+        if not self.secrets.is_dir():
+            raise ValueError("the secrets directory does not exist yet; deploy first")
+        self.lock()
+        lock = json.loads(self.lock_path.read_text())
+        script = """import os,stat,sys,tempfile
+from pathlib import Path
+folder=Path('/secrets'); info=folder.lstat()
+if not stat.S_ISDIR(info.st_mode) or info.st_uid!=10001 or stat.S_IMODE(info.st_mode)!=0o700: raise SystemExit("secret directory metadata invalid; never repaired")
+secret=sys.stdin.buffer.read()
+if secret.endswith(b"\\n"): secret=secret[:-1]
+if not secret or len(secret)>256 or any(byte<33 or byte>126 for byte in secret): raise SystemExit("refusing to store an empty, too long or non-printable SMTP password, or one containing spaces")
+# 原子替换：核心可能正在读旧文件，不会读到写了一半的内容；目标是符号链接时，换掉的也是链接本身而不是它指向的文件。
+handle,temporary=tempfile.mkstemp(dir=folder,prefix=".smtp-password-")
+try:
+ os.fchmod(handle,0o400)
+ os.write(handle,secret+b"\\n")
+ os.fsync(handle)
+ os.close(handle)
+ os.replace(temporary,folder/"smtp-password")
+except BaseException:
+ try: os.unlink(temporary)
+ except FileNotFoundError: pass
+ raise
+descriptor=os.open(folder,os.O_RDONLY|os.O_DIRECTORY); os.fsync(descriptor); os.close(descriptor)
+print("ok")
+"""
+        output = subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--user", "10001:10001",
+                                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                 "--mount", f"type=bind,src={self.secrets},dst=/secrets",
+                                 lock["PYTHON_IMAGE"], "python", "-c", script],
+                                input=secret + b"\n", check=True, stdout=subprocess.PIPE, env=docker_environment())
+        return {"status": "ok", "operation": "smtp-password", "file": "secrets/smtp-password",
+                "stored": output.stdout.strip() == b"ok"}
+
     def apply_pending_scanner_policy(self):
         script = "import sqlite3,json; c=sqlite3.connect('file:/srv/sfss-inbound/sfss.db?mode=ro',uri=True); r=c.execute(\"SELECT value FROM system_config WHERE key='clamav_max_files'\").fetchone(); print(json.dumps({'max_files':int(r[0]) if r else None}))"
         result = json.loads(self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script, capture=True))
@@ -1409,6 +1454,8 @@ print(json.dumps(result,sort_keys=True))
                    "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={self.state / 'tls'},dst=/tls,readonly",
                    lock["PYTHON_IMAGE"], "python", "-c", script], capture=True)
         inventory.update({"tls/" + key:value for key,value in json.loads(tls).items()})
+        # smtp-password 是企业邮件系统的口令，由管理员经 stack.sh smtp-password 设置：不计入封存——
+        # 换口令不必重新封存，封存记录里也不留一个可被离线猜解的口令哈希；上面的属主、类型与权限检查照样适用。
         script = """import hashlib,json,stat
 from pathlib import Path
 result={}
@@ -1416,6 +1463,7 @@ for path in sorted(Path('/secrets').iterdir()):
  info=path.lstat()
  if not stat.S_ISREG(info.st_mode) or info.st_uid!=10001 or info.st_gid!=10001 or stat.S_IMODE(info.st_mode) not in (0o400,0o600):
   raise SystemExit('secret file ownership, type or mode drifted')
+ if path.name=='smtp-password': continue
  result[path.name]=hashlib.sha256(path.read_bytes()).hexdigest()
 print(json.dumps(result,sort_keys=True))
 """
@@ -1627,7 +1675,7 @@ print(json.dumps(result,sort_keys=True))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "revoke-local-password", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain", "show-access-policy", "set-access-policy"))
+    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "revoke-local-password", "smtp-password", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain", "show-access-policy", "set-access-policy"))
     parser.add_argument("--image-lock")
     parser.add_argument("--username", help="account whose local password is removed (revoke-local-password)")
     parser.add_argument("--management-cidrs", help="networks allowed to reach the management console (set-access-policy)")
@@ -1670,6 +1718,8 @@ def main():
                 if not args.username:
                     raise ValueError("revoke-local-password requires --username")
                 result = deployment.revoke_local_password(args.username)
+            elif args.command == "smtp-password":
+                result = deployment.smtp_password()
             elif args.command == "show-access-policy":
                 result = deployment.show_access_policy()
             elif args.command == "set-access-policy":

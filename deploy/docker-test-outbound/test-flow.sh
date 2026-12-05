@@ -27,7 +27,7 @@ fail() { echo "  [FAIL] $*" >&2; exit 1; }
 
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 
-step "0/9 waiting for gateways and ClamAV-backed readiness (first CVDB download can take minutes)"
+step "0/10 waiting for gateways and ClamAV-backed readiness (first CVDB download can take minutes)"
 for pair in "red-client $RED" "green-client $GREEN" "admin-client $ADMIN"; do
     set -- $pair
     ok=""
@@ -51,7 +51,7 @@ MODE=$(jget "d['deployment_mode']" < "$STAGE/ready.json")
 [ "$MODE" = outbound ] || fail "deployment_mode=$MODE (expected outbound)"
 pass "core ready, deployment_mode=outbound, scanner: $(jget "d['scanners'][0]['name'] + '=' + d['scanners'][0]['status']" < "$STAGE/ready.json")"
 
-step "1/9 management plane: enable outbound policy + red-zone source-IP policy"
+step "1/10 management plane: enable outbound policy + red-zone source-IP policy"
 acurl -X POST "$ADMIN/v1/auth/login" -H 'Content-Type: application/json' \
     -d '{"username":"admin","password":"admin123"}' > "$STAGE/admin-login.json"
 ADMIN_TOKEN=$(jget "d['token']" < "$STAGE/admin-login.json")
@@ -68,7 +68,7 @@ acurl -X PUT "$ADMIN/v1/admin/network-policy" \
 grep -q '10.10.30.0/24' "$STAGE/netpolicy.json" || { cat "$STAGE/netpolicy.json"; fail "network policy update failed"; }
 pass "outbound policy enabled (local approval) and red client subnet allowed"
 
-step "2/9 red zone: alice login + outbound multipart upload session"
+step "2/10 red zone: alice login + outbound multipart upload session"
 rcurl -X POST "$RED/v1/auth/login" -H 'Content-Type: application/json' \
     -d '{"username":"alice","password":"alice123"}' > "$STAGE/red-login.json"
 RED_TOKEN=$(jget "d['token']" < "$STAGE/red-login.json")
@@ -96,7 +96,7 @@ CHUNK=$(jget "d['chunk_size']" < "$STAGE/session.json")
 PASS_COUNT=$(( (TOTAL + CHUNK - 1) / CHUNK ))
 pass "session $UPLOAD_ID created with declared purpose (chunk=$CHUNK, parts=$PASS_COUNT)"
 
-step "3/9 red zone: upload $PASS_COUNT parts with per-part SHA-256"
+step "3/10 red zone: upload $PASS_COUNT parts with per-part SHA-256"
 PART=1
 OFFSET=0
 while [ "$OFFSET" -lt "$TOTAL" ]; do
@@ -118,7 +118,7 @@ TRANSFER_ID=$(jget "d['id']" < "$STAGE/complete.json")
 [ -n "${TRANSFER_ID:-}" ] || { cat "$STAGE/complete.json"; fail "upload completion failed"; }
 pass "transfer $TRANSFER_ID assembled and queued for scanning"
 
-step "4/9 blue zone: wait for ClamAV scan + classification -> pending_approval"
+step "4/10 blue zone: wait for ClamAV scan + classification -> pending_approval"
 STATE=""
 for _ in $(seq 1 60); do
     rcurl "$RED/v1/outbound" -H "Authorization: Bearer $RED_TOKEN" > "$STAGE/transfer-list.json"
@@ -142,7 +142,7 @@ PY
 [ "$CLASS" = GENERAL ] || fail "classification=$CLASS (expected GENERAL)"
 pass "clean transfer classified GENERAL and awaiting approval"
 
-step "5/9 approval evidence: declared purpose + bounded content preview"
+step "5/10 approval evidence: declared purpose + bounded content preview"
 acurl "$ADMIN/v1/admin/outbound/$TRANSFER_ID/preview" -H "Authorization: Bearer $ADMIN_TOKEN" > "$STAGE/preview.json"
 python3 - "$TRANSFER_ID" "$SHA" "$STAGE/preview.json" <<'PY' || { cat "$STAGE/preview.json"; fail "preview evidence incomplete"; }
 import json,sys
@@ -158,7 +158,7 @@ CODE=$(rcurl -o /dev/null -w '%{http_code}' "$RED/v1/admin/outbound/$TRANSFER_ID
 [ "$CODE" = 404 ] || fail "preview reachable through the red gateway (HTTP $CODE)"
 pass "preview shows purpose/hash-commitment/text evidence; no preview route at the red edge (404)"
 
-step "6/9 management plane: platform admin approves the release"
+step "6/10 management plane: platform admin approves the release"
 acurl -X POST "$ADMIN/v1/outbound/$TRANSFER_ID/decision" \
     -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
     -d '{"approved":true,"comment":"批准外发（测试演练）"}' > "$STAGE/decision.json"
@@ -166,7 +166,7 @@ STATE=$(jget "d['state']" < "$STAGE/decision.json")
 [ "$STATE" = released_to_green ] || { cat "$STAGE/decision.json"; fail "approval did not release (state=$STATE)"; }
 pass "approval applied, transfer released_to_green"
 
-step "7/9 green zone: alice login + download of the approved release"
+step "7/10 green zone: alice login + download of the approved release"
 gcurl -X POST "$GREEN/v1/auth/login" -H 'Content-Type: application/json' \
     -d '{"username":"alice","password":"alice123"}' > "$STAGE/green-login.json"
 GREEN_TOKEN=$(jget "d['token']" < "$STAGE/green-login.json")
@@ -184,7 +184,7 @@ GOT=$(sha256sum "$STAGE/downloaded.bin" | cut -d' ' -f1)
 [ "$GOT" = "$SHA" ] || fail "downloaded SHA-256 mismatch ($GOT != $SHA)"
 pass "download verified: sha256 matches, $(stat -c %s "$STAGE/downloaded.bin") bytes"
 
-step "8/9 malware drill: EICAR outbound upload must be rejected by ClamAV"
+step "8/10 malware drill: EICAR outbound upload must be rejected by ClamAV"
 printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$STAGE/eicar.txt"
 E_TOTAL=$(stat -c %s "$STAGE/eicar.txt")
 E_SHA=$(sha256sum "$STAGE/eicar.txt" | cut -d' ' -f1)
@@ -219,22 +219,24 @@ case "$E_STATE" in
 esac
 pass "EICAR correctly fail-closed by real ClamAV (state=$E_STATE)"
 
-step "9/9 negative checks: approval-plane and zone separation"
+step "9/10 negative checks: approval-plane and zone separation"
 CODE=$(gcurl -o /dev/null -w '%{http_code}' "$GREEN/v1/me" -H "Authorization: Bearer $RED_TOKEN" || true)
 [ "$CODE" = 401 ] || fail "red session usable on green entrance (HTTP $CODE)"
 pass "red-entrance session rejected at green entrance (401)"
 
+# The decision route exists at both zone gateways for the in-platform workflow (its approvers are domain
+# users working in the zone portals). Local-provider approvals are still management-plane only: the core refuses them here.
 CODE=$(rcurl -o /dev/null -w '%{http_code}' -X POST "$RED/v1/outbound/$TRANSFER_ID/decision" \
     -H "Authorization: Bearer $RED_TOKEN" -H 'Content-Type: application/json' \
     -d '{"approved":true,"comment":"x"}' || true)
-[ "$CODE" = 404 ] || fail "red gateway exposes the approval route (HTTP $CODE)"
-pass "no approval route on the red gateway (404 at the edge)"
+[ "$CODE" = 403 ] || fail "a local-provider approval was accepted through the red gateway (HTTP $CODE)"
+pass "local-provider approvals are refused by the core at the red portal (403)"
 
 CODE=$(gcurl -o /dev/null -w '%{http_code}' -X POST "$GREEN/v1/outbound/$TRANSFER_ID/decision" \
     -H "Authorization: Bearer $GREEN_TOKEN" -H 'Content-Type: application/json' \
     -d '{"approved":true,"comment":"x"}' || true)
-[ "$CODE" = 404 ] || fail "green gateway exposes the approval route (HTTP $CODE)"
-pass "no approval route on the green gateway (404 at the edge)"
+[ "$CODE" = 403 ] || fail "a local-provider approval was accepted through the green gateway (HTTP $CODE)"
+pass "local-provider approvals are refused by the core at the green portal (403)"
 
 CODE=$(gcurl -o /dev/null -w '%{http_code}' -X POST "$GREEN/v1/uploads" \
     -H "Authorization: Bearer $GREEN_TOKEN" -H 'Content-Type: application/json' \
@@ -255,6 +257,87 @@ CODE=$(docker run --rm --network sfss-outbound-test_blue --entrypoint curl \
     --connect-timeout 4 https://blue-out-sfss.internal:8443/health 2>/dev/null || true)
 [ "$CODE" = 400 ] || fail "blue core reachable without gateway mTLS (HTTP $CODE)"
 pass "blue 8443 refuses clients without a gateway mTLS certificate (HTTP $CODE)"
+
+step "10/10 platform approval workflow: configured by the admin, decided by a designated approver in the zone portals"
+acurl -X PUT "$ADMIN/v1/admin/approval-workflow" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"enabled":true,"name":"外发审批","remind_after_minutes":0,"remind_repeat_minutes":0,"levels":[{"name":"部门主管","approvers":["reader"]}],"email":{"notify":false,"host":"","port":587,"security":"starttls","username":"","sender":"","portal_url":""}}' \
+    > "$STAGE/workflow.json"
+grep -q '"enabled": *true' "$STAGE/workflow.json" || { cat "$STAGE/workflow.json"; fail "approval workflow was not saved"; }
+acurl -X PUT "$ADMIN/v1/admin/outbound-policy" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"enabled":true,"approval_provider":"workflow","approval_timeout_hours":24,"download_ttl_hours":24,"allowed_classifications":["GDS","FPGA_BITFILE","GENERAL"]}' \
+    > "$STAGE/policy-workflow.json"
+grep -q '"approval_provider": *"workflow"' "$STAGE/policy-workflow.json" \
+    || { cat "$STAGE/policy-workflow.json"; fail "outbound policy did not accept the workflow provider"; }
+pass "admin saved a one-level workflow (approver: reader) and switched outbound approval to it"
+
+printf 'SFSS outbound workflow drill release\n' > "$STAGE/flow.txt"
+F_TOTAL=$(stat -c %s "$STAGE/flow.txt")
+F_SHA=$(sha256sum "$STAGE/flow.txt" | cut -d' ' -f1)
+docker compose cp "$STAGE/flow.txt" red-client:/tmp/flow.txt >/dev/null 2>&1
+rcurl -X POST "$RED/v1/uploads" \
+    -H "Authorization: Bearer $RED_TOKEN" -H 'Content-Type: application/json' \
+    -d "{\"direction\":\"outbound\",\"filename\":\"workflow-release.txt\",\"total_size\":$F_TOTAL,\"expected_sha256\":\"$F_SHA\",\"purpose\":\"平台内审批流程演练\"}" \
+    > "$STAGE/flow-session.json"
+F_UPLOAD=$(jget "d['id']" < "$STAGE/flow-session.json")
+[ -n "${F_UPLOAD:-}" ] || { cat "$STAGE/flow-session.json"; fail "workflow drill: upload session failed"; }
+rcurl -X PUT "$RED/v1/uploads/$F_UPLOAD/parts/1" \
+    -H "Authorization: Bearer $RED_TOKEN" -H "X-Part-SHA256: $F_SHA" \
+    --data-binary "@/tmp/flow.txt" -o /dev/null
+rcurl -X POST "$RED/v1/uploads/$F_UPLOAD/complete" \
+    -H "Authorization: Bearer $RED_TOKEN" > "$STAGE/flow-complete.json"
+F_ID=$(jget "d['id']" < "$STAGE/flow-complete.json")
+[ -n "${F_ID:-}" ] || { cat "$STAGE/flow-complete.json"; fail "workflow drill: upload completion failed"; }
+F_STATE=""
+for _ in $(seq 1 60); do
+    rcurl "$RED/v1/outbound" -H "Authorization: Bearer $RED_TOKEN" > "$STAGE/flow-list.json"
+    F_STATE=$(python3 - "$F_ID" "$STAGE/flow-list.json" <<'PY'
+import json,sys
+rows = json.load(open(sys.argv[2]))["transfers"]
+row = next((r for r in rows if r["id"] == sys.argv[1]), None)
+print(row["state"] if row else "")
+PY
+)
+    case "$F_STATE" in pending_approval|quarantined|rejected) break;; esac
+    sleep 2
+done
+[ "$F_STATE" = pending_approval ] || { cat "$STAGE/flow-list.json"; fail "workflow drill: transfer state=$F_STATE (expected pending_approval)"; }
+
+READER_TOKEN=$(rcurl -X POST "$RED/v1/auth/login" -H 'Content-Type: application/json' \
+    -d '{"username":"reader","password":"reader123"}' | jget "d['token']")
+[ -n "${READER_TOKEN:-}" ] || fail "workflow drill: reader could not sign in at the red portal"
+rcurl "$RED/v1/approvals/pending" -H "Authorization: Bearer $READER_TOKEN" > "$STAGE/flow-todo.json"
+python3 - "$F_ID" "$STAGE/flow-todo.json" <<'PY' || { cat "$STAGE/flow-todo.json"; fail "the approver's to-do list did not come through the red gateway"; }
+import json,sys
+rows = json.load(open(sys.argv[2]))["requests"]
+assert [r["id"] for r in rows] == [sys.argv[1]], rows
+assert rows[0]["current_level"] == 1 and rows[0]["approvers"] == ["reader"] and rows[0]["uploader"] == "alice", rows[0]
+PY
+CODE=$(rcurl -o /dev/null -w '%{http_code}' -X POST "$RED/v1/outbound/$F_ID/decision" \
+    -H "Authorization: Bearer $RED_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"approved":true,"comment":"self-approval"}' || true)
+[ "$CODE" = 403 ] || fail "the applicant could approve their own request (HTTP $CODE)"
+rcurl -X POST "$RED/v1/outbound/$F_ID/decision" \
+    -H "Authorization: Bearer $READER_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"approved":true,"comment":"批准（平台内审批流程演练）"}' > "$STAGE/flow-decision.json"
+STATE=$(jget "d['state']" < "$STAGE/flow-decision.json")
+[ "$STATE" = released_to_green ] || { cat "$STAGE/flow-decision.json"; fail "workflow approval did not release (state=$STATE)"; }
+pass "the designated approver saw the request at the red portal and approved it; the applicant could not (403)"
+
+# alice is not an approver, so her list is empty; what matters is that the green gateway routes the path (200, not 404).
+CODE=$(gcurl -o /dev/null -w '%{http_code}' "$GREEN/v1/approvals/pending" -H "Authorization: Bearer $GREEN_TOKEN" || true)
+[ "$CODE" = 200 ] || fail "the to-do list is not reachable through the green gateway (HTTP $CODE)"
+CODE=$(rcurl -o /dev/null -w '%{http_code}' "$RED/v1/admin/approval-workflow" -H "Authorization: Bearer $READER_TOKEN" || true)
+[ "$CODE" = 404 ] || fail "the red gateway routes a management path (HTTP $CODE)"
+pass "to-do list reachable through the green gateway; management paths stay closed at the zone gateways (404)"
+
+acurl -X PUT "$ADMIN/v1/admin/outbound-policy" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"enabled":true,"approval_provider":"local","approval_timeout_hours":24,"download_ttl_hours":24,"allowed_classifications":["GDS","FPGA_BITFILE","GENERAL"]}' \
+    > "$STAGE/policy-restored.json"
+grep -q '"approval_provider": *"local"' "$STAGE/policy-restored.json" || fail "outbound approval was not restored to the local provider"
+pass "outbound approval restored to the local provider (the drill stays re-runnable)"
 
 echo
 echo "ALL CHECKS PASSED"

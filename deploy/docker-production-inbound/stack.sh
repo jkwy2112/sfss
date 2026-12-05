@@ -13,7 +13,7 @@
 #   deploy          首次部署：锁定镜像、prepare、build、initialize、预检、启动、验证
 #   verify          部署后验证
 # 运行维护:
-#   status | start | stop | backup | export-audit | restore-drill | renew | pki rotate | admin-password
+#   status | start | stop | backup | export-audit | restore-drill | renew | pki rotate | admin-password | smtp-password
 #   revoke-local-password --username <账号> | access-policy | set-access-policy（仅 root；网络访问白名单）
 #
 # 参数说明见 answers.production.env.example 与 PRODUCTION-DEPLOY.md；逐命令帮助: ./stack.sh --help

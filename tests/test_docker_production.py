@@ -1,11 +1,13 @@
 """Deployment guard tests that do not require a Docker daemon."""
 import ast
 import importlib.util
+import io
 import json
 import os
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -408,6 +410,68 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--management-cidrs", "10.20.10.0/24",
                           "--landing-green-cidrs", "", "--landing-red-cidrs", ""), calls[3])
         self.assertEqual(original, (deployment.config / "core.env").read_text())
+
+    def test_zone_portals_carry_the_approver_to_do_and_decisions(self):
+        """平台内审批的审批人是域用户，在绿区、红区门户处理待办：带外发的区域网关模板（独立部署包的
+        *-outbound.conf 与合并部署的 red.conf / green.conf）都放行待办列表（只读）与审批决定（只写）。
+        谁能决定由核心判定（申请人、非当前级别审批人一律 403；旧的本地审批仍只接受管理面），
+        网关这一层只限定方法与路径；管理接口不经区域门户，纯入站部署包的模板没有外发、不放行这两个路径。"""
+        nginx = ROOT / "deploy" / "nginx"
+        for name in ("red-outbound.conf", "green-outbound.conf", "red.conf", "green.conf"):
+            template = (nginx / name).read_text(encoding="utf-8")
+            with self.subTest(gateway=name):
+                self.assertIn("location ~ ^/v1/approvals/pending$ { limit_except GET { deny all; }", template)
+                self.assertIn("location ~ ^/v1/outbound/[^/]+/decision$ { limit_except POST { deny all; }", template)
+                self.assertNotIn("^/v1/admin/", template)
+        for name in ("red-inbound.conf", "green-inbound.conf"):
+            template = (nginx / name).read_text(encoding="utf-8")
+            with self.subTest(gateway=name):
+                self.assertNotIn("/v1/approvals/", template)
+                self.assertNotIn("/decision$", template)
+
+    def test_smtp_password_is_stored_by_a_one_off_container_and_left_out_of_the_seal(self):
+        """审批邮件的 SMTP 口令只经标准输入进入一次性容器（服务账号、只读根文件系统、无网络、无额外能力），
+        由容器原子写入私有目录；命令行、结果里都没有口令。这个文件不计入配置封存：换口令不必重新封存，
+        封存记录里也不留一个可被离线猜解的口令哈希——属主、类型与权限的检查照样适用。"""
+        (self.root / "secrets").mkdir()
+        deployment = DEPLOY.Deployment(self.answers)
+        deployment.state.mkdir(parents=True, exist_ok=True)
+        image = "python@sha256:" + "a" * 64
+        deployment.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deployment.lock_path.write_text(json.dumps({"PYTHON_IMAGE": image}))
+        stdin = SimpleNamespace(buffer=io.BytesIO(b"mail-secret\r\n"))
+        with patch.object(DEPLOY.sys, "stdin", stdin), patch.object(deployment, "lock"), \
+             patch.object(DEPLOY, "docker_environment", return_value={}), \
+             patch.object(DEPLOY.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"ok\n")) as run:
+            result = deployment.smtp_password()
+        command = run.call_args.args[0]
+        for item in ("run", "--rm", "-i", "--network", "none", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+                     "--security-opt", "no-new-privileges:true", image, "python", "-c"):
+            self.assertIn(item, command)
+        self.assertEqual(f"type=bind,src={deployment.secrets},dst=/secrets", command[command.index("--mount") + 1])
+        self.assertEqual(b"mail-secret\n", run.call_args.kwargs["input"])                 # 行尾的 CR 去掉，口令只走标准输入
+        self.assertTrue(run.call_args.kwargs["check"])
+        self.assertNotIn("mail-secret", " ".join(str(part) for part in command))
+        self.assertEqual({"status": "ok", "operation": "smtp-password", "file": "secrets/smtp-password", "stored": True}, result)
+        script = command[-1]
+        compile(script, "<smtp password helper>", "exec")
+        for piece in ('info.st_uid!=10001', "os.fchmod(handle,0o400)", 'os.replace(temporary,folder/"smtp-password")',
+                      "except BaseException:", "any(byte<33 or byte>126 for byte in secret)"):
+            self.assertIn(piece, script)
+        for rejected, reason in ((b"\n", "printable"), (b"a" * 257 + b"\n", "printable"), (b"two words\x00\n", "printable"),
+                                 (b"has a space\n", "without spaces"), (b"trailing \n", "without spaces"), (b"\x1b[31m\n", "without spaces")):
+            with patch.object(DEPLOY.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(rejected))), \
+                 patch.object(DEPLOY.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, reason):
+                    deployment.smtp_password()
+                run.assert_not_called()
+        source = (ROOT / "deploy/docker-production-inbound/manage.py").read_text(encoding="utf-8")
+        inventory = source[source.index("for path in sorted(Path('/secrets').iterdir()):"):source.index("if path.name=='smtp-password': continue")]
+        self.assertIn("raise SystemExit('secret file ownership, type or mode drifted')", inventory)   # 属主与权限检查先于豁免
+        self.assertIn('"revoke-local-password", "smtp-password", "initialize"', source)
+        self.assertIn('elif args.command == "smtp-password":\n                result = deployment.smtp_password()', source)
+        self.assertNotIn("smtp-password", (ROOT / "deploy/docker-production-inbound/compose.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("SMTP_PASSWORD", (ROOT / "deploy/docker-production-inbound/answers.production.env.example").read_text(encoding="utf-8"))
 
     def test_zone_gateways_run_nginx_and_a_heartbeat_loop(self):
         """区域健康状态的数据来源：三个区域网关的入口脚本是 nginx + 每 30 秒一次的心跳，间隔与核心常量一致；

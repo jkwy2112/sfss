@@ -48,12 +48,22 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - **上传来源白名单在 `network_policy` 表**（管理台「系统」→「传输配置」），不计入配置指纹、保存即生效；没有记录时只允许本机回环地址，任何客户端都上传不了。新部署验收前必须先在页面上填它。
 - **网络访问白名单（管理来源网段、统一入口的绿区/红区来源网段）在 `system_config.access_policy`**（`src/sfss/access_policy.py`），随表计入配置指纹。网页只读（`GET /v1/admin/access-policy`，**没有写入接口**）；只能在主机上以 root 经 `stack.sh set-access-policy` → `sfss-admin set-access-policy` 写入，每次写入进审计日志，核心运行时拒绝写入。部署工具渲染网关与核心配置时以数据库记录为准（`manage.py` 的 `render()` 开头把记录叠加到应答值上），核心启动时读一次；生产预检要求记录存在且与渲染值一致。没有记录（开发、测试）时回落到 `SFSS_ADMIN_SOURCE_CIDRS`。应答文件里的这三项只是全新部署的初始值。
 
+## 平台内审批流程（外发，v1）
+
+- 外发审批的提供者有三种：`local`（生产禁用）、`wecom`、`workflow`（平台内逐级审批，不依赖企业微信）。流程在管理台「系统」→「审批流程」页配置，存 `approval_workflows` / `approval_levels` / `approval_level_approvers`；每份申请在**发起时保存流程快照**（`approval_requests.snapshot`），之后改流程不影响在途申请。
+- 审批人是**域用户**，在绿区、红区门户的「文件传输」→「待我审批」里处理（`GET /v1/approvals/pending`、`POST /v1/outbound/<id>/decision`）。这两个路径已加进 `deploy/nginx/{red,green}-outbound.conf`、`red.conf`、`green.conf` 和双向单核包 `deploy/docker-unified/templates/routes/data-{upload,download}.conf` 的白名单，纯入站包的 `*-inbound.conf` 不放行（入站部署没有外发）。决定路由因此不再只限管理面：**处理器按提供者区分**，`local` / `wecom` 的决定经区域网关来的一律 403。
+- 规则全部由核心判定：只有当前级别的审批人能处理；**申请人不能审批自己的申请**（发起时把申请人从各级名单里去掉；某一级因此空了，这份申请直接隔离并写明原因）；同一人不能出现在两个级别；服务账号不能作为审批人。改这几处判定时同步 `tests/test_approval_workflow.py`。
+- 通知只是辅助，失败不影响审批：站内待办 + 邮件（`approval_notifications` 队列，`notify_email.flush` 按退避重试、最多六次，原因留在记录里并显示在「审批流程」页“未送到的邮件”）。收件地址以账号**发送时**的邮箱为准。SMTP 口令不进数据库，只在主机私有文件 `SFSS_SMTP_PASSWORD_FILE`：生产用 `stack.sh smtp-password` 设置（经一次性容器写入 `secrets/smtp-password`，不计入配置封存，不用重启）。
+- 「通道策略」页的审批方式下拉框、名称与顺序来自 `/v1/admin/effective-policy` 的 `approval_providers` / `approval_provider_order`；审批方式指向没启用的流程时，后端在 `directions.outbound.approval.workflow.ready` 里如实报告，这种申请会被隔离。
+- 管理接口（流程定义、全部申请）**只接受平台管理员**，没有放宽角色种子；`pageVisible("approval-flow")` 与此一致。
+
 ## 前端（src/sfss/web/）
 
 - CSP 是 `style-src 'self'` + `script-src 'self'`：**禁止内联 style、内联 script、onclick**。样式用 `styles.css` 类，事件用 `addEventListener`（统一可选链 `?.`），DOM 查询用 `$()`。
 - 整个控制台是单文件 `app.js`（约 1200+ 行压缩风格），改完必跑 `node --check src/sfss/web/app.js`（CI 里有）。
 - 后端布尔字段以 SQLite 整数返回（0/1）。前端判断必须 `x === 1 || x === true`，写 `x !== false` 会把 `0` 当真——已经踩过一次（管理员看到文件传输导航）。
 - 用户/角色管理的表单是统一 slide-in 抽屉（`#user-form`、`#role-form`），列表行按钮 `openDrawer(id)` 打开；新增和编辑共用同一抽屉。
+- 审批相关的全部文字（状态、决定、通知类型、投递状态、加密方式）同样来自 `labels`（`approval_states` / `approval_decisions` / `approval_notices` / `approval_delivery` / `smtp_security`）。审批人是**身份不是角色**：`/v1/me` 的 `approval_approver` 决定「待我审批」页与导航徽标是否出现。审批代码集中在 `app.js` **文件末尾**的“审批”一节：`tests/test_web_admin.js` 按注释标记切片执行代码，新代码块不要插进「区域总览」到「管理员数据加载」之间，否则会被卷进那个切片；被 `renderPolicyRules` 调用的辅助函数要写成单行（那个测试按行加载它们）。
 - **SSO 部署（`auth_backend=oidc`）的账号规则**：人员账号一律经企业 SSO 登录；登录框只留给持有本地口令的本机管理员 `admin`。`POST /v1/auth/login` 对没有本地口令的账号返回 403 `sso_required` 且不校验口令；网页不提供、后端也拒绝创建本地账号和设置口令，管理员不能在网页上被停用、降级或删除。**域用户不能成为平台管理员**：`SFSS_BOOTSTRAP_ADMINS` 留空（生产包的默认）时没有账号会被自动提升，网页上把域用户改成 `admin` 角色或勾选管理员标志也会被拒绝（`_may_hold_administrator_role`）；只有主机上用 `stack.sh admin-password` 创建的本地账号、或应答文件里明确列出的引导账号可以是管理员。`revoke-local-password` 撤销本地口令。
 - 登录页在 SSO 可用时默认只引导 SSO：账号口令框 `#local-login` 隐藏，且**只在管理台入口**经 `#sso-switch-local` 手动切换（绿区、红区不显示切换开关，管理员不在用户门户上输入口令）；后端对管理台入口之外的账号口令登录返回 403 `admin_entrance_only`。管理台按 `/v1/me` 的 `auth_backend` 决定是否显示口令相关操作。
 - **新增静态资源要同步放行网关白名单**：核心提供的文件还须写进 `deploy/nginx/*` 各网关模板的 location 正则，否则请求在网关就被 404（`theme-init.js`、`assets/*` 的 logo 曾因此显示不出来）。
@@ -72,6 +82,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - Keycloak **不在** SFSS 部署里运行，不要把它加回 `compose.yaml`（`tests/test_docker_production.py` 有守护测试）。SFSS 只需要 issuer、客户端 ID、回调地址、客户端密钥文件和企业 CA 信任包。
 - 入口是 `stack.sh` / `keycloak.sh`，形式都是 `--env <应答文件> <命令>`；逐参数说明在 `answers.production.env.example` / `keycloak.env.example`，流程在 `PRODUCTION-DEPLOY.md` / `keycloak-standalone/README.md`。
 - 应答文件是字面量 KEY=value：值里不能有 `$`、反引号、引号。口令、私钥、客户端密钥只放私有文件（0600），应答里只写路径。
+- `stack.sh smtp-password` 设置审批邮件的 SMTP 口令：终端输入两遍，只经标准输入交给 `manage.sh`，由一次性容器以服务账号原子写入秘密目录。`secrets/smtp-password` **不计入配置封存**（换口令不必 `fingerprint`，封存记录里也不留口令哈希），但属主与权限检查照样适用。
 - 改了部署包后必跑：`tests/test_docker_production.py` 与 `tests/test_deploy_kits.py`（都不需要 Docker），以及真实 Docker 的 `smoke.sh --offline-images`（约 10 分钟）。不需要验证单点登录时加 `--skip-identity`（跳过一次性 Keycloak 与登录流程，约 3 分钟）。冒烟脚本不会被单元测试导入执行，未定义的名字只能靠 `tests/test_deploy_kits.py` 的静态检查和冒烟本身发现。
 - **区域网关的入口是 `gateway-entrypoint.sh`（nginx + 每 30 秒一次的心跳）**，蓝区入口和统一入口仍是纯 nginx。心跳从容器内部访问
   自己的 `/__heartbeat`，网关以 mTLS 身份经蓝区转给核心的 `GET /v1/gateway/heartbeat`；间隔必须与核心的
@@ -87,11 +98,12 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 | `src/sfss/server.py` | v1 全部 HTTP 路由 + Handler（约 2200 行） |
 | `src/sfss/db.py` | schema 定义与迁移（`SCHEMA_VERSION`） |
 | `src/sfss/roles.py` | 角色表读写与权限判定 |
+| `src/sfss/approval_workflow.py` / `notify_email.py` | 平台内审批流程（定义、快照、逐级决定、提醒、通知队列）与邮件发送 |
 | `src/sfss/service.py` | 业务层（上传/扫描/放行/外发） |
 | `src/sfss/config.py` | `Settings` 与全部 `SFSS_*` 环境变量 |
 | `src/sfss/web/{index.html,app.js,styles.css}` | 控制台前端 |
 | `deploy/docker-production-inbound/{stack.sh,stack.py,manage.py}` | 入站部署总入口与底层受审操作 |
 | `deploy/keycloak-standalone/{keycloak.sh,keycloak.py}` | 独立 Keycloak 部署；`sfss-client` 为应用创建 OIDC 客户端 |
 | `deploy/deploy_common.py` | 两个部署包共用的证书、主机、HTTPS 工具 |
-| `tests/` | unittest；`tests/test_web_admin.js` 是 JS 冒烟 |
+| `tests/` | unittest；`tests/test_web_admin.js` 是 JS 冒烟，`tests/test_approval_workflow.py` 覆盖审批流程 |
 | `docs/` | 架构、验收、协议文档（PRODUCTION_ACCEPTANCE 是发布闸门） |

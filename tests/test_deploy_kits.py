@@ -549,6 +549,35 @@ class StackTests(unittest.TestCase):
                 stack.admin_password()
             manage.assert_not_called()
 
+    def test_smtp_password_is_typed_twice_and_reaches_manage_only_through_stdin(self):
+        """审批邮件的 SMTP 口令：交互式输入两遍，只经标准输入交给 manage.sh；不进命令行参数，
+        不停服、不重启、不重新封存（这个文件不计入配置封存）。"""
+        stack = stack_fixture(self.root)
+        calls = []
+        with patch.object(STACK.getpass, "getpass", side_effect=["mail-secret", "mail-secret"]), \
+             patch.object(STACK.Stack, "manage", side_effect=lambda command, *args, **kw: calls.append((command, kw)) or {"stored": True}):
+            stack.smtp_password()
+        self.assertEqual([("smtp-password", {"output": True, "data": b"mail-secret\n"})], calls)
+        for entries in (["mail-secret", "different"], ["", ""]):                       # 两次不一致或为空：不调用 manage
+            with patch.object(STACK.getpass, "getpass", side_effect=entries), patch.object(STACK.Stack, "manage") as manage:
+                with self.assertRaisesRegex(COMMON.DeployError, "must match"):
+                    stack.smtp_password()
+                manage.assert_not_called()
+        with patch.object(STACK.getpass, "getpass", side_effect=["mail-secret", "mail-secret"]), \
+             patch.object(STACK.Stack, "manage", return_value={"status": "error"}):      # 没得到写入确认：如实报错
+            with self.assertRaisesRegex(COMMON.DeployError, "did not confirm"):
+                stack.smtp_password()
+        with patch.object(STACK.getpass, "getpass", side_effect=["口令", "口令"]):       # 非 ASCII：manage.sh 不接受，不发出请求
+            with patch.object(STACK.Stack, "manage") as manage:
+                with self.assertRaises(ValueError):
+                    stack.smtp_password()
+                manage.assert_not_called()
+        with patch.object(STACK, "Stack") as factory:
+            self.assertEqual(0, STACK.main(["--env", "answers", "smtp-password"]))
+            factory.return_value.smtp_password.assert_called_once_with()
+        self.assertIn("smtp-password", STACK.COMMANDS)
+        self.assertIn("smtp-password", (ROOT / "deploy/docker-production-inbound/stack.sh").read_text(encoding="utf-8"))
+
     def test_revoke_local_password_stops_runs_the_command_and_restarts_without_resealing(self):
         """口令表不计入配置指纹：撤销本地口令后直接启动，不需要 fingerprint。"""
         stack = stack_fixture(self.root)

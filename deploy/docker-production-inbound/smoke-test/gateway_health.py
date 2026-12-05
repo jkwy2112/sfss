@@ -2,7 +2,8 @@
 
 Each zone gateway runs nginx plus a loop that requests its own in-container /__heartbeat every 30 seconds;
 nginx forwards it through the blue ingress with the gateway's mTLS identity and the core records it. The
-console shows the result through /v1/me. A local administrator is created here only to read that response.
+console shows the result through /v1/me. A local administrator is created here only to read that response; its synthetic password file is kept
+(0600, inside the private fixture) for the scripts that follow and goes away with the fixture.
 """
 import http.client
 import json
@@ -84,7 +85,7 @@ def verify(root, project, compose, override, env):
         run(manager + ['fingerprint'])
     finally:
         run(dc + ['up', '-d', 'core'])
-    password_file.unlink()
+    password_file.chmod(0o600)                       # kept for the scripts that follow; synthetic QA only, removed with the fixture
     wait_core()
     status, payload, cookies = https(PORTAL_HOSTS['admin'], int(values['ADMIN_PORT']), 'POST', '/v1/auth/login',
                                      {'username': 'admin', 'password': password})

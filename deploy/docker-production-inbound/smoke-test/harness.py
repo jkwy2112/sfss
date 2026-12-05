@@ -259,6 +259,7 @@ def main():
         run([sys.executable, package / "smoke-test/gateway_health.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/operations.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/access_policy.py",fixture,project,compose,override,compose_env])
+        run([sys.executable, package / "smoke-test/approval_workflow.py",fixture,project,compose,override,compose_env])
         success = True
         if args.keep:
             print(f"Fixture kept: {fixture}\nTemporary test CA (expires in 2 days): {fixture}/tls/clients/edge-ca.pem\n"

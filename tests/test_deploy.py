@@ -192,21 +192,24 @@ class DeploymentTemplateTest(unittest.TestCase):
                     self.assertNotIn(f"/run/sfss-{other}/", config)
 
     def test_split_zone_gateways_expose_only_their_workflow_routes(self):
+        # 带外发的区域网关都放行审批人的待办与决定两个路径：平台内审批的审批人是域用户，在区域门户处理待办；
+        # 谁能决定由核心按提供者和审批人身份判定，网关只限定方法与路径。纯入站部署包没有外发，不放行这两个路径。
+        approver_routes = ("^/v1/approvals/pending$ { limit_except GET", "^/v1/outbound/[^/]+/decision$ { limit_except POST")
         expectations = {
             "green-inbound.conf": ("/etc/nginx/sfss-in-green-proxy.inc",
                                    ("^/v1/uploads$ { limit_except POST", "/v1/uploads/[^/]+/complete$",
                                     "/v1/uploads/[^/]+/parts/[0-9]+$"),
-                                   ("/v1/outbound", "download")),
+                                   ("/v1/outbound", "download", "/v1/approvals/", "/decision$")),
             "red-inbound.conf": ("/etc/nginx/sfss-in-red-proxy.inc",
                                  ("/v1/objects/[^/]+/download$",),
-                                 ("/v1/outbound", "^/v1/uploads$")),
+                                 ("/v1/outbound", "^/v1/uploads$", "/v1/approvals/", "/decision$")),
             "red-outbound.conf": ("/etc/nginx/sfss-out-red-proxy.inc",
                                   ("^/v1/uploads$ { limit_except POST", "/v1/uploads/[^/]+/parts/[0-9]+$",
-                                   "^/v1/(me|outbound)$"),
-                                  ("/v1/objects", "decision", "download$")),
+                                   "^/v1/(me|outbound)$", *approver_routes),
+                                  ("/v1/objects", "download$", "^/v1/admin/")),
             "green-outbound.conf": ("/etc/nginx/sfss-out-green-proxy.inc",
-                                   ("^/v1/(me|outbound)$", "/v1/outbound/[^/]+/download$"),
-                                   ("/uploads", "/v1/objects")),
+                                   ("^/v1/(me|outbound)$", "/v1/outbound/[^/]+/download$", *approver_routes),
+                                   ("/uploads", "/v1/objects", "^/v1/admin/")),
         }
         for name, (include, required, forbidden) in expectations.items():
             config = (ROOT / f"deploy/nginx/{name}").read_text(encoding="utf-8")

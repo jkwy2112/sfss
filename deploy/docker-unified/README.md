@@ -49,6 +49,17 @@ docker compose -f rendered/compose.yaml config   # 干跑校验
 - **无独立网卡的本地验证**：`SFSS_LOCAL_MODE=true` 并为每区域设置 `PORT`，网关以桥接网络 + `127.0.0.1:<PORT>` 发布，不使用 macvlan。
 - 证书放置：`HOST_STATE_DIR/tls/<zone>/server.pem`、`server-key.pem`、`gateway-client.pem`、`gateway-client-key.pem`、`blue-ca.pem`、`blue-ca.crl.pem`；blue 用 `tls/blue/`（server + gateway-ca）。参见 [../CERTS.md](../CERTS.md)。
 
+### 外发审批与审批邮件
+
+外发审批可以在平台内逐级完成（规则与页面见[入站部署手册的“外发审批与审批邮件”](../docker-production-inbound/PRODUCTION-DEPLOY.md#外发审批与审批邮件)）：
+平台管理员在管理台「系统」→「审批流程」页配置流程，在「通道策略」里把外发的审批方式选为“审批流程”。
+审批人是域用户，在数据区门户的「文件传输」→「待我审批」里处理：`data-upload` 与 `data-download` 两个能力档案都放行
+`GET /v1/approvals/pending`（只读）与 `POST /v1/outbound/<id>/decision`（只写），谁能决定由核心判定；管理接口仍只经管理面。
+
+邮件通知是可选的，邮件账号的口令不进数据库。本部署包把 `HOST_SECRETS_DIR` 只读挂进核心的 `/run/credentials/sfss`：
+在 `core.env` 里写 `SFSS_SMTP_PASSWORD_FILE=/run/credentials/sfss/smtp-password`，再把口令文件（单行、属主 10001、权限 0400）
+放进该目录即可。核心只在真的要发信时才读这个文件，换口令后不需要重启。
+
 ## 验收要点（上线前必须取证）
 
 1. 宿主机防火墙 default-deny FORWARD：从每个网关容器实测无法到达其他区域的 macvlan 网段（macvlan 不经宿主机转发，但仍需验证无路由绕过）。
