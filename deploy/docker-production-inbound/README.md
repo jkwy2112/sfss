@@ -95,6 +95,24 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，以�
 
 默认上传最大 2 GiB、分片 32 MiB、磁盘保留 100 GiB。正式值需要按数据量、组装副本、扫描临时空间和备份容量测量。
 
+## 只能在主机上执行的运维命令
+
+下面的 `stack.sh` 命令都要求在本机以 root 执行；网页上没有对应的入口。逐参数说明见
+[PRODUCTION-DEPLOY.md](PRODUCTION-DEPLOY.md) 的「运行维护」。
+
+```bash
+./stack.sh --env /root/sfss-answers.env admin-password            # 创建或重置本机管理员 admin 的口令（交互输入；重新封存并重启）
+./stack.sh --env /root/sfss-answers.env revoke-local-password --username <账号>   # 撤销某账号的本地口令（此后只能经 SSO）
+./stack.sh --env /root/sfss-answers.env access-policy             # 查看数据库里记录的网络访问白名单
+./stack.sh --env /root/sfss-answers.env set-access-policy \
+    --management-cidrs <网段,网段>                                   # 谁能打开管理台；整体替换现有名单
+./stack.sh --env /root/sfss-answers.env set-access-policy \
+    --landing-green-cidrs <网段,网段> --landing-red-cidrs <网段,网段>   # 统一入口把哪些来源送到绿区、红区门户（两项一起给）
+./stack.sh --env /root/sfss-answers.env smtp-password              # 设置审批邮件的 SMTP 口令（交互输入；不用重启）
+```
+
+网络访问白名单保存在数据库里，部署后以数据库记录为准；应答文件里对应的三项只是全新部署的初始值。
+
 ## 停止、备份与审计
 
 ```bash
