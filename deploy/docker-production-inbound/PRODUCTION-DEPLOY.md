@@ -331,6 +331,61 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 5. `./stack.sh --env /root/sfss-answers.env verify`，并确认入口只在新地址上监听：`ss -ltn | grep <新地址>`。
 
 迁移后第一次 `verify` 如果证书检查失败，先确认域名解析是否已指向新地址。
+
+### 迁移到全新的主机（重新部署）
+
+目标是一台全新磁盘、不联网的主机（与原主机相同的 Ubuntu 26.04 x86_64）。数据不随迁，部署完成后在管理台重新设置
+管理员口令和上传来源白名单。旧主机在整个过程中照常服务，最后一步才切换域名，基本没有中断。
+
+新主机的前提：固定的 IPv4 地址；时钟同步；能解析身份服务的域名并访问其 443 端口；装有 `python3`、`openssl`、
+`ca-certificates`（Ubuntu Server 默认都有）；状态目录所在的文件系统至少有 102 GiB 可用（`CHECK_MIN_FREE_BYTES`）；
+应答文件里的四个 Docker 网段（默认 172.29.10.0/24–172.29.13.0/24）在新网络里不与现有网段冲突。
+
+要带过去两样东西，都不需要联网获取：
+
+1. **Docker 安装包和发布包**（不含密钥）。安装包是 `docker-ce`、`docker-ce-cli`、`containerd.io`、`docker-compose-plugin`、
+   `docker-buildx-plugin` 五个包，加上服务器基础安装里可能没有的九个依赖库（`iptables`、`nftables`、`libip4tc2`、
+   `libip6tc2`、`libjansson4`、`libnetfilter-conntrack3`、`libnfnetlink0`、`libnftables1`、`libnftnl11`）的 `.deb`，
+   与原主机上安装的版本一致。不要把基础系统库放进去：新装的主机上这些库可能更新，带过去会造成降级。
+   这 14 个包在没有网络、没有软件源列表的 Ubuntu 26.04 上验证过能独立装好 Docker 29.7.2 与 Compose 5.5.0。
+   发布包就是 `/root/sfss-release`（`images.tar` 含全部六个镜像，不需要逐个拉取）。
+2. **部署输入**（含私钥和密钥，经受控渠道传输，用完删除）。在原主机上以 root 打包，**不要带上秘密目录**：
+
+   ```bash
+   tar --numeric-owner -czpf /root/sfss-migration-inputs.tar.gz \
+       --exclude=/etc/sfss-inbound-production/secrets \
+       -C / etc/sfss-inbound-production root/sfss-provision root/sfss-answers.env
+   ```
+
+   秘密目录（`HOST_SECRETS_DIR`）由全新部署的 `prepare` 重新生成；事先以 root 建好的目录会被判为元数据异常而拒绝部署。
+   `/etc/sfss-inbound-production` 里是企业 CA、门户证书和内部 PKI，所以不需要重做 `certs import` 和 `pki init`。
+
+新主机上以 root 执行：
+
+```bash
+# 1. Docker
+apt-get install -y /root/sfss-offline-bundle/docker-debs/*.deb
+# 2. 发布包：校验、解包、导入镜像
+cd /root/sfss-offline-bundle && sha256sum --check --strict SHA256SUMS
+mv sfss-release /root/sfss-release && cd /root/sfss-release && sha256sum --check --strict SHA256SUMS
+LOCK_SHA256=$(sha256sum images.lock.json | cut -d' ' -f1)
+mkdir -m 700 /opt/sfss-release && tar -xzf source.tar.gz -C /opt/sfss-release
+docker load --input images.tar
+# 3. 部署输入
+tar --numeric-owner -xzpf /root/sfss-migration-inputs.tar.gz -C /
+# 4. 应答文件：BIND_ADDRESS 改成新地址；SFSS_ADMIN_SOURCE_CIDRS 里原主机的 /32 改成新地址的 /32（办公网段变了也在这里加）
+vi /root/sfss-answers.env
+# 5. 检查、部署、设置管理员口令
+cd /opt/sfss-release/sfss/deploy/docker-production-inbound
+./stack.sh --env /root/sfss-answers.env bootstrap        # DOCKER_INSTALL_MODE=none：确认 Docker 可用并创建目录
+./stack.sh --env /root/sfss-answers.env check-host       # 域名此时仍指向原地址，这里只是警告
+./stack.sh --env /root/sfss-answers.env deploy --image-lock /root/sfss-release/images.lock.json --expected-sha256 "$LOCK_SHA256"
+./stack.sh --env /root/sfss-answers.env admin-password
+```
+
+部署自带的验证直接按绑定地址连接，不依赖域名，所以可以在切换之前做完。切换时按这个顺序：把四个域名的解析指向新地址 →
+用 `admin` 登录新主机的管理台填写上传来源白名单 → 在原主机上 `./stack.sh --env /root/sfss-answers.env stop`。
+原主机的数据和部署先保留，确认新主机稳定后再清理。
 - 生产预检要求这条记录存在，并且与渲染进配置的值一致。不一致（例如改完没有重新渲染）会拒绝启动，
   重新执行一次 `set-access-policy` 即可。
 
