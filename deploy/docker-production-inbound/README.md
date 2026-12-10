@@ -115,6 +115,23 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，宿�
 
 网络访问白名单保存在数据库里，部署后以数据库记录为准；应答文件里对应的三项只是全新部署的初始值。
 
+### 管理台保存配置之后：重新封存指纹
+
+生产模式下，计入配置指纹的设置（「传输配置」里的各项、内容类型白名单、ClamAV 文件数上限，关闭病毒扫描也在内）在管理台
+保存后只是暂存：核心随即报告“配置未接受”，就绪检查失败、上传下载关闭，直到主机上接受新配置。以 root 在本机执行这三步，
+服务中断约 1–2 分钟：
+
+```bash
+sudo -i
+cd /opt/sfss-release/sfss/deploy/docker-production-inbound
+./stack.sh   --env /root/sfss-answers.env stop          # 停掉全部容器，数据保留
+./manage.sh  --env /root/sfss-answers.env fingerprint   # 把当前配置的指纹记为“已接受”并重新封存；核心必须已停止
+./stack.sh   --env /root/sfss-answers.env start         # 生产预检 → 启动 → 等待健康 → 验证；预检不通过就不会启动
+```
+
+`stack.sh` 没有 fingerprint 子命令，封存用的是 `manage.sh`。建议把要改的配置一次改完，只封存一次。不需要封存的有：上传来源
+白名单（保存即生效）、区域显示名、SMTP 口令；`admin-password` 和 `set-access-policy` 会自己重新封存。
+
 ## 停止、备份与审计
 
 ```bash
