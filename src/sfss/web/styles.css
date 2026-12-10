@@ -520,6 +520,11 @@ dialog::backdrop { background: var(--xt-backdrop) }
   color: var(--xt-text-inverse); background: var(--xt-brand); font-variant-numeric: tabular-nums }
 .approval-progress { display: block; margin-top: 4px; color: var(--xt-text-muted); max-width: 320px; white-space: normal }
 .provider-note { font-weight: 400; color: var(--xt-text-muted) }
+/* 病毒扫描关闭时的醒目提示：所有门户、所有页面，位于页头之上（文字由接口下发） */
+.alert-banner { margin: 0 0 16px; padding: 12px 16px; border: 1px solid var(--xt-error-text);
+  border-radius: var(--xt-radius-standard); background: var(--xt-error-tint); color: var(--xt-error-text);
+  font-size: 14px; font-weight: 700; line-height: 1.6 }
+.alert-banner[hidden] { display: none }
 .approval-levels { display: grid; gap: 12px; padding: 4px 20px 16px }
 .approval-level { display: grid; grid-template-columns: 28px minmax(140px, 1fr) minmax(220px, 2fr) auto; gap: 12px;
   align-items: end; padding: 12px; border: 1px solid var(--xt-divider); border-radius: var(--xt-radius-standard);

@@ -306,6 +306,48 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 - 这条命令只管“谁能打开管理台、统一入口把访客送到哪个门户”，不管上传权限。哪些网段能在绿区门户上传，
   由平台管理员在管理台「传输配置」里的“上传来源白名单”设置。
 
+### 关闭病毒扫描（需要主机授权）
+
+默认情况下生产部署**不能关闭病毒扫描**：管理台「系统」→「传输配置」的“扫描器组合”里，去掉 ClamAV 的选项是灰的。
+这是刻意的——病毒查杀是文件放行的前提。
+
+如果这个部署确实需要（例如只传内部可信文件，或由别的系统负责查杀），由主机上的 root 在应答文件里授权：
+
+```
+SFSS_ALLOW_CLAMAV_DISABLE=yes
+```
+
+这一项属于封存配置，只能由主机上的 root 修改：
+
+- **新部署**：直接写进应答文件，随 `deploy` 一起渲染和封存。
+- **已有部署**（追加或收回授权）：已渲染的配置不会跟着应答文件变，而部署工具里没有单独的“重新渲染”命令。唯一会在已有部署上
+  重新渲染并封存的是 `set-access-policy`，它只在名单确有变化时执行，所以借它触发（每一步约 1–2 分钟，各重启一次）：
+
+  1. 编辑 `/root/sfss-answers.env`，加上或删去这一行。
+  2. `./stack.sh --env /root/sfss-answers.env set-access-policy --management-cidrs <管理来源名单，再加一个贵单位网络里不会用到的网段> --yes`
+  3. `./stack.sh --env /root/sfss-answers.env set-access-policy --management-cidrs <原来的管理来源名单> --yes`
+  4. `./stack.sh --env /root/sfss-answers.env verify`
+
+  管理来源名单以 `./stack.sh --env /root/sfss-answers.env access-policy` 显示的为准。名单本来就要改的话，只做第 2 步。
+  这两步都会在审计日志里留下访问白名单变更记录。做法已在隔离环境里用同一个部署包演练过（`smoke.sh`）。
+
+授权之后，平台管理员这样关闭：
+
+1. 管理台「系统」→「传输配置」，把“扫描器组合”改成“关闭病毒扫描（只运行 YARA 规则）”，保存。
+2. 停机重新封存并启动（同第 7 步）：`./stack.sh --env /root/sfss-answers.env stop` → `./manage.sh --env /root/sfss-answers.env fingerprint` → `./stack.sh --env /root/sfss-answers.env start`。
+
+关闭之后：
+
+- 上传的文件只经 YARA 规则检查即放行，不再经过 ClamAV。
+- **所有门户的每个页面顶部**都显示“病毒扫描已关闭”的提示，红区下载的人能看到。
+- 这次操作记入审计日志（`admin.config.update`，详情里有新的扫描器组合）。
+- 「扫描器」页不再提供病毒库更新。
+
+恢复病毒扫描：把“扫描器组合”改回“ClamAV + YARA”，同样停机重新封存并启动。
+
+收回授权：由主机上的 root 按上面“已有部署”的步骤，把这一行从应答文件里去掉。**先在管理台把 ClamAV 加回去，再收回**：
+如果收回时“扫描器组合”里仍没有 ClamAV，核心会拒绝启动，预检也不通过。
+
 ### 更换宿主机地址（迁移虚拟机）
 
 门户与统一入口发布在应答文件的 `BIND_ADDRESS` 上；管理来源名单里通常还有一项本机地址 `<BIND_ADDRESS>/32`。部署工具没有单独改

@@ -993,6 +993,27 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ClamAV StreamMaxLength"):
             replace(settings, max_upload_bytes=settings.clamav_stream_max_bytes + 1).validate()
 
+    def test_production_scanner_policy_requires_explicit_authorization_to_disable_clamav(self):
+        from sfss.scanner_policy import required_scanner_errors
+
+        settings = self.secure_production_settings()
+        self.assertEqual([], required_scanner_errors(settings, "clamav"))
+        self.assertTrue(any("must include clamav" in error
+                            for error in required_scanner_errors(settings, "yara")))
+        authorized = replace(settings, allow_clamav_disable=True)
+        self.assertEqual([], required_scanner_errors(authorized, "yara"))
+        self.assertTrue(any("exclude mock" in error
+                            for error in required_scanner_errors(authorized, "yara,mock")))
+        self.assertTrue(any("at least one scanner" in error
+                            for error in required_scanner_errors(authorized, "")))
+
+    def test_virus_scanning_state_reports_effective_scanner_and_deployment_permission(self):
+        settings = replace(self.secure_production_settings(), allow_clamav_disable=True)
+        service = SFSSService(settings, self.store, [MockScanner()], InlineJobQueue())
+        self.assertEqual({"enabled": False, "may_disable": True}, service.virus_scanning_state())   # 链里没有 ClamAV
+        service.scanners = [type("ScannerStub", (), {"name": "clamav"})()]
+        self.assertEqual({"enabled": True, "may_disable": True}, service.virus_scanning_state())
+
     def test_production_runtime_rejects_configuration_fingerprint_drift(self):
         settings = replace(self.secure_production_settings(), expected_config_sha256="0" * 64)
         with patch("sfss.config.platform.python_version", return_value="3.12.12"):

@@ -728,6 +728,15 @@ class SFSSService:
             self.store.transaction_audited((statement,), audit={**audit, "details": {"zone": zone_id, "before": before, "after": after}})
         return next(item for item in self.effective_zones() if item["id"] == zone_id)
 
+    def virus_scanning_state(self) -> Dict:
+        """病毒扫描（ClamAV）现在是否在扫描链里，以及本部署是否允许在管理台关闭它。
+
+        按实际生效的扫描器回答（启动时读数据库里保存的组合，保存后立即更新）；页面据此显示醒目提示——
+        病毒扫描关闭时，红区下载的人需要知道文件没有经过查杀。
+        """
+        return {"enabled": any(scanner.name == "clamav" for scanner in self.scanners),
+                "may_disable": bool(self.settings.allow_clamav_disable)}
+
     def effective_policy(self) -> Dict:
         """按实际配置算出的通道策略：每个方向的源与目的区域、检查环节、来源网段、审批与有效期。
         通道策略页和区域总览都只渲染这份结果，前端不再自己拼。"""

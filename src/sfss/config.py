@@ -84,6 +84,7 @@ class Settings:
         object.__setattr__(self, "zone_registry", parse_zones(self.zones_spec))
     auth_backend: str = "local"
     scanners: str = "mock"
+    allow_clamav_disable: bool = False      # 部署是否允许在管理台关闭病毒扫描（SFSS_ALLOW_CLAMAV_DISABLE）
     clamav_host: str = "127.0.0.1"
     clamav_port: int = 3310
     clamav_config_file: str = ""
@@ -173,6 +174,7 @@ class Settings:
             s3_region=os.getenv("SFSS_S3_REGION", "us-east-1").strip(),
             auth_backend=auth_backend,
             scanners=os.getenv("SFSS_SCANNERS", "mock"),
+            allow_clamav_disable=os.getenv("SFSS_ALLOW_CLAMAV_DISABLE", "").strip().lower() in {"1", "true", "yes"},
             clamav_host=os.getenv("SFSS_CLAMAV_HOST", "127.0.0.1"),
             clamav_port=int(os.getenv("SFSS_CLAMAV_PORT", "3310")),
             clamav_config_file=os.getenv("SFSS_CLAMAV_CONFIG_FILE", ""),
@@ -440,8 +442,9 @@ class Settings:
         if self.max_request_workers > 256:
             errors.append("production request worker limit must not exceed 256")
         scanner_names = {name.strip() for name in self.scanners.split(",") if name.strip()}
-        if "mock" in scanner_names or "clamav" not in scanner_names:
-            errors.append("production scanners must include clamav and exclude mock")
+        # 病毒扫描默认不可关闭；只有部署明确允许时才能去掉 ClamAV（与保存、启动、预检共用同一条判定）。
+        from .scanner_policy import required_scanner_errors
+        errors.extend(required_scanner_errors(self, self.scanners))
         if "clamav" in scanner_names and self.max_upload_bytes > self.clamav_stream_max_bytes:
             errors.append("production upload limit exceeds declared ClamAV StreamMaxLength")
         if "yara" in scanner_names and (not self.yara_rules or not Path(self.yara_rules).is_absolute()):

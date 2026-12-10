@@ -27,6 +27,7 @@
 | `TRUSTED_CA_FILE` | 强烈建议 | 企业 CA 证书包（PEM：中间 CA 在前，根在后）。核心据此校验身份源的 HTTPS 证书；导入证书时也用它验证证书链。身份源证书由公信 CA 签发时可省略。 |
 | `SFSS_SSO_ALLOW_INSECURE_ENDPOINT` | 禁止开启 | 本部署包拒绝该开关：身份源必须经 HTTPS 访问。 |
 | `SFSS_YARA_RULES` | 必填 | 经审查的 YARA 规则文件路径；prepare 将其纳入生成配置和指纹。 |
+| `SFSS_ALLOW_CLAMAV_DISABLE` | 可选；留空（不允许） | 填 `yes` 时允许平台管理员在管理台关闭病毒扫描（ClamAV）。默认不允许，生产模式必须启用 ClamAV。属于封存配置，只能在主机上修改，修改后需重新封存。见 PRODUCTION-DEPLOY.md「关闭病毒扫描」。 |
 | `SFSS_ADMIN_SOURCE_CIDRS` | 必填 | 允许访问管理入口的来源 CIDR，逗号分隔；不得使用全网段 `/0`。Nginx 和核心均执行来源限制。只在部署时作为初始值记入数据库，此后以数据库记录为准，修改用 `stack.sh set-access-policy`。 |
 | `LANDING_GREEN_CIDRS` / `LANDING_RED_CIDRS` | 必填 | 统一入口导向绿区、红区门户的来源网段；两者不得重叠。同样只在部署时作为初始值记入数据库，修改用 `stack.sh set-access-policy`（两项一起改）。 |
 | `BIND_ADDRESS` | 可选；`127.0.0.1` | 门户与统一入口发布到的单个宿主机 IPv4 地址。 |
@@ -39,8 +40,8 @@
 | `S3_IMAGE_SOURCE` | 启用对象存储时必填 | S3 兼容服务镜像来源；`lock-s3` 锁定摘要。 |
 
 环境文件可包含当前 `deploy/sfss-inbound.env.example` 支持的 `SFSS_` 应用参数，但必须经 `manage.py` 的生产约束校验；
-本部署拒绝 approval relay 参数和原始 manifest HMAC 密钥值。此部署固定为 production、inbound、OIDC、ClamAV+YARA，
-必要安全开关由工具强制生成，不能通过答案文件覆盖。
+本部署拒绝 approval relay 参数和原始 manifest HMAC 密钥值。此部署固定为 production、inbound、OIDC、ClamAV+YARA（除非用 `SFSS_ALLOW_CLAMAV_DISABLE` 明确允许
+管理台关闭 ClamAV），必要安全开关由工具强制生成，不能通过答案文件覆盖。
 
 ## 地址、端口与网卡边界
 
@@ -61,7 +62,8 @@ Docker 子网也不是生产物理分区替代品。确认各段 Docker IPv4 网
   部署方负责 DNS、终端 CA 信任、证书签发与轮换；工具不会签发对外证书或修改 DNS。
 - 门户可能发布在非 443 端口：渲染后的转发配置把浏览器的原始 Host（含端口）交给核心，回调地址因此与登记值一致。
 - 验证浏览器和核心都能访问并信任身份源的 HTTPS 地址。仅在身份源中配置企业目录联邦，并用真实企业账号做验收。
-- YARA 文件及规则来源须经安全审查。部署固定使用 ClamAV 与 YARA；ClamAV 病毒库需监控更新、加载状态和更新失败。
+- YARA 文件及规则来源须经安全审查。部署默认使用 ClamAV 与 YARA，只有应答文件里 `SFSS_ALLOW_CLAMAV_DISABLE=yes`
+  的部署才能由管理员在管理台关闭 ClamAV（关闭期间页面有醒目提示并记审计）；ClamAV 病毒库需监控更新、加载状态和更新失败。
   扫描超时、最大文件和临时空间要结合数据规模验证。扫描失败不能被视为放行。
 
 ## 上线前检查

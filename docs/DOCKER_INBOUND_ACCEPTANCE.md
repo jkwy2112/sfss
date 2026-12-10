@@ -96,3 +96,19 @@
 - 实际执行 `update-domain` 的证书安装、权限设置、配置封存、预检、核心重新创建与 Nginx reload 流程成功；本轮使用现有 admin 域名和证书，保留当前访问地址。新域名写入及错误证书/私钥拒绝由自动化测试覆盖，未宣称完成真实新域名 DNS 切换。
 - 流程结束后真实管理 LDAPS 登录、readiness、ClamAV/updater API 和三个验证 CA/域名的宿主机 HTTPS 入口均通过，前端静态资源与当前代码一致。
 - 日志：`/tmp/sfss-domain-check.log`、`/tmp/sfss-apply-clamav-runtime.log`、`/tmp/sfss-domain-runtime.log`、`/tmp/sfss-domain-https.log`。配置与 TLS 快照保留在当前状态目录的 `changes/` 下。
+
+## 2026-12-10 主机授权的病毒扫描开关
+
+- 生产模式默认必须启用 ClamAV。规则只有一处判定（`scanner_policy.required_scanner_errors`），启动校验、管理台保存、服务启动时读取数据库里保存的扫描器组合、离线预检四处共用；管理台只有在本部署的应答文件写了 `SFSS_ALLOW_CLAMAV_DISABLE=yes`（封存配置，只能由主机上的 root 修改）时才能去掉 ClamAV；mock 在生产中始终禁止，至少保留一个扫描器。
+- 新增 `tests/test_scanner_disable.py` 10 项。`scripts/check.sh` 810 项通过（跳过 240 项为未安装的可选依赖），Python/JavaScript 语法与 10 项前端行为检查通过。
+- 隔离冒烟新增 `smoke-test/scanner_policy.py`，在真实的生产模式部署上按运维的实际步骤走完整条链路，结束时把授权和访问白名单恢复原样：
+  - 完整 `smoke.sh --offline-images`（一次性 Keycloak）全程 419 秒：身份服务流程 68 项，宿主机入口、离线备份恢复、访问白名单命令、审批流程配置 18 项，病毒扫描开关 7 项；部署时严格预检的 10 个子项全部通过。
+  - `--skip-identity` 全程 385 秒，共 25 项。
+  - 应答文件没有授权：管理台保存 `yara` 与 `mock,yara` 都被拒绝（400），数据库里的组合和运行中的扫描链不变。
+  - 主机在应答文件里授权，经一次名单确有变化的 `set-access-policy` 重新渲染、`fingerprint` 封存并重启：`core.env` 含 `SFSS_ALLOW_CLAMAV_DISABLE=yes` 且与封存记录一致，`/v1/admin/config` 的 `allow_clamav_disable` 为 true。
+  - 管理台把扫描器组合改成 `yara`：返回 `staged` 与 `restart_required`；`/v1/me` 报告 `virus_scanning.enabled=false` 并下发提示文字；`/ready` 返回 503、`configuration.status=drifted`，`/metrics` 为 `sfss_runtime_accepted 0`。
+  - 主机停机导出审计、`fingerprint`、预检、启动：扫描链只有 YARA，严格预检通过（`policy_errors` 为空）；审计导出里恰有一条扫描器组合为 `yara` 的 `admin.config.update`（操作人 admin，success）；绿区、红区、管理区三个门户的页面与 `app.js` 都含提示元素。
+  - 管理台改回 `clamav,yara` 并重新封存：扫描链恢复为 ClamAV + YARA。
+  - 主机收回授权并恢复访问白名单：`core.env` 不再含该项且封存一致，管理台再次拒绝关闭。
+- 验证边界：提示条在浏览器里的实际显示、「扫描器」页停用病毒库更新由前端行为测试覆盖（`tests/test_web_admin.js`），没有做浏览器自动化；病毒扫描关闭状态下的真实上传没有演练（上传流程在开启状态下验证）。冒烟使用的 ClamAV 镜像仍为 `docker.1ms.run/clamav/clamav:1.5.4`，仅用于隔离功能测试。
+- 日志在本机 `/tmp/opencode/smoke-full.out` 与 `/tmp/opencode/smoke-skip-identity.out`（不入交付包）。

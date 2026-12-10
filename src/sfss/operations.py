@@ -497,14 +497,14 @@ def preflight(settings: Settings, require_production: bool = True):
                     scanner_results.append({"name":scanner.name, "status":"error",
                                             "detail":f"health check failed: {type(exc).__name__}"})
             scanner_names = {item["name"] for item in scanner_results}
-            scanner_ok = (all(item["status"] == "clean" for item in scanner_results) and
-                          (settings.environment != "production" or
-                           ("clamav" in scanner_names and "mock" not in scanner_names)))
+            from .scanner_policy import required_scanner_errors
+            scanner_policy = required_scanner_errors(settings, store.get_config("scanners", settings.scanners))
+            scanner_ok = (all(item["status"] == "clean" for item in scanner_results) and not scanner_policy)
             persisted_max_upload = int(store.get_config("max_upload_bytes", str(settings.max_upload_bytes)))
             if "clamav" in scanner_names and persisted_max_upload > settings.clamav_stream_max_bytes:
                 scanner_ok = False
             record("scanners", {"status":"ok" if scanner_ok else "error", "adapters":scanner_results,
-                                "upload_limit_bytes":persisted_max_upload,
+                                "policy_errors":scanner_policy, "upload_limit_bytes":persisted_max_upload,
                                 "declared_clamav_stream_max_bytes":settings.clamav_stream_max_bytes})
 
             from .scanner_policy import pending_policy_errors

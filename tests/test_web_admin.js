@@ -15,6 +15,29 @@ assert.deepEqual(selector.options.filter(o=>!o.disabled).map(o=>o.value),['clama
 context.configureScannerSelector({environment:'development',scanners:'mock'});
 assert.equal(selector.value,'mock');
 assert(selector.options.every(o=>!o.disabled));
+// 关闭病毒扫描：只有部署明确授权（接口下发 allow_clamav_disable）时，去掉 ClamAV 的组合才可选；mock 在生产中始终不可选。
+// 选项与说明的文字来自接口下发的词汇（labels.virus_scanning），页面里不写死。
+const scannerNote = {textContent: ''};
+elements.set('#config-scanners-note', scannerNote);
+context.state = {globalAdmin: true, labels: {virus_scanning: {option: '关闭病毒扫描（只运行 YARA 规则）',
+  option_hint: '本部署允许在管理台关闭病毒扫描。', disabled_notice: '病毒扫描已关闭：X'}}};
+const byValue = Object.fromEntries(selector.options.map(option => [option.value, option]));
+context.configureScannerSelector({environment: 'production', scanners: 'clamav,yara', allow_clamav_disable: false});
+assert.deepEqual(['clamav,yara', 'clamav'], selector.options.filter(o => !o.disabled).map(o => o.value));   // 未授权：与以前一样
+assert.equal([byValue.yara.hidden, byValue.yara.textContent, scannerNote.textContent].join('|'), 'true||');
+context.configureScannerSelector({environment: 'production', scanners: 'clamav,yara', allow_clamav_disable: true});
+assert.deepEqual(['clamav,yara', 'clamav', 'yara'], selector.options.filter(o => !o.disabled).map(o => o.value));
+assert.equal([byValue.yara.hidden, byValue.yara.textContent, scannerNote.textContent, selector.value].join('|'),
+  'false|关闭病毒扫描（只运行 YARA 规则）|本部署允许在管理台关闭病毒扫描。|clamav,yara');
+context.configureScannerSelector({environment: 'development', scanners: 'yara', allow_clamav_disable: false});
+assert.equal([byValue.yara.disabled, byValue.yara.textContent, scannerNote.textContent].join('|'), 'false|关闭病毒扫描（只运行 YARA 规则）|');
+// 病毒扫描关闭时，扫描器页面如实说明并停用病毒库更新
+context.state.virusScanning = false;
+context.renderClamavDatabase({version: {status: 'ok', engine_version: '1.5.4', database_version: '28087', database_date: '2026-08-09'},
+  update: {available: true, status: 'idle'}});
+assert.deepEqual([elements.get('#clamav-update-status').textContent, elements.get('#clamav-database-update').disabled,
+                  elements.get('#clamav-database-upload').disabled], ['病毒扫描已关闭：X', true, true]);
+context.state.virusScanning = true;
 const version={status:'ok',engine_version:'1.5.4',database_version:'28087',database_date:'2026-08-09'};
 context.renderClamavDatabase({version,update:{available:true,status:'running',log:'Checking signatures'}});
 assert.equal(elements.get('#clamav-database-update').disabled,true);
@@ -331,6 +354,15 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.equal(ctx.zoneName('green'), '研发办公区');                          // 接口下发的显示名优先于默认词汇
   assert.equal(ctx.modeNames.inbound, '绿区上传→红区下载');
   assert.equal(ctx.document.title, 'SFSS 管理员后台');                        // 门户标题来自接口
+  // 病毒扫描关闭时（/v1/me 的 virus_scanning.enabled=false），页面顶部的提示文字来自接口下发的词汇；开启时不显示
+  const scanning = enabled => ({...me, virus_scanning: {enabled, may_disable: true},
+    labels: {...me.labels, virus_scanning: {disabled_notice: '病毒扫描已关闭：上传的文件不经 ClamAV 查杀即放行'}}});
+  ctx.applyServerDirectory(scanning(false));
+  assert.deepEqual([get('#virus-scan-banner').hidden, get('#virus-scan-banner').textContent],
+                   [false, '病毒扫描已关闭：上传的文件不经 ClamAV 查杀即放行']);
+  ctx.applyServerDirectory(scanning(true));
+  assert.deepEqual([get('#virus-scan-banner').hidden, get('#virus-scan-banner').textContent], [true, '']);
+  ctx.applyServerDirectory(me);
   const textOf = el => el.children.length ? el.children.map(textOf).join('') : (el.textContent || '');   // 浏览器里 textContent 是子节点文字的拼接
   const texts = el => el.children.map(textOf);
   const rowTexts = (selector, row = 0) => get(selector).children[row].children.map(textOf);
@@ -415,6 +447,9 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   // 页面里不再写死审批方式、加密方式和审批人：两个下拉框是空的，选项全部由接口下发
   assert.match(flowSection, /<select id="approval-smtp-security"><\/select>/);
   assert.match(pages, /<select id="outbound-provider"><\/select>/);
+  // 病毒扫描关闭时的提示条，以及“扫描器组合”下面由接口文字填充的说明
+  assert.match(pages, /<p id="virus-scan-banner" class="alert-banner" role="alert" hidden><\/p>/);
+  assert.match(pages, /<small id="config-scanners-note" class="provider-note"><\/small>/);
   assert.doesNotMatch(code, /decideOutboundTransfer|admin-approval-rows|Local 本地审批|WeCom 企业微信/);
   assert.match(code, /state\.approvalApprover=Boolean\(me\.approval_approver\)/);
   assert.match(code, /approval_states:approvalStates, approval_decisions:approvalDecisions,\s*approval_notices:approvalNotices, approval_delivery:approvalDelivery, smtp_security:smtpSecurity/);

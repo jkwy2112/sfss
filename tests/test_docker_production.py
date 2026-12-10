@@ -311,6 +311,17 @@ class ProductionDeploymentTests(unittest.TestCase):
     def core_values(deployment):
         return dict(line.split("=", 1) for line in (deployment.config / "core.env").read_text().splitlines())
 
+    def test_the_virus_scanning_grant_reaches_the_core_only_when_the_answers_state_it(self):
+        """SFSS_ALLOW_CLAMAV_DISABLE 是部署级授权：应答文件里写了才进入核心的环境配置（并随之计入配置指纹）。
+        授权只是允许管理员在管理台关闭病毒扫描，部署本身仍然以 ClamAV + YARA 启动。"""
+        deployment, lock, fake = self.access_policy_fixture()
+        self.assertNotIn("SFSS_ALLOW_CLAMAV_DISABLE", self.core_values(deployment))
+        self.assertEqual("clamav,yara", self.core_values(deployment)["SFSS_SCANNERS"])
+        self.values["SFSS_ALLOW_CLAMAV_DISABLE"] = "yes"
+        deployment, lock, fake = self.access_policy_fixture()
+        self.assertEqual({"SFSS_ALLOW_CLAMAV_DISABLE": "yes", "SFSS_SCANNERS": "clamav,yara"},
+                         {key: self.core_values(deployment)[key] for key in ("SFSS_ALLOW_CLAMAV_DISABLE", "SFSS_SCANNERS")})
+
     def test_render_takes_the_access_policy_from_the_database_once_recorded(self):
         """渲染以数据库记录为准：应答文件里的来源网段只是全新部署的初始值；还没有数据库时（全新部署）仍用应答文件。"""
         deployment, lock, fake = self.access_policy_fixture()

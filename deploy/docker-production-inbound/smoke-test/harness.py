@@ -260,6 +260,8 @@ def main():
         run([sys.executable, package / "smoke-test/operations.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/access_policy.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/approval_workflow.py",fixture,project,compose,override,compose_env])
+        # 最后跑：主机授权的病毒扫描开关要改应答文件并重新渲染，结束时把授权和访问白名单都恢复原样。
+        run([sys.executable, package / "smoke-test/scanner_policy.py",fixture,project,compose,override,compose_env])
         success = True
         if args.keep:
             print(f"Fixture kept: {fixture}\nTemporary test CA (expires in 2 days): {fixture}/tls/clients/edge-ca.pem\n"

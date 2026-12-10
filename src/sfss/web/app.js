@@ -39,9 +39,22 @@ function applyLabels(labels){
     outbound_state_order:outboundStateOrder, approval_states:approvalStates, approval_decisions:approvalDecisions,
     approval_notices:approvalNotices, approval_delivery:approvalDelivery, smtp_security:smtpSecurity} = labels);
 }
+function applyVirusScanning(me){
+  // 病毒扫描（ClamAV）是否在扫描链里由后端按实际生效的扫描器回答（/v1/me 的 virus_scanning）。
+  // 关闭只可能发生在部署明确允许、且管理员主动操作之后；关闭期间每个页面顶部都显示提示。
+  state.virusScanning=!(me.virus_scanning&&me.virus_scanning.enabled===false);
+  state.virusMayDisable=Boolean(me.virus_scanning&&me.virus_scanning.may_disable);
+  renderVirusScanBanner();
+}
+function renderVirusScanBanner(){
+  const banner=$("#virus-scan-banner"); if(!banner) return;
+  const notice=state.virusScanning?"":(((state.labels||{}).virus_scanning)||{}).disabled_notice||"";
+  banner.textContent=notice; banner.hidden=!notice;
+}
 function applyServerDirectory(me){
   applyLabels(me.labels); applyServerZones(me.zones);
   state.portalTitles=me.portal_titles||{}; applyPortalLayout();
+  applyVirusScanning(me);
 }
 function zoneName(id){ return zoneNames[id] || id; }
 const currentZone = portal === "combined" ? "development" : portal;
@@ -199,7 +212,7 @@ document.addEventListener("DOMContentLoaded",async()=>{
 });
 $("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
-function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); showLogin(); }
+function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; setApprovalBadge(0); state.virusScanning=true; renderVirusScanBanner(); sessionStorage.removeItem("sfss_token"); showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
   // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。
@@ -721,6 +734,13 @@ function renderClamavDatabase(data){
   $("#clamav-update-log").textContent=update.log||"暂无更新日志";
   $("#clamav-database-update").disabled=!update.available||update.status==="running";
   $("#clamav-database-upload").disabled=!update.available||update.status==="running";
+  if(state.virusScanning===false){
+    // 病毒扫描已关闭（部署允许、管理员主动关闭）：如实说明，更新病毒库没有意义。
+    $("#clamav-update-status").textContent=(((state.labels||{}).virus_scanning)||{}).disabled_notice||"";
+    $("#clamav-update-log").textContent="";
+    $("#clamav-database-update").disabled=true;
+    $("#clamav-database-upload").disabled=true;
+  }
 }
 $("#clamav-version-refresh").onclick=()=>loadClamavDatabase();
 $("#clamav-database-update").onclick=async()=>{
@@ -755,13 +775,21 @@ function configureClamavLimit(config){
 function configureScannerSelector(config){
   const select=$("#config-scanners");
   const production=config.environment==="production";
+  // 部署是否允许关闭病毒扫描由后端下发（GET /v1/admin/config 的 allow_clamav_disable，来自封存的应答配置）。
+  const mayDisable=config.allow_clamav_disable===true||config.allow_clamav_disable===1;
+  const wording=(state.labels&&state.labels.virus_scanning)||{};
   const current=config.scanners.split(",").map(s=>s.trim()).filter(Boolean).sort().join(",");
   for(const option of select.options){
     const names=option.value.split(",");
-    option.disabled=production&&(names.includes("mock")||!names.includes("clamav"));
+    // 生产模式：不得含 mock；去掉 ClamAV（即关闭病毒扫描）只有在部署明确允许时才可选。
+    option.disabled=production&&(names.includes("mock")||(!names.includes("clamav")&&!mayDisable));
     option.hidden=option.disabled;
+    // 生产模式下“只留 YARA”就是关闭病毒扫描：选项文字直接说明后果，用接口下发的说法。
+    if(option.value==="yara"&&production&&mayDisable&&wording.option)option.textContent=wording.option;
     if(names.sort().join(",")===current)select.value=option.value;
   }
+  const note=$("#config-scanners-note");
+  if(note)note.textContent=production&&mayDisable?(wording.option_hint||""):"";
 }
 
 $("#security-config-form")?.addEventListener("submit",async event=>{event.preventDefault();try{const result=await api("/v1/admin/config",{method:"PUT",json:{retention_hours:Number($("#config-retention").value),max_upload_mb:Number($("#config-upload").value),multipart_chunk_mb:Number($("#config-chunk").value),upload_session_hours:Number($("#config-upload-session").value),max_active_uploads_per_user:Number($("#config-active-uploads").value),max_staged_gb_per_user:Number($("#config-staged-gb").value),min_free_gb:Number($("#config-min-free-gb").value),scanners:$("#config-scanners").value,...(!$("#config-clam-max-files").disabled?{clamav_max_files:Number($("#config-clam-max-files").value)}:{}),clamav_host:$("#config-clam-host").value,clamav_port:Number($("#config-clam-port").value),yara_rules:$("#config-yara").value}});const message=result.clamav_restart_required?

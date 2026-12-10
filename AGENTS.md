@@ -44,6 +44,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - `users.global_admin/approver` 是兼容旧代码的缓存标志，角色更新时后端自动同步；前端以 `/v1/me` 的 `role_permissions` 为准。
 - 前端**不得硬编码**角色列表/角色说明/角色下拉选项——一律从 `/v1/admin/roles` 动态渲染（`rolesCache` / `syncRoleOptions`）。
 - 区域是数据不是代码：`SFSS_ZONES` 注册表（`id:kind:capability,...`），加区域 = 注册表条目 + 网关容器，零后端改动；非法 spec 启动即 fail-closed。
+- **生产模式默认必须启用 ClamAV**（病毒扫描是放行的前提）。管理台能关闭它的唯一前提是部署在应答文件里明确授权（`SFSS_ALLOW_CLAMAV_DISABLE=yes`，属于封存配置）。这条规则只有一处判定：`scanner_policy.required_scanner_errors`——启动校验、`PUT /v1/admin/config`、服务启动读取数据库里的扫描器组合、`sfss-admin preflight` 四处都调用它；改规则只改那里。关闭期间页面顶部的提示文字来自 `labels.virus_scanning`，状态来自 `/v1/me` 的 `virus_scanning`。
 - **`channel_policies` 表在 v1 只做登记与展示，传输判定不读取它**（「通道策略」页底部的登记表只读，没有“添加规则”）。真正决定一次传输入口与出口的是：区域 registry 的能力、角色能力（`roles.py`）、`network_policy` 的上传来源白名单、`outbound_policy` 和 `system_config`（扫描器组合、保留时间）；「通道策略」页的“当前生效的策略”表由这几项算出来（`renderPolicyRules`），标签不得写死。要让登记的通道规则生效，先设计判定点，不要只在页面上放开“添加规则”。
 - **上传来源白名单在 `network_policy` 表**（管理台「系统」→「传输配置」），不计入配置指纹、保存即生效；没有记录时只允许本机回环地址，任何客户端都上传不了。新部署验收前必须先在页面上填它。
 - **网络访问白名单（管理来源网段、统一入口的绿区/红区来源网段）在 `system_config.access_policy`**（`src/sfss/access_policy.py`），随表计入配置指纹。网页只读（`GET /v1/admin/access-policy`，**没有写入接口**）；只能在主机上以 root 经 `stack.sh set-access-policy` → `sfss-admin set-access-policy` 写入，每次写入进审计日志，核心运行时拒绝写入。部署工具渲染网关与核心配置时以数据库记录为准（`manage.py` 的 `render()` 开头把记录叠加到应答值上），核心启动时读一次；生产预检要求记录存在且与渲染值一致。没有记录（开发、测试）时回落到 `SFSS_ADMIN_SOURCE_CIDRS`。应答文件里的这三项只是全新部署的初始值。
@@ -83,7 +84,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 入口是 `stack.sh` / `keycloak.sh`，形式都是 `--env <应答文件> <命令>`；逐参数说明在 `answers.production.env.example` / `keycloak.env.example`，流程在 `PRODUCTION-DEPLOY.md` / `keycloak-standalone/README.md`。
 - 应答文件是字面量 KEY=value：值里不能有 `$`、反引号、引号。口令、私钥、客户端密钥只放私有文件（0600），应答里只写路径。
 - `stack.sh smtp-password` 设置审批邮件的 SMTP 口令：终端输入两遍，只经标准输入交给 `manage.sh`，由一次性容器以服务账号原子写入秘密目录。`secrets/smtp-password` **不计入配置封存**（换口令不必 `fingerprint`，封存记录里也不留口令哈希），但属主与权限检查照样适用。
-- 改了部署包后必跑：`tests/test_docker_production.py` 与 `tests/test_deploy_kits.py`（都不需要 Docker），以及真实 Docker 的 `smoke.sh --offline-images`（约 10 分钟）。不需要验证单点登录时加 `--skip-identity`（跳过一次性 Keycloak 与登录流程，约 3 分钟）。冒烟脚本不会被单元测试导入执行，未定义的名字只能靠 `tests/test_deploy_kits.py` 的静态检查和冒烟本身发现。
+- 改了部署包后必跑：`tests/test_docker_production.py` 与 `tests/test_deploy_kits.py`（都不需要 Docker），以及真实 Docker 的 `smoke.sh --offline-images`（约 7 分钟）。不需要验证单点登录时加 `--skip-identity`（跳过一次性 Keycloak 与登录流程，约 6 分钟：病毒扫描开关一段要改应答文件，并经历四次停机、重新封存、启动）。冒烟脚本不会被单元测试导入执行，未定义的名字只能靠 `tests/test_deploy_kits.py` 的静态检查和冒烟本身发现；静态检查查不出内层函数覆盖外层同名变量（`scanner_policy.py` 曾因 `config` 覆盖了配置目录路径而失败），所以冒烟脚本检查失败时的报错要带上实际观测值。`scanner_policy.py` 排在最后：它会改应答文件和访问白名单，结束时复原。
 - **区域网关的入口是 `gateway-entrypoint.sh`（nginx + 每 30 秒一次的心跳）**，蓝区入口和统一入口仍是纯 nginx。心跳从容器内部访问
   自己的 `/__heartbeat`，网关以 mTLS 身份经蓝区转给核心的 `GET /v1/gateway/heartbeat`；间隔必须与核心的
   `SFSSService.GATEWAY_HEARTBEAT_SECONDS` 一致。管理区网关不带区域标识，身份在网关角色里。脚本由 `render()` 放进配置目录并计入封存。

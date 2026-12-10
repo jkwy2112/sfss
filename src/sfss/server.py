@@ -41,6 +41,7 @@ from .jobs import SQLiteJobQueue
 from .operations import OperationError, acquire_runtime_lock
 from .pagination import CursorError, decode_cursor, encode_cursor
 from .scanners import build_scanners
+from .scanner_policy import required_scanner_errors
 from .service import SFSSService, ServiceError
 from . import __version__
 from . import labels
@@ -1096,6 +1097,8 @@ def make_handler(service: SFSSService, authenticator):
                                           "auth_backend":service.settings.auth_backend,
                                           # 是否为审批流程里的指定审批人：决定区域门户是否显示“待我审批”。
                                           "approval_approver": approval_workflow.is_designated(service.store, actor),
+                                          # 病毒扫描是否在扫描链里：关闭时页面顶部显示醒目提示（下载方需要知道）。
+                                          "virus_scanning": service.virus_scanning_state(),
                                           # 区域目录、显示文字与门户标题都由后端下发：前端不再自带这些数据。
                                           "zones": service.effective_zones(),
                                           "labels": labels.vocabulary(),
@@ -1395,6 +1398,8 @@ def make_handler(service: SFSSService, authenticator):
                 self.audit(actor, "admin.config.read", "success")
                 return self.respond(200, {
                     "environment": service.settings.environment,
+                    # 部署是否允许在管理台关闭病毒扫描：决定“扫描器组合”里去掉 ClamAV 的选项是否可选。
+                    "allow_clamav_disable": service.settings.allow_clamav_disable,
                     "retention_hours": int(service.store.get_config("retention_seconds", str(service.settings.retention_seconds))) // 3600,
                     "max_upload_mb": int(service.store.get_config("max_upload_bytes", str(service.settings.max_upload_bytes))) // (1024 * 1024),
                     "multipart_chunk_mb": int(service.store.get_config("multipart_chunk_bytes", str(service.settings.multipart_chunk_bytes))) // (1024 * 1024),
@@ -1500,8 +1505,10 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(400, "user staging quota must be at least the single-file limit")
                 if not scanner_names or not scanner_names.issubset({"mock", "clamav", "yara"}):
                     raise ServiceError(400, "scanner list must contain mock, clamav, or yara")
-                if service.settings.environment == "production" and ("mock" in scanner_names or "clamav" not in scanner_names):
-                    raise ServiceError(400, "production scanner policy requires clamav and forbids mock")
+                # 生产模式必须含 ClamAV、不得含 mock；只有部署明确允许时才能去掉 ClamAV（关闭病毒扫描）。
+                scanner_policy = required_scanner_errors(service.settings, scanners)
+                if scanner_policy:
+                    raise ServiceError(400, scanner_policy[0])
                 if "clamav" in scanner_names and max_upload_mb * 1024 * 1024 > service.settings.clamav_stream_max_bytes:
                     raise ServiceError(400, "upload limit exceeds declared ClamAV StreamMaxLength")
                 if not 1 <= clamav_port <= 65535:
@@ -1561,7 +1568,7 @@ def make_handler(service: SFSSService, authenticator):
                 service.store.transaction_audited(
                     statements, audit=self.audit_payload(
                         actor, "admin.config.update", "success",
-                        details={"keys":sorted(values), "configuration_status":response_status,
+                        details={"keys":sorted(values), "scanners":scanners, "configuration_status":response_status,
                                  "observed_sha256":observed_fingerprint}))
                 service.scanners = new_scanners
                 return self.respond(200, {"status":response_status,
@@ -2260,9 +2267,10 @@ def create_runtime(settings: Settings):
                 except ValueError as exc: raise ValueError(str(exc)) from exc
                 if not hmac.compare_digest(observed, settings.yara_rules_sha256):
                     raise ValueError("persisted YARA rules SHA-256 does not match accepted policy")
-    if settings.environment == "production" and (any(scanner.name == "mock" for scanner in scanners)
-                                                   or not any(scanner.name == "clamav" for scanner in scanners)):
-        raise ValueError("unsafe persisted production scanner configuration")
+    scanner_policy = required_scanner_errors(settings, store.get_config("scanners", settings.scanners))
+    if scanner_policy:
+        # 数据库里保存的扫描器组合不再被部署允许（例如主机收回了“可关闭病毒扫描”的授权）：拒绝启动，不悄悄沿用。
+        raise ValueError("unsafe persisted production scanner configuration: " + "; ".join(scanner_policy))
     persisted_max_upload = int(store.get_config("max_upload_bytes", str(settings.max_upload_bytes)))
     if any(scanner.name == "clamav" for scanner in scanners) and persisted_max_upload > settings.clamav_stream_max_bytes:
         raise ValueError("persisted upload limit exceeds declared ClamAV StreamMaxLength")
