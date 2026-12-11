@@ -171,3 +171,33 @@
   `/root/sfss-deploy-logs/README-REL-2026.12.11-01.txt`），据该记录没有使用原地升级；本次工作没有在生产主机上执行原地升级。
 - 日志在本机 `/tmp/opencode/smoke-full-upgrade-1.log`、`/tmp/opencode/smoke-skip-upgrade-1.log`、
   `/tmp/opencode/verify-moved-kit.log`、`/tmp/opencode/check-1.log`（不入交付包）。
+
+## 2026-12-11 门户页面改到各门户域名的根路径
+
+- 三个门户（`public`、`ic`、`admin` 各自的域名加端口）的页面在根路径上，不再带 `/green`、`/red`、`/admin`。
+  每个区域网关模板加一行精确匹配的 `location = /`，门户名从静态资源的白名单里去掉：入站包 3 份、早期部署包 6 份、
+  没有引用的 `blue-admin-inbound.conf`、单核包的 3 份路由模板，共 13 份。蓝区入口不变（它本来就转发全部路径）。
+- 核心下发 `GET /` 时，把可信网关断言的门户写进页面的 `<meta name="sfss-portal">`（数据区按 `X-SFSS-Zone`，管理区按
+  `X-SFSS-Gateway-Role`）；`app.js` 的 `portal` 先读这个标记，标记为空才按路径判断。带网关时核心对
+  `/green`、`/red`、`/admin` 返回 404，登录成功后回到根路径；管理台网关的根路径属于管理面，受管理来源网段限制。
+  不经网关的本机开发模式（`SFSS_REQUIRE_TRUSTED_PROXY=false`）仍按路径区分门户，行为不变。统一入口的三个跳转目标
+  不再带路径。
+- `scripts/check.sh` 822 项通过（跳过 240 项为未安装的可选依赖），94 个 Python 文件编译通过，JavaScript 语法与 13 项
+  前端行为检查通过（新增“门户标记守卫”：页面有且只有一个空标记，脚本先读标记；把脚本里的读取去掉，该守卫会失败）。
+  新增或更新的用例：`test_http.py`（带网关时根路径带门户标记、旧路径 404、管理台根路径的来源限制；开发模式按路径）、
+  `test_sso.py`（带网关的回调回到根路径，开发模式回到 `/green`）、三份部署测试（模板与渲染结果）、
+  `test_web_admin.js`。
+- 隔离冒烟（原地升级一段的数字见上一节）：
+  - 完整 `smoke.sh --offline-images`（一次性 Keycloak）全程 677 秒，104 项检查全部通过。
+  - `--skip-identity --keep` 全程 637 秒，36 项检查全部通过。
+  - `operations.py` 改为核对三个门户的根路径页面带着各自的门户标记、`/green`、`/red`、`/admin` 返回 404；
+    `flow.py` 的统一入口检查按不带路径的新地址通过；`release_upgrade.py` 在升级后做同样的核对。
+- 已有部署升到这一版时，统一入口的三个跳转目标要去掉路径，并且应答文件和已渲染的 `compose.env` 里同名的三行都要改。
+  在保留的夹具上实测：只改应答文件时 `preflight` 被拒（`compose.env differs from the reviewed answers and immutable
+  image lock`）；同步 `compose.env` 之后命令通过，重新渲染出的统一入口用的是应答文件里的地址。
+- 验证边界：没有浏览器自动化——门户标记和脚本读取由守卫测试与对下发 HTML 的核对证明，没有在真实浏览器里走一遍
+  登录。早期部署包（`deploy/docker-test`、`deploy/docker-test-outbound`）、单核包（`deploy/docker-unified`）和
+  区域门户静态页（`deploy/docker-zone-portal`）只改了模板、页面和单元测试，没有用真实容器验证。
+  `scripts/browser_e2e.py` 是早已失效的早期脚本（引用的页面元素已不存在），没有改。生产服务器还没有部署这一版。
+- 日志在本机 `/tmp/opencode/smoke-full-portal-1.log`、`/tmp/opencode/smoke-skip-portal-1.log`、
+  `/tmp/opencode/verify-answers-mirror.log`、`/tmp/opencode/check-6.log`（不入交付包）。

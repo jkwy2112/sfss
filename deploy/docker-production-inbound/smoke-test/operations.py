@@ -16,17 +16,26 @@ def verify(root, project, compose, override, env):
     root = Path(root)
     values = dict(line.split('=', 1) for line in (root / 'answers.env').read_text().splitlines() if line and not line.startswith('#'))
     context = ssl.create_default_context(cafile=str(root / 'tls/clients/edge-ca.pem'))
-    for zone in ('green', 'red', 'admin'):
+
+    def portal_page(zone, path):
+        """(HTTP status, body) of one request to a zone portal through its published port."""
         hostname = f'{zone}-in.sfss.example.internal'
         with socket.create_connection(('127.0.0.1', int(values[zone.upper() + '_PORT'])), timeout=15) as raw:
             with context.wrap_socket(raw, server_hostname=hostname) as conn:
-                conn.sendall(f'GET /{zone} HTTP/1.1\r\nHost: {hostname}\r\nConnection: close\r\n\r\n'.encode())
+                conn.sendall(f'GET {path} HTTP/1.1\r\nHost: {hostname}\r\nConnection: close\r\n\r\n'.encode())
                 response = http.client.HTTPResponse(conn)
                 response.begin()
-                if response.status != 200:
-                    raise RuntimeError(f'Host {zone} portal returned {response.status}')
-                response.read()
-        print(f'PASS: host published {zone} HTTPS portal with verified CA and hostname', flush=True)
+                return response.status, response.read()
+
+    for zone in ('green', 'red', 'admin'):
+        # 页面在门户自己域名加端口的根路径上，带着网关断言的门户；按门户名区分的路径不再提供。
+        status, page = portal_page(zone, '/')
+        if status != 200 or f'<meta name="sfss-portal" content="{zone}">'.encode() not in page:
+            raise RuntimeError(f'Host {zone} portal does not serve its page at / with its portal marker (HTTP {status})')
+        status, _ = portal_page(zone, f'/{zone}')
+        if status != 404:
+            raise RuntimeError(f'Host {zone} portal still answers at /{zone} (HTTP {status})')
+        print(f'PASS: host published {zone} HTTPS portal with verified CA and hostname (page at /, portal marker {zone})', flush=True)
     # 统一入口：证书与域名可验证；本机来源不属于任何区域网段，根路径必须被拒绝（403）。
     with socket.create_connection(('127.0.0.1', int(values['LANDING_PORT'])), timeout=15) as raw:
         with context.wrap_socket(raw, server_hostname=LANDING_HOST) as conn:
@@ -55,7 +64,7 @@ def verify(root, project, compose, override, env):
             raise RuntimeError('Backup digest mismatch')
         audit = json.loads(run(manager + ['export-audit', '--output', str(root / f'audit-{suffix}.jsonl')]))
         restored = json.loads(run(manager + ['restore', '--archive', str(archive), '--expected-sha256', digest,
-                                           '--output', str(root / f'restore-{suffix}')]))
+                                            '--output', str(root / f'restore-{suffix}')]))
         (root / 'operations-result.json').write_text(json.dumps({'backup': backup, 'audit': audit, 'restore': restored}, indent=2))
         (root / 'operations-result.json').chmod(0o600)
         print('PASS: offline backup SHA256, audit export and isolated restore integrity verification', flush=True)

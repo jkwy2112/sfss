@@ -754,15 +754,18 @@ class StackTests(unittest.TestCase):
         self.assertIn("upgrade-release", (ROOT / "deploy/docker-production-inbound/stack.sh").read_text(encoding="utf-8"))
 
     def test_gateways_serve_brand_assets_and_the_theme_script_as_static_files(self):
-        """登录页引用 /assets/*.png 与 /theme-init.js。网关白名单不放行时，请求在网关就被 404，logo 显示不出来。"""
+        """登录页引用 /assets/*.png 与 /theme-init.js。网关白名单不放行时，请求在网关就被 404，logo 显示不出来。
+        门户页面在本网关域名的根路径上（精确匹配），不再按 /green、/red、/admin 这样的路径区分。"""
         for role in ("green", "red", "admin"):
             template = (ROOT / f"deploy/nginx/{role}-inbound.conf").read_text()
+            self.assertEqual(1, template.count(
+                f"location = / {{ limit_except GET {{ deny all; }} include /etc/nginx/sfss-in-{role}-proxy.inc; }}"), role)
             pattern = re.search(r"location ~ (\^/\(.*\)\$) \{ limit_except GET", template).group(1)
             rule = re.compile(pattern)
-            for served in (f"/{role}", "/app.js", "/styles.css", "/theme-init.js",
+            for served in ("/app.js", "/styles.css", "/theme-init.js",
                            "/assets/logo-horizontal-color.png", "/assets/logo-horizontal-white.png"):
                 self.assertIsNotNone(rule.fullmatch(served), (role, served))
-            for refused in ("/assets/../server.py", "/assets/notes.txt", "/assets/sub/logo.png",
+            for refused in (f"/{role}", "/", "/assets/../server.py", "/assets/notes.txt", "/assets/sub/logo.png",
                             "/assets/logo.png/x", "/admin.js", "/assets/Logo.png"):
                 self.assertIsNone(rule.fullmatch(refused), (role, refused))
         for name in ("logo-horizontal-color.png", "logo-horizontal-white.png", "theme-init.js"):

@@ -256,7 +256,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
             self.service.store.execute("UPDATE users SET email='alice@example.internal' WHERE username='alice'")
             self.use_workflow(email={"notify": True, "host": "127.0.0.1", "port": 2525, "security": "starttls",
                                      "username": "sfss", "sender": "sfss@example.internal",
-                                     "portal_url": "https://red.example.internal:8444/red"})
+                                     "portal_url": "https://red.example.internal:8444"})
             _, transfer = self.submit()                                   # approver2 没有邮箱地址
             def retry():
                 self.service.store.execute("UPDATE approval_notifications SET next_attempt_at=0")
@@ -297,7 +297,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
                              (stats["approval_emails_sent"], sender, recipient))
             self.assertIn("design.txt", subject)
             self.assertIn("待你审批的外发申请", subject)
-            for expected in ("申请人：alice", "当前级别：部门主管（第 1/2 级）", "https://red.example.internal:8444/red"):
+            for expected in ("申请人：alice", "当前级别：部门主管（第 1/2 级）", "https://red.example.internal:8444"):
                 self.assertIn(expected, body)
             self.assertNotIn("outbound design notes", body)                               # 邮件不携带文件内容
             self.assertEqual([("pending", "approver2")], [(row["kind"], row["recipient"]) for row in approval_workflow.delivery_problems(self.service.store)])

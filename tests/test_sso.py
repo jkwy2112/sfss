@@ -4,6 +4,7 @@ import json
 import tempfile
 import urllib.parse
 import unittest
+from dataclasses import replace
 from email.message import Message
 from pathlib import Path
 from types import MethodType
@@ -163,7 +164,7 @@ class SSORouteTest(unittest.TestCase):
         self.assertEqual(captured2["status"], 302)
         headers2 = dict(captured2["headers"])
         self.assertIn("__Host-sfss_session=", headers2.get("Set-Cookie", ""))
-        self.assertTrue(headers2["Location"].startswith("https://green-in.sfss.example.internal"))
+        self.assertEqual("https://green-in.sfss.example.internal/green", headers2["Location"])   # 不经网关的部署：回到按路径区分的门户页面
         row = self.store.one("SELECT zone,auth_backend FROM auth_sessions ORDER BY created_at DESC LIMIT 1")
         self.assertIsNotNone(row)
         self.assertEqual("green", row["zone"])
@@ -173,6 +174,30 @@ class SSORouteTest(unittest.TestCase):
         # token 交换的 redirect_uri 与 state 登记一致
         self.assertEqual(self.exchange_form["redirect_uri"],
                          ["https://green-in.sfss.example.internal/v1/auth/sso/callback"])
+
+    def test_sso_callback_returns_to_the_portal_root_behind_a_gateway(self):
+        """带网关时页面在门户自己域名的根路径上：登录成功后回到根路径，不再回到 /green。"""
+        settings = replace(self.settings, require_trusted_proxy=True, trusted_zone_proxy_cidrs="127.0.0.1/32",
+                           require_forwarded_https=True)
+        original, self.handler_type = self.handler_type, make_handler(
+            SFSSService(settings, self.store, [MockScanner()], InlineJobQueue()), self.auth)
+        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "green-in.sfss.example.internal",
+                   "X-SFSS-Zone": "green", "X-SFSS-Gateway-Role": "green"}
+        def get(path):
+            """以绿区网关身份发起一次 GET，返回状态码与响应头字典。"""
+            handler, captured = self._handler()
+            for key, value in headers.items():
+                handler.headers[key] = value
+            handler.path = path
+            handler.handle_method("GET")
+            return captured["status"], dict(captured["headers"])
+        try:
+            status, started = get("/v1/auth/sso/login")
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(started["Location"]).query)["state"][0]
+            status, finished = get(f"/v1/auth/sso/callback?code=abc&state={state}")
+            self.assertEqual((302, "https://green-in.sfss.example.internal/"), (status, finished.get("Location")))
+        finally:
+            self.handler_type = original
 
     def test_login_page_probe_reports_availability_without_state_or_audit(self):
         """登录页每次加载都会探测 SSO 是否可用：探测不得登记待完成登录，也不得写审计。"""

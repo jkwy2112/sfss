@@ -219,7 +219,10 @@ class RenderingTests(unittest.TestCase):
         green = self.rendered("nginx", "green.conf")
         self.assertIn("server_name green-gateway.sfss.internal;", green)
         self.assertIn("zone=sfss_login_green:", green)
-        self.assertIn(r"^/(green|app\.js|styles\.css|theme-init\.js|assets/[a-z0-9-]+\.(?:png|svg|ico|webp)|favicon\.ico|health)$", green)
+        # 门户页面在本网关域名的根路径上，不再按 /green 这样的路径区分。
+        self.assertIn("location = / { limit_except GET { deny all; } include /etc/nginx/proxy-green.inc; }", green)
+        self.assertIn(r"^/(app\.js|styles\.css|theme-init\.js|assets/[a-z0-9-]+\.(?:png|svg|ico|webp)|favicon\.ico|health)$", green)
+        self.assertNotIn("^/(green|", green)
         self.assertIn("include /etc/nginx/proxy-green.inc;", green)
         self.assertIn("location / { return 404; }", green)
         proxy = self.rendered("nginx", "proxy-green.inc")

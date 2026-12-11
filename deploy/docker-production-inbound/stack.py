@@ -451,9 +451,10 @@ class Stack:
                "runtime configuration is accepted (sfss_runtime_accepted 1)")
         step("门户")
         for role in ZONE_ROLES:
-            page = self.get(role, f"/{role}")
-            record(page[0] == 200 and "strict-transport-security" in page[1],
-                   f"{role} portal /{role} answers over HTTPS with HSTS (HTTP {page[0]})")
+            # 每个门户在自己域名加端口的根路径上出页面；按门户名区分的路径不再提供。
+            page = self.get(role, "/")
+            record(page[0] == 200 and "strict-transport-security" in page[1] and self.get(role, f"/{role}")[0] == 404,
+                   f"{role} portal answers at / over HTTPS with HSTS, and no longer at /{role} (HTTP {page[0]})")
         step("身份源对接（独立部署的 Keycloak）")
         issuer = self.values["SFSS_SSO_ISSUER_URL"]
         try:

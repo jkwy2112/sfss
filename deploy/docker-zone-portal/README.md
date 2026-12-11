@@ -6,11 +6,11 @@
 
 ```
 红区工作站 ──> http://portal.sfss.example.internal/（纯静态页）
-                ├─ 入站系统·入站文件下载  https://red-in.sfss.example.internal/red
-                └─ 外发系统·外发文件上传  https://red-out.sfss.example.internal/red
+                ├─ 入站系统·入站文件下载  https://red-in.sfss.example.internal
+                └─ 外发系统·外发文件上传  https://red-out.sfss.example.internal
 绿区工作站 ──> http://portal.sfss.example.internal/（纯静态页）
-                ├─ 入站系统·入站文件上传  https://green-in.sfss.example.internal/green
-                └─ 外发系统·外发文件下载  https://green-out.sfss.example.internal/green
+                ├─ 入站系统·入站文件上传  https://green-in.sfss.example.internal
+                └─ 外发系统·外发文件下载  https://green-out.sfss.example.internal
 ```
 
 ## 设计要点（为什么是"静态页 + 双子域"）

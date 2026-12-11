@@ -158,7 +158,8 @@ def main():
         green_port, red_port, admin_port, landing_port = ports(4)
         host_ports = {"green": green_port, "red": red_port, "admin": admin_port}
         host_cidr = address(gateway, 1) + "/32"
-        portal = {zone: f"https://{PORTAL_HOSTS[zone]}:{host_ports[zone]}/{zone}" for zone in ZONES}
+        # 每个门户的页面在它自己域名加端口的根路径上。
+        portal = {zone: f"https://{PORTAL_HOSTS[zone]}:{host_ports[zone]}" for zone in ZONES}
         callbacks = [f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback" for zone in ZONES]
         if args.skip_identity:
             # --skip-identity：不构建、不启动一次性的身份服务，也不跑单点登录流程。对接设置仍按生产方式书写
@@ -277,9 +278,9 @@ def main():
                   f"Private credentials: {fixture}/credentials.json (qa-admin, qa-alice, qa-bob, keycloak-admin)\n"
                   "Map each hostname below to 127.0.0.1 in your workstation hosts file and import the test CA:\n"
                   f"  landing entry   https://{LANDING_HOST}:{landing_port}/\n"
-                  f"  green portal    https://{PORTAL_HOSTS['green']}:{green_port}/green\n"
-                  f"  red portal      https://{PORTAL_HOSTS['red']}:{red_port}/red\n"
-                  f"  admin portal    https://{PORTAL_HOSTS['admin']}:{admin_port}/admin\n"
+                  f"  green portal    https://{PORTAL_HOSTS['green']}:{green_port}/\n"
+                  f"  red portal      https://{PORTAL_HOSTS['red']}:{red_port}/\n"
+                  f"  admin portal    https://{PORTAL_HOSTS['admin']}:{admin_port}/\n"
                   f"  identity source https://{KEYCLOAK_HOST}:8443/console (admin / see credentials.json)\n"
                   "Use the distinct hostnames so host-only cookies remain separate. S3 storage and the target enterprise "
                   f"identity provider are not part of this fixture.\n{release_note}"

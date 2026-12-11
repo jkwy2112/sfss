@@ -47,9 +47,11 @@ Production startup forbids every TCP application listener and accepts only an ab
 
 Green and red gateway templates also enforce an HTTP method allowlist per route before traffic reaches blue. Green permits inbound upload creation/parts and approved outbound reads; red permits released inbound reads and outbound upload creation/parts. This is defense in depth—the SFSS core independently repeats zone, gateway-role, personal-ownership, token-scope, and method checks.
 
+Every zone gateway serves the portal page at the root of its own hostname (`location = /`); a portal is no longer selected by a `/green`, `/red` or `/admin` path. The core writes the gateway-asserted portal into the page it serves (`<meta name="sfss-portal">`), which is how the console knows which portal it is. The rendered gateways of the combined single-core kit behave the same way.
+
 The deployment templates do not expose the legacy direct-upload POST routes. Production mode also rejects them in the core, so large transfers must use multipart sessions and retain resumability, part hashes, capacity reservations, and continuous authorization checks.
 
-Data-zone gateways expose only the minimal `/health` liveness result. Detailed `/ready` and `/metrics` are routed only by the yellow management gateway, additionally restricted by management source CIDRs in Nginx and SFSS. Configure the monitoring collector through this mTLS management path; never scrape blue directly or re-expose operational metrics on green/red DNS names.
+Data-zone gateways expose only the minimal `/health` liveness result. Detailed `/ready` and `/metrics` are routed only by the yellow management gateway, additionally restricted by management source CIDRs in Nginx and SFSS. Configure the monitoring collector through this mTLS management path; never scrape blue directly or re-expse operational metrics on green/red DNS names.
 
 At minimum, alert on `/ready` returning non-200, any `sfss_scanner_up` value of zero, scan jobs accumulating in `failed` or `queued`, storage approaching the configured reserve, a stale/failed maintenance run, approval callback errors, and transfers remaining in an intermediate state beyond the approved service-level objective. Send alerts and audit events to the internal monitoring/SIEM platform without adding identity, object, or filename labels to time-series data.
 

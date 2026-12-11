@@ -273,11 +273,26 @@ def make_handler(service: SFSSService, authenticator):
             if body:
                 self.wfile.write(body)
 
-        def respond_file(self, path: Path, content_type: str):
+        def portal(self):
+            """当前请求所属的门户：由可信网关链路带来（数据区按区域，管理区按网关角色）。不经网关的部署里
+            请求头是客户端自报的，不作为门户身份，返回 None。"""
+            if not service.settings.require_trusted_proxy: return None
+            registry = service.settings.zone_registry
+            zone = self.zone()
+            if zone in registry.ids: return zone
+            role = self.gateway_role()
+            return role if role in registry.ids else None
+
+        def respond_file(self, path: Path, content_type: str, portal: str = None):
             try:
                 body = path.read_bytes()
             except FileNotFoundError:
                 raise ServiceError(404, "asset not found")
+            if portal:
+                # 门户页面带着网关断言的门户（index.html 里 <meta name="sfss-portal"> 的占位）：前端据此知道自己是
+                # 哪个门户，不再看请求路径。
+                body = body.replace(b'<meta name="sfss-portal" content="">',
+                                    f'<meta name="sfss-portal" content="{portal}">'.encode(), 1)
             self.send_response(200)
             self.send_header("X-Request-ID", self.request_id)
             self.send_header("Content-Type", content_type)
@@ -491,7 +506,9 @@ def make_handler(service: SFSSService, authenticator):
                                              details={"sso": True, "zone": zone}))
                 origin = f"{self.headers.get('X-Forwarded-Proto', 'https').lower()}://{self.headers.get('X-Forwarded-Host') or self.headers.get('Host', '')}"
                 portal = zone if zone in service.settings.zone_registry.ids else "development"
-                location = origin + (f"/{portal}" if portal != "development" else "/")
+                # 带网关的部署里每个门户有自己的域名，页面在根路径上；不经网关的部署才按路径区分门户。
+                behind_gateway = service.settings.require_trusted_proxy
+                location = origin + (f"/{portal}" if portal != "development" and not behind_gateway else "/")
                 cookie = (f"{self.session_cookie_name()}={token}; Path=/; "
                           "Max-Age=28800; Secure; HttpOnly; SameSite=Strict")
                 return self.respond(302, None, {"Location": location,
@@ -594,6 +611,8 @@ def make_handler(service: SFSSService, authenticator):
                 # 审批决定（/v1/outbound/<id>/decision）不再只限管理面：平台内审批流程的审批人是域用户，在区域门户
                 # 处理待办。处理器按提供者区分——本地审批与企业微信仍只接受管理面。
                 management_route = (
+                    # 门户页面在管理台网关的根路径上：属于管理面，与 /v1/admin 一样受管理来源网段限制。
+                    (not path and registry.is_management(role)) or
                     path in ([f"{zone_id}"] for zone_id in registry.management_ids) or
                     path == ["v1", "admin"] or path[:2] == ["v1", "admin"] or
                     path in (["ready"], ["metrics"], ["v1", "integrations", "wecom", "callback"]) or
@@ -602,9 +621,9 @@ def make_handler(service: SFSSService, authenticator):
                 )
                 if management_route and not registry.is_management(role):
                     raise ServiceError(403, "operation is available only through the management gateway")
-                if len(path) == 1 and path[0] in registry.data_ids and role != path[0]:
-                    raise ServiceError(403, "zone portal requires its matching zone gateway")
-            is_admin = (path in ([f"{zone_id}"] for zone_id in service.settings.zone_registry.management_ids) or
+            is_admin = ((not path and service.settings.require_trusted_proxy
+                         and service.settings.zone_registry.is_management(self.gateway_role())) or
+                        path in ([f"{zone_id}"] for zone_id in service.settings.zone_registry.management_ids) or
                         path in (["ready"], ["metrics"]) or path[:2] == ["v1", "admin"] or
                         path == ["v1", "integrations", "wecom", "callback"] or
                         (method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"] and
@@ -918,8 +937,14 @@ def make_handler(service: SFSSService, authenticator):
                 service.require_workflow("inbound")
             if path != ["health"]: self.enforce_gateway_boundary(path)
             web_dir = Path(__file__).parent / "web"
-            if method == "GET" and (not path or (len(path) == 1 and
-                    path[0] in service.settings.zone_registry.ids)):
+            if method == "GET" and not path:
+                # 门户页面在每个网关自己域名的根路径上；页面里带上网关断言的门户。
+                return self.respond_file(web_dir / "index.html", "text/html; charset=utf-8", portal=self.portal())
+            if method == "GET" and len(path) == 1 and path[0] in service.settings.zone_registry.ids:
+                if service.settings.require_trusted_proxy:
+                    # 带网关时每个门户有自己的域名，页面在根路径上：按门户名区分的路径不再提供。
+                    raise ServiceError(404, "not found")
+                # 不经网关的部署（本机开发）靠路径区分各门户的页面。
                 return self.respond_file(web_dir / "index.html", "text/html; charset=utf-8")
             if method == "GET" and path == ["theme-init.js"]:
                 return self.respond_file(web_dir / "theme-init.js", "text/javascript; charset=utf-8")

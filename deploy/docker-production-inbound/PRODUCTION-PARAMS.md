@@ -35,7 +35,7 @@
 | `LANDING_PORT` | 启用统一入口时可选；`8446` | 统一入口的宿主机 HTTPS 端口，443 或 1024–65535，且不同于三个门户端口。生产用 443，用户只需记住入口域名。 |
 | `GATEWAY_SUBNET` `SCANNER_SUBNET` `IDENTITY_SUBNET` `LANDING_SUBNET` | 可选；`172.29.10.0/24` `172.29.11.0/24` `172.29.12.0/24` `172.29.13.0/24` | Docker 内部网络 IPv4 子网。所有子网须至少有 16 个地址，并避免与主机、VPN、企业网络及其他 Docker 网络重叠。`BLUE_ADDRESS`、`CLAMAV_ADDRESS` 从对应网段派生。 |
 | `IDENTITY_SUBNET` 的用途 | — | 核心经它出站访问独立部署的身份源；该网络不隔离。本部署包不在其上运行任何服务。 |
-| `LANDING_DOMAIN` 及 `LANDING_*` | 统一入口必填 | 入口域名、端口、绿/红来源网段（不得重叠）与三个跳转目标。门户主机名必须两两不同且不同于入口域名。总入口要求启用统一入口。 |
+| `LANDING_DOMAIN` 及 `LANDING_*` | 统一入口必填 | 入口域名、端口、绿/红来源网段（不得重叠）与三个跳转目标。门户主机名必须两两不同且不同于入口域名；跳转目标是各门户的域名加端口（页面在根路径上，不带 `/green`、`/red`、`/admin`）。总入口要求启用统一入口。 |
 | `PYTHON_IMAGE_SOURCE` `NGINX_IMAGE_SOURCE` `CLAMAV_IMAGE_SOURCE` | 可选；`python:3.12-slim-bookworm` `nginx:stable-alpine` `clamav/clamav:1.5.4` | 镜像来源，要求显式版本或摘要，拒绝 `latest`；最终锁定 digest。 |
 | `S3_IMAGE_SOURCE` | 启用对象存储时必填 | S3 兼容服务镜像来源；`lock-s3` 锁定摘要。 |
 

@@ -653,7 +653,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   const definition = {enabled: true, name: '外发审批', remind_after_minutes: 60, remind_repeat_minutes: 0,
     levels: [{order: 1, name: '部门主管', approvers: ['alice', 'bob']}, {order: 2, name: '安全负责人', approvers: ['sso-first-login']}],
     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss', sender: 'sfss@example.internal',
-            portal_url: 'https://red.example.internal/red'}};
+            portal_url: 'https://red.example.internal'}};
   const problems = [{request_id: 'w-1', filename: 'a.txt', kind: 'reminder', recipient: 'bob', attempts: 3, error: '该账号没有邮箱地址', delivery_state: 'stopped'},
                     {request_id: 'w-2', filename: 'b.txt', kind: 'pending', recipient: 'alice@example.internal', attempts: 1, error: 'ConnectionRefusedError', delivery_state: 'retrying'}];
   const requests = [
@@ -669,7 +669,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.deepEqual(['#approval-flow-enabled', '#approval-email-notify'].map(id => get(id).checked), [true, true]);
   assert.deepEqual(['#approval-flow-name', '#approval-remind-after', '#approval-remind-repeat', '#approval-smtp-host', '#approval-smtp-port',
                     '#approval-smtp-security', '#approval-smtp-username', '#approval-smtp-sender', '#approval-portal-url'].map(id => get(id).value),
-                   ['外发审批', 60, 0, 'smtp.example.internal', 465, 'ssl', 'sfss', 'sfss@example.internal', 'https://red.example.internal/red']);   // 假 DOM 的输入框不会转成字符串
+                   ['外发审批', 60, 0, 'smtp.example.internal', 465, 'ssl', 'sfss', 'sfss@example.internal', 'https://red.example.internal']);   // 假 DOM 的输入框不会转成字符串
   assert.deepEqual(get('#approval-smtp-security').children.map(option => option.textContent), ['STARTTLS（587 等端口）', 'SSL/TLS（465 等端口）']);
   assert.match(get('#approval-password-status').textContent, /尚未就绪[\s\S]*stack\.sh smtp-password/);
   const levels = () => get('#approval-levels').children;
@@ -702,7 +702,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     levels: [{name: '部门主管', approvers: ['alice', 'bob']}, {name: '安全负责人', approvers: ['sso-first-login']},
                              {name: '第三级', approvers: ['carol']}],
                     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss',
-                            sender: 'sfss@example.internal', portal_url: 'https://red.example.internal/red'}});
+                            sender: 'sfss@example.internal', portal_url: 'https://red.example.internal'}});
   assert.deepEqual([save.disabled, get('#approval-flow-status').textContent.slice(0, 7)], [false, '审批流程已保存']);
   assert.equal(calls.some(call => call.refreshed === 'admin'), true);
   assert.equal(levels().length, 2);                                                      // 保存后按接口返回的内容重新渲染
@@ -772,4 +772,24 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   const missing=[...referenced].filter(id=>!defined.has(id)).sort();
   assert.deepEqual(missing, [...optional.keys()].sort(), 'app.js looks up elements that index.html does not define');
   console.log('Structure guard: every element the script looks up exists in the page OK');
+})();
+
+// ---- 门户标记守卫：页面带着门户标记，脚本先从标记读取门户 ----
+// 带网关时每个门户在自己域名加端口的根路径上出页面，门户由核心写进 <meta name="sfss-portal">（来自可信网关的
+// 区域身份）；标记为空表示不经网关的部署，脚本才按路径判断。标记或读取少了一样，页面就会把自己当成开发控制台。
+(() => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const markers=[...html.matchAll(/<meta name="sfss-portal" content="([^"]*)">/g)];
+  assert.equal(markers.length, 1, 'index.html must carry exactly one portal marker');
+  assert.equal(markers[0][1], '', 'the marker in the page file is the empty placeholder the core fills in');
+  const read = code.match(/const portal = \$\("meta\[name='sfss-portal'\]"\)\?\.content \|\| location\.pathname\.split\("\/"\)\[1\] \|\| "combined";/);
+  assert.ok(read, 'app.js must take the portal from the marker first and fall back to the path');
+  // 这一行的两种来源各执行一次：有标记取标记，标记为空（或页面没有标记）按路径。
+  const line = read[0];
+  const portalOf = (content, pathname) => new Function('document', 'location',
+    'const $ = selector => document.querySelector(selector);\n' + line + '; return portal;')(
+    {querySelector: () => (content === null ? null : {content})}, {pathname});
+  assert.deepEqual([portalOf('admin', '/'), portalOf('', '/green'), portalOf(null, '/'), portalOf('', '/')],
+                   ['admin', 'green', 'combined', 'combined']);
+  console.log('Portal marker: the page carries the marker and the script takes the portal from it first OK');
 })();

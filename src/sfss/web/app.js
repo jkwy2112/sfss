@@ -7,7 +7,9 @@
  * 区域清单、通道、显示文字全部来自后端接口（/v1/me 的 zones/labels、/v1/admin/effective-policy），前端不写死任何数据。
  */
 const $ = (selector) => document.querySelector(selector);
-const portal = location.pathname.split("/")[1] || "combined";
+// 门户身份：带网关时每个门户有自己的域名，页面在它的根路径上，门户由核心写进页面的标记给出（来自可信网关的
+// 区域身份）；没有标记的是不经网关的部署，才按路径的第一段区分门户。
+const portal = $("meta[name='sfss-portal']")?.content || location.pathname.split("/")[1] || "combined";
 const state = { rolePermissions: { admin_pages: [], can_approve: false, can_transfer: true, capabilities: [] }, token: sessionStorage.getItem("sfss_token") || "", cookieSession: false, user: "", globalAdmin: false, approver: false, deploymentMode: "combined", page: "dashboard", objectCursor: null, outboundCursor: null, objectCount: 0, outboundCount: 0, objectLoading: false, outboundLoading: false, objectRefreshPending: false, outboundRefreshPending: false, sessionGeneration: 0 };
 // 显示文字（状态、能力、审计动作、扫描器名、页面名……）不再写在前端：登录后由 /v1/me 的 labels 下发，
 // 后端 src/sfss/labels.py 是唯一来源。下面的变量只是装载位置。

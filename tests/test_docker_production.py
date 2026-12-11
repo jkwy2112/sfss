@@ -204,6 +204,9 @@ class ProductionDeploymentTests(unittest.TestCase):
         for role in ("green", "red", "admin"):
             rendered = (config / f"{role}.conf").read_text()
             self.assertEqual(1, rendered.count(f"server_name {role}.test.internal;"))
+            # 门户页面在本网关域名的根路径上，不再按 /green、/red、/admin 这样的路径区分。
+            self.assertIn(f"location = / {{ limit_except GET {{ deny all; }} include /etc/nginx/sfss-in-{role}-proxy.inc; }}", rendered)
+            self.assertNotIn(f"^/({role}|", rendered)
             self.assertIn("access_log off;", rendered)
             self.assertIn("listen 8443 ssl http2;", rendered)
             forwarded = (config / f"sfss-in-{role}-proxy.inc").read_text()

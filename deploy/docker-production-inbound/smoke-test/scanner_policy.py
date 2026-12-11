@@ -242,7 +242,7 @@ def verify(root, project, compose, override, env):
     require(len(switched_off) == 1 and switched_off[0]['actor'] == 'admin' and switched_off[0]['outcome'] == 'success',
             'switching virus scanning off is missing from the tamper-evident audit log', events=len(switched_off))
     for zone in PORTAL_HOSTS:
-        for path in ('/' + zone, '/app.js'):
+        for path in ('/', '/app.js'):
             status, payload, _ = https(zone, 'GET', path)
             require(status == 200 and b'virus-scan-banner' not in payload,
                     f'the {zone} portal still serves {path} with the virus scanning notice', http=status)

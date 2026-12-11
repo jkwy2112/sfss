@@ -263,7 +263,11 @@ class HttpTest(unittest.TestCase):
         for path in ("/green", "/red", "/admin"):
             status, _, page = self.request("GET", path)
             self.assertEqual(200, status)
+            # 不经网关的部署靠路径区分门户：页面里的门户标记是空的，脚本按路径判断。
+            self.assertIn(b'<meta name="sfss-portal" content="">', page)
             if path == "/admin": self.assertIn("管理员后台".encode(), page)
+        status, _, page = self.request("GET", "/")
+        self.assertEqual((200, 1), (status, page.count(b'<meta name="sfss-portal" content="">')))
         for zone, title in titles.items():
             status, _, payload = self.request("GET", "/health?portal=1", headers={"X-SFSS-Zone": zone})
             self.assertEqual((200, title), (status, json.loads(payload)["portal"]["login"]))
@@ -464,6 +468,34 @@ class HttpTest(unittest.TestCase):
                 "X-SFSS-Gateway-Role":"admin",
             }, client_address="10.30.0.9")
             self.assertEqual(200, status)
+        finally:
+            self.handler_type = original
+
+    def test_zone_gateways_serve_the_portal_at_the_root_not_by_path(self):
+        """带网关时每个门户在自己域名加端口的根路径上出页面，页面里带着网关断言的门户（meta sfss-portal），
+        前端据此知道自己是哪个门户；/green、/red、/admin 这类路径不再提供。管理台的那一页属于管理面，
+        受管理来源网段限制。"""
+        settings = replace(self.service.settings, require_trusted_proxy=True,
+                           trusted_zone_proxy_cidrs="10.30.0.0/24", require_forwarded_https=True)
+        service = SFSSService(settings, self.service.store, [MockScanner()], InlineJobQueue())
+        handler_type = make_handler(service, self.auth)
+        original = self.handler_type; self.handler_type = handler_type
+        gateway = {"X-Forwarded-Proto":"https", "X-Forwarded-For":"127.0.0.1"}
+        try:
+            for role in ("green", "red", "admin"):
+                headers = {**gateway, "X-SFSS-Gateway-Role": role, **({} if role == "admin" else {"X-SFSS-Zone": role})}
+                status, _, page = self.request("GET", "/", headers=headers, client_address="10.30.0.9")
+                self.assertEqual(200, status, role)
+                self.assertEqual(1, page.count(b'name="sfss-portal"'), role)
+                self.assertIn(f'<meta name="sfss-portal" content="{role}">'.encode(), page)
+                status, _, _ = self.request("GET", f"/{role}", headers=headers, client_address="10.30.0.9")
+                self.assertEqual(404, status, role)                 # 按门户名区分的路径不再提供
+            status, _, _ = self.request("GET", "/green", headers={**gateway, "X-SFSS-Gateway-Role": "red",
+                                                                 "X-SFSS-Zone": "red"}, client_address="10.30.0.9")
+            self.assertEqual(404, status)                           # 换一个数据区网关问，同样是 404
+            status, _, _ = self.request("GET", "/", headers={**gateway, "X-SFSS-Gateway-Role": "admin",
+                                                             "X-Forwarded-For":"203.0.113.9"}, client_address="10.30.0.9")
+            self.assertEqual(403, status)                           # 管理台的页面：来源不在管理网段内
         finally:
             self.handler_type = original
 

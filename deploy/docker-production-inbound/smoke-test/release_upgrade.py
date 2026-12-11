@@ -469,8 +469,11 @@ def verify(root, project, compose, override, env):
     require(running() == (working['id'], working['id']) and (core['image'], core['restarts']) == (working['core'], 0),
             'the new core image is not the one serving', core=core, ready=readiness()[1].get('configuration'))
     for zone in PORTAL_HOSTS:
+        status, page, _ = https(zone, 'GET', '/')
+        require(status == 200 and f'<meta name="sfss-portal" content="{zone}">'.encode() in page,
+                f'the {zone} portal does not serve its page at / after the upgrade', http=status)
         status, _, _ = https(zone, 'GET', '/' + zone)
-        require(status == 200, f'the {zone} portal does not serve its page after the upgrade', http=status)
+        require(status == 404, f'the {zone} portal still answers at /{zone} after the upgrade', http=status)
     current = state(tokens)
     survived(before, current, 'after the upgrade', access=False)
     require(current['access']['management_source_cidrs'] == changed,

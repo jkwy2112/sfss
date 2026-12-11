@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <!-- 门户标记：核心下发本页时填入可信网关断言的门户（green / red / admin）；空值表示不经网关的部署，脚本按路径判断。 -->
+  <meta name="sfss-portal" content="">
   <title>SFSS 安全文件摆渡</title>
   
   <script src="/theme-init.js?v=20261121"></script>
@@ -446,7 +448,7 @@
               <label>加密方式<select id="approval-smtp-security"></select></label>
               <label>邮件账号（可选）<input id="approval-smtp-username" maxlength="128" autocomplete="off"></label>
               <label>发件人<input id="approval-smtp-sender" maxlength="254" placeholder="sfss@example.internal" autocomplete="off"></label>
-              <label>审批人门户地址（写进邮件）<input id="approval-portal-url" maxlength="200" placeholder="https://red.example.internal:8444/red" autocomplete="off"></label>
+              <label>审批人门户地址（写进邮件）<input id="approval-portal-url" maxlength="200" placeholder="https://red.example.internal:8444" autocomplete="off"></label>
             </div>
             <p class="table-note" id="approval-password-status"></p>
           </form>

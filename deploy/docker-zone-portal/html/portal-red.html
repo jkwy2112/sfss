@@ -27,17 +27,17 @@ h1{font-size:clamp(30px,4vw,44px);letter-spacing:-.03em;margin:0 0 10px}
   <h1>红区统一门户</h1>
   <p class="subtle">一个入口进出红区。下方两个门户分属两套独立部署的系统：账号独立、需分别登录。</p>
   <div class="grid">
-    <a class="card" href="https://red-in.sfss.example.internal/red">
+    <a class="card" href="https://red-in.sfss.example.internal">
       <span class="tag">入站系统</span>
       <h2>入站文件下载</h2>
       <p>下载绿区上传、经蓝区 ClamAV 扫描放行进入红区的文件（只读缓冲）。</p>
-      <span class="go">red-in.sfss.example.internal/red →</span>
+      <span class="go">red-in.sfss.example.internal →</span>
     </a>
-    <a class="card" href="https://red-out.sfss.example.internal/red">
+    <a class="card" href="https://red-out.sfss.example.internal">
       <span class="tag">外发系统</span>
       <h2>外发文件上传</h2>
       <p>向绿区外发文件：上传 → 扫描分类 → 企业审批 → 绿区放行下载。</p>
-      <span class="go">red-out.sfss.example.internal/red →</span>
+      <span class="go">red-out.sfss.example.internal →</span>
     </a>
   </div>
   <p class="note">安全说明：本页是纯静态导航页，不代理任何 API、不承载会话。两套系统的域名、会话与数据完全隔离（架构红线）；跨源隔离保证任一门户的页面缺陷无法被用于访问另一方向。</p>
