@@ -290,6 +290,7 @@ def configuration(values):
 
 class Deployment:
     def __init__(self, answers):
+        self.answers_path = Path(answers)      # 原地升级时要改写其中的发布编号
         self.values = parse_env(answers)
         self.state, self.secrets = configuration(self.values)
         self.config = self.state / "config"
@@ -1122,9 +1123,194 @@ else:
         for name, document in loaded.items():
             lock[name + "_RELEASE_ID"] = lock.get(name + "_ID")
             lock[name] = lock[name + "_ID"] = document["Id"]
-        self.save_lock(lock)
+            self.save_lock(lock)
         return {"status":"ok", "operation":"import-image-lock", "release_id":lock["release_id"],
                 "images":{name: document["Id"] for name, document in loaded.items()}}
+
+    # ---- 原地升级：换发布包，不重置数据 ------------------------------------------------------------
+    # 只有核心与更新器镜像可以换。基础镜像、容器编排、数据库结构都必须与已部署的发布包一致，否则“数据目录能不能
+    # 原样沿用”无法由工具保证——这样的发布包仍然走全新部署。数据目录、秘密与证书在原地升级中不被改动。
+
+    SCHEMA_PROBE = "from sfss.db import Store; print(Store.SCHEMA_VERSION)"
+
+    def image_schema_version(self, image):
+        """镜像里应用的数据库结构版本。结构一旦被新版本迁移，旧版本就不能再接管同一个数据目录。"""
+        try:
+            version = run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
+                           "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--entrypoint", "python",
+                           image, "-c", self.SCHEMA_PROBE], capture=True)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"the application in the image does not start: {image}") from exc
+        if not re.fullmatch(r"[0-9]+", version):
+            raise ValueError("the application in the image does not report a database schema version")
+        return int(version)
+
+    def upgrade_release(self, path, expected_sha256, backup_output=None):
+        """原地升级：把已部署的核心与更新器换成新发布包里的镜像；数据目录、秘密与证书原样保留。
+
+        必须从新发布包自己的工具目录执行（源码摘要与新锁一致）。调用方（stack.sh upgrade-release）负责停服、
+        启动与验证，以及新版本启动后没有通过验证时的回退。这里在任何改动之前先做停机备份并留一份配置快照；
+        改动之后若有一步失败，就地恢复成快照的样子再报错。
+        顺序：核对 → 停机备份 → 快照 → 换镜像锁与应答文件里的发布编号 → 重新渲染 → 重新封存 → 审计 → 预检。
+        """
+        current = self.lock(core=True)
+        self.offline()
+        content = regular(path).read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected_sha256:
+            raise ValueError("release image lock SHA-256 mismatch")
+        release = json.loads(content)
+        if not isinstance(release, dict) or release.get("format") != 1:
+            raise ValueError("unsupported release image lock format")
+        reasons = []
+        new_id = str(release.get("release_id", ""))
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", new_id) or "CHANGE-ME" in new_id:
+            reasons.append("the new release has no valid release ID")
+        elif new_id == current.get("release_id"):
+            reasons.append(f"{new_id} is already the installed release")
+        if release.get("source_sha256") != self.build_source_sha256():
+            reasons.append("this kit was not built from the new release's source; run the new release's own kit")
+        for name in ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE", "S3_IMAGE"):
+            if (name in current) != (name in release):
+                reasons.append(f"{name} is selected in only one of the two releases")
+            elif name in current:
+                installed = current.get(name + "_FINGERPRINT") or self.image_fingerprint(self.inspected(current[name]))
+                if installed != release.get(name + "_FINGERPRINT"):
+                    reasons.append(f"{name} differs between the installed and the new release "
+                                   "(an in-place upgrade changes the core and the updater only)")
+        try:
+            sealed = json.loads(regular(self.config / "deployment.lock.json").read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError("the installed configuration has no readable seal; deploy first") from exc
+        if sealed.get("compose.yaml") != sha(HERE / "compose.yaml"):
+            reasons.append("compose.yaml differs between the installed and the new release")
+        loaded = {}
+        for name in ("CORE_IMAGE", "UPDATER_IMAGE"):
+            reference, fingerprint = release.get(name + "_REF"), release.get(name + "_FINGERPRINT")
+            if not isinstance(reference, str) or not reference or not re.fullmatch(r"[0-9a-f]{64}", str(fingerprint)):
+                reasons.append(f"the new release image lock has no fingerprint for {name}")
+                continue
+            try:
+                document = self.inspected(reference)
+            except ValueError as exc:
+                reasons.append(str(exc))
+                continue
+            if self.image_fingerprint(document) != fingerprint:
+                reasons.append(f"the loaded image content differs from the new release: {name}")
+                continue
+            loaded[name] = document
+        if "CORE_IMAGE" in loaded:
+            try:
+                before, after = (self.image_schema_version(image) for image in (current["CORE_IMAGE"], loaded["CORE_IMAGE"]["Id"]))
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                # 读不出结构版本（例如镜像里的应用根本起不来）同样是不能原地安装的原因，与其余原因一起列出，
+                # 不让一次异常盖掉已经查到的其它原因。
+                reasons.append(f"the database schema version of a core image could not be read ({exc})")
+            else:
+                if before != after:
+                    reasons.append(f"the database schema changes from version {before} to {after}; that needs a fresh deployment")
+        if reasons:
+            raise ValueError("this release cannot be installed in place: " + "; ".join(reasons))
+
+        # 停机备份先于任何改动：核心已停止，导出的是一致的状态。
+        if not backup_output:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            backup_output = f"/var/backups/sfss-inbound/upgrade-{current['release_id']}-{new_id}-{stamp}.tar"
+        backup = self.export("backup", backup_output)
+        snapshot = self.state / "changes" / ("upgrade-" + uuid.uuid4().hex)
+        snapshot.mkdir(parents=True, mode=0o700)
+        shutil.copytree(self.config, snapshot / "config")
+        shutil.copyfile(regular(self.answers_path), snapshot / "answers.env")
+        os.chmod(snapshot / "answers.env", 0o600)
+        updated = dict(current)
+        for name, document in loaded.items():
+            # 与导入镜像锁相同：本机镜像 ID 是本机的不可变引用，构建机的 ID 留在 *_RELEASE_ID 里备查。
+            updated[name + "_RELEASE_ID"] = release.get(name + "_ID")
+            updated[name] = updated[name + "_ID"] = document["Id"]
+            updated[name + "_REF"] = release[name + "_REF"]
+            updated[name + "_FINGERPRINT"] = release[name + "_FINGERPRINT"]
+        updated["release_id"], updated["source_sha256"] = new_id, release["source_sha256"]
+        try:
+            self.write_release_id(new_id)
+            self.save_lock(updated)
+            self.render(updated)
+            self.fingerprint()
+            self.admin("record-release-change", "--data-dir", "/srv/sfss-inbound", "--action", "upgraded",
+                       "--previous", current["release_id"], "--release", new_id, "--backup-sha256", backup["sha256"])
+            preflight = self.preflight()
+            if preflight.get("status") != "ok" or not preflight.get("production_candidate"):
+                raise ValueError("production preflight did not approve the new release: "
+                                 + ", ".join(preflight.get("failed_checks") or ["unknown"]))
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            self.restore_release_files(snapshot, exc)
+        return {"status":"ok", "operation":"upgrade-release", "previous":current["release_id"], "release":new_id,
+                "images":{name: document["Id"] for name, document in loaded.items()},
+                "backup":backup, "snapshot":str(snapshot), "preflight":preflight}
+
+    def write_release_id(self, release_id):
+        """应答文件里的发布编号与新镜像锁保持一致：只改这一行，文件的权限与属主不变。"""
+        path = self.answers_path
+        text = path.read_text(encoding="utf-8")
+        pattern = r"(?m)^SFSS_RELEASE_ID=.*$"
+        if len(re.findall(pattern, text)) != 1:
+            raise ValueError("SFSS_RELEASE_ID is missing or ambiguous in the answers file")
+        status = path.stat()
+        temporary = path.with_name(path.name + ".upgrade-tmp")
+        temporary.write_text(re.sub(pattern, "SFSS_RELEASE_ID=" + release_id, text), encoding="utf-8")
+        os.chmod(temporary, status.st_mode & 0o777)
+        os.chown(temporary, status.st_uid, status.st_gid)
+        os.replace(temporary, path)
+        self.values["SFSS_RELEASE_ID"] = release_id
+
+    def restore_release_files(self, snapshot, cause=None):
+        """把配置目录与应答文件恢复成升级前快照的样子。
+
+        给出 cause 时用于升级中途失败：恢复后抛出说明原因的异常。不给出时用于新版本启动后的回退，
+        返回恢复中遇到的问题（空列表表示全部恢复）；两处都不吞掉回退本身的问题。
+        """
+        snapshot = Path(snapshot)
+        problems = []
+        try:
+            kept = {path.name for path in (snapshot / "config").iterdir()}
+            for path in self.config.iterdir():
+                if path.is_file() and path.name not in kept: path.unlink()      # 新发布包多渲染出来的文件
+            for name in sorted(kept):
+                shutil.copyfile(snapshot / "config" / name, self.config / name)
+        except OSError as exc:
+            problems.append(f"configuration rollback failed: {exc}")
+        try:
+            shutil.copyfile(snapshot / "answers.env", self.answers_path)
+            self.values["SFSS_RELEASE_ID"] = json.loads((snapshot / "config" / "images.lock.json").read_text())["release_id"]
+        except (OSError, ValueError, KeyError) as exc:
+            problems.append(f"answers rollback failed: {exc}")
+        if cause is not None:
+            state = "; ".join(problems) if problems else "the previous release is installed again"
+            raise ValueError(f"release upgrade failed and was rolled back ({state}); snapshot: {snapshot}; cause: {cause}") from cause
+        return problems
+
+    def rollback_release(self, snapshot):
+        """新版本启动后没有通过验证：恢复升级前的镜像锁、已渲染配置和应答文件，由调用方启动上一个发布包。
+
+        只适用于数据库结构没有变化的原地升级（本工具只做这种升级）：数据目录在升级前后是同一个，上一个发布包
+        可以直接接管。升级留下的审计记录保留，并再记一条回退；审计写不进去时不耽误恢复，如实报告。
+        """
+        snapshot = Path(snapshot)
+        if (not snapshot.is_dir() or not snapshot.name.startswith("upgrade-") or self.state / "changes" not in snapshot.parents
+                or not (snapshot / "config" / "images.lock.json").is_file()):
+            raise ValueError("rollback needs the snapshot directory reported by upgrade-release")
+        installed = json.loads(regular(self.config / "images.lock.json").read_text()).get("release_id")
+        previous = json.loads((snapshot / "config" / "images.lock.json").read_text()).get("release_id")
+        self.compose("stop", "core")
+        self.offline()
+        problems = []
+        try:
+            self.admin("record-release-change", "--data-dir", "/srv/sfss-inbound", "--action", "rolled_back",
+                       "--previous", str(installed), "--release", str(previous))
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            problems.append(f"the rollback is not in the audit log: {exc}")
+        problems.extend(self.restore_release_files(snapshot))
+        self.lock(core=True)
+        return {"status":"rolled back" if not problems else "rolled back with problems", "operation":"rollback-release",
+                "previous":installed, "release":previous, "snapshot":str(snapshot), "problems":problems}
 
     def revoke_local_password(self, username):
         """撤销一个账号的本地口令（此后只能经企业 SSO 登录）。口令表不计入配置指纹，无需重新封存。"""
@@ -1672,15 +1858,17 @@ print(json.dumps(result,sort_keys=True))
         raise ValueError(f"unknown command: {command}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", required=True, help="literal deployment answers file")
-    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "revoke-local-password", "smtp-password", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain", "show-access-policy", "set-access-policy"))
+    parser.add_argument("command", choices=("lock-images", "import-image-lock", "lock-s3", "prepare", "build", "export-release", "revoke-local-password", "smtp-password", "initialize", "fingerprint", "refresh-signatures", "preflight", "up", "down", "status", "backup", "export-audit", "restore", "apply-clamav", "enable-s3", "update-domain", "show-access-policy", "set-access-policy", "upgrade-release", "rollback-release"))
     parser.add_argument("--image-lock")
     parser.add_argument("--username", help="account whose local password is removed (revoke-local-password)")
     parser.add_argument("--management-cidrs", help="networks allowed to reach the management console (set-access-policy)")
     parser.add_argument("--landing-green-cidrs", help="source networks the landing entry sends to the green portal (set-access-policy)")
     parser.add_argument("--landing-red-cidrs", help="source networks the landing entry sends to the red portal (set-access-policy)")
+    parser.add_argument("--backup-output", help="new absolute path of the data backup taken before upgrade-release (default: /var/backups/sfss-inbound/)")
+    parser.add_argument("--snapshot", help="snapshot directory reported by upgrade-release (rollback-release)")
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))
     parser.add_argument("--domain", help="new gateway DNS hostname")
@@ -1690,7 +1878,7 @@ def main():
     parser.add_argument("--archive")
     parser.add_argument("--expected-sha256")
     parser.add_argument("--offline-images", action="store_true", help="lock existing reviewed registry-digest images without pulling (lock-images only)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.offline_images and args.command not in ("lock-images", "lock-s3"):
             raise ValueError("--offline-images is available only with lock-images/lock-s3")
@@ -1700,6 +1888,14 @@ def main():
             raise ValueError("domain options are available only with update-domain")
         if args.command != "set-access-policy" and any((args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs)):
             raise ValueError("access policy options are available only with set-access-policy")
+        if args.command != "upgrade-release" and args.backup_output:
+            raise ValueError("--backup-output is available only with upgrade-release")
+        if args.command != "rollback-release" and args.snapshot:
+            raise ValueError("--snapshot is available only with rollback-release")
+        if args.command == "upgrade-release" and not (args.image_lock and args.expected_sha256):
+            raise ValueError("upgrade-release requires --image-lock and --expected-sha256")
+        if args.command == "rollback-release" and not args.snapshot:
+            raise ValueError("rollback-release requires --snapshot")
         deployment = Deployment(args.env)
         deployment.state.mkdir(parents=True, exist_ok=True, mode=0o755)
         lock_path = deployment.state / ".operation.lock"
@@ -1724,6 +1920,10 @@ def main():
                 result = deployment.show_access_policy()
             elif args.command == "set-access-policy":
                 result = deployment.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs)
+            elif args.command == "upgrade-release":
+                result = deployment.upgrade_release(args.image_lock, args.expected_sha256, args.backup_output)
+            elif args.command == "rollback-release":
+                result = deployment.rollback_release(args.snapshot)
             elif args.command == "update-domain":
                 result = deployment.update_domain(args.zone, args.domain, args.certificate, args.private_key, args.compose_override)
             else:

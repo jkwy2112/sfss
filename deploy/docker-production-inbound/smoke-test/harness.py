@@ -260,9 +260,17 @@ def main():
         run([sys.executable, package / "smoke-test/operations.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/access_policy.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/approval_workflow.py",fixture,project,compose,override,compose_env])
-        # 最后跑：主机授权的病毒扫描开关要改应答文件并重新渲染，结束时把授权和访问白名单都恢复原样。
+        # 主机授权的病毒扫描开关要改应答文件并重新渲染，结束时把授权和访问白名单都恢复原样。
         run([sys.executable, package / "smoke-test/scanner_policy.py",fixture,project,compose,override,compose_env])
+        # 最后跑：原地升级会换掉运行中的核心镜像（只换核心，数据保留），再验证一个起不来的核心能自动回退。
+        # 升级之后的操作都得用新发布包自己的工具目录，所以没有步骤排在它后面；夹具最后运行的是冒烟自己造的发布包。
+        run([sys.executable, package / "smoke-test/release_upgrade.py",fixture,project,compose,override,compose_env])
         success = True
+        # release_upgrade.py 把运行中的核心换成了它自己从本源码造的发布包：之后要用那个发布包的工具目录。
+        record = fixture / "release-upgrade.json"
+        running = json.loads(record.read_text()).get("running") if record.exists() else None
+        release_note = (f"Running release: {running['release']} (built by smoke-test/release_upgrade.py from this source); "
+                        f"its kit: {running['kit']}/stack.sh\n" if running else "")
         if args.keep:
             print(f"Fixture kept: {fixture}\nTemporary test CA (expires in 2 days): {fixture}/tls/clients/edge-ca.pem\n"
                   f"Fixture identity provider image (remove with 'docker image rm' when done): {keycloak_image}\n"
@@ -274,7 +282,7 @@ def main():
                   f"  admin portal    https://{PORTAL_HOSTS['admin']}:{admin_port}/admin\n"
                   f"  identity source https://{KEYCLOAK_HOST}:8443/console (admin / see credentials.json)\n"
                   "Use the distinct hostnames so host-only cookies remain separate. S3 storage and the target enterprise "
-                  "identity provider are not part of this fixture.\n"
+                  f"identity provider are not part of this fixture.\n{release_note}"
                   f"Cleanup: docker compose --env-file {compose_env} -p {project} -f {compose} -f {override} down --volumes")
     except Exception:
         if dc:
@@ -288,6 +296,12 @@ def main():
                 subprocess.run(dc+["down","--volumes","--remove-orphans"], check=False)
             # 夹具自己构建的一次性 Keycloak 镜像约 700 MB，失败与成功都不保留。
             subprocess.run(["docker", "image", "rm", "-f", keycloak_image], check=False, capture_output=True)
+            # release_upgrade.py 为两个 QA 发布包打的镜像标签（构建的、导出时加的）：按标签去掉，不按镜像 ID——
+            # 更新器与基础镜像和已部署的发布包是同一个镜像，只是多了标签。容器停止后镜像随之删除；--keep 保留的
+            # 实例还在用它，Docker 会拒绝删除，标签留着。
+            if (fixture / "release-upgrade.json").exists():
+                for tag in json.loads((fixture / "release-upgrade.json").read_text())["tags"]:
+                    subprocess.run(["docker", "image", "rm", tag], check=False, capture_output=True)
             # Data belongs to UID10001. A short root Docker helper removes only
             # this newly created fixture; never an operator supplied path.
             if (fixture / "state/config/images.lock.json").exists():

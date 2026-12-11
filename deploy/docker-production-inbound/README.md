@@ -54,6 +54,10 @@ cd deploy/docker-production-inbound
 严格域名）作为身份源，并把客户端密钥以文件形式交给部署；核心通过信任包信任它的证书。覆盖登录、统一入口的来源网段路由、
 ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，宿主机入口、离线备份恢复、访问白名单命令、审批流程配置与
 邮件口令，以及主机授权的病毒扫描开关（默认不能关；主机授权后能关能开；收回授权后恢复默认，结束时夹具复原）。
+最后是**原地更换发布包**：冒烟从本源码造出两个只有核心镜像不同的发布包，用其中一个升级并核对账号、会话、文件、
+访问白名单和审计都还在；另一个的核心起不来，用来验证自动回退。这一段排在最后，夹具最后运行的是冒烟自己造的
+发布包（`--keep` 的提示里写着它的工具目录）。完整冒烟约 11 分钟，其中这一段约 4 分半钟（要构建并导出两个发布包，
+再停机、启动三次）。
 不涉及真实企业目录、现有 Keycloak 数据或病毒库刷新。
 
 ```bash
@@ -64,8 +68,8 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，宿�
 ```
 
 不需要验证单点登录时（例如身份服务已另行集成验证），加 `--skip-identity`：不构建、不启动一次性的 Keycloak，
-也不跑登录流程，只验证部署、生产预检、宿主机入口、离线备份恢复、访问白名单命令和病毒扫描开关，约 6 分钟
-（病毒扫描开关一段要改应答文件，并经历四次停机、重新封存、启动）。
+也不跑登录流程，只验证部署、生产预检、宿主机入口、离线备份恢复、访问白名单命令、病毒扫描开关和原地更换发布包，
+约 11 分钟（病毒扫描开关一段要改应答文件，并经历四次停机、重新封存、启动；原地升级一段再停机、启动三次）。
 
 ```bash
 ./smoke.sh --offline-images --skip-identity --python-image python:3.12.12-slim-bookworm
@@ -111,6 +115,8 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，宿�
 ./stack.sh --env /root/sfss-answers.env set-access-policy \
     --landing-green-cidrs <网段,网段> --landing-red-cidrs <网段,网段>   # 统一入口把哪些来源送到绿区、红区门户（两项一起给）
 ./stack.sh --env /root/sfss-answers.env smtp-password              # 设置审批邮件的 SMTP 口令（交互输入；不用重启）
+./stack.sh --env /root/sfss-answers.env upgrade-release \
+    --image-lock /root/sfss-release/images.lock.json --expected-sha256 <摘要>   # 更换发布包而不重置数据（原地升级）
 ```
 
 网络访问白名单保存在数据库里，部署后以数据库记录为准；应答文件里对应的三项只是全新部署的初始值。
@@ -131,6 +137,20 @@ cd /opt/sfss-release/sfss/deploy/docker-production-inbound
 
 `stack.sh` 没有 fingerprint 子命令，封存用的是 `manage.sh`。建议把要改的配置一次改完，只封存一次。不需要封存的有：上传来源
 白名单（保存即生效）、区域显示名、SMTP 口令；`admin-password` 和 `set-access-policy` 会自己重新封存。
+
+### 更换发布包（原地升级）
+
+新发布包与已部署的发布包之间只有核心镜像和更新器镜像不同时，不用全新部署，数据和各项配置原地保留。先按
+[发布制包与目标机收件](RELEASE-HANDOFF.md)核对摘要、导入镜像，再**从新发布包自己的工具目录**执行：
+
+```bash
+./stack.sh --env /root/sfss-answers.env upgrade-release \
+  --image-lock /root/sfss-release/images.lock.json --expected-sha256 "$LOCK_SHA256"
+```
+
+命令先做停机备份，再换镜像、重新渲染并封存、预检、启动和验证；新版本没有通过验证时自动回到上一个发布包。
+基础镜像、容器编排或数据库结构有变化的发布包不能原地安装（工具会列出全部原因），仍要全新部署。完整步骤、备份与
+快照的位置、被拒绝和回退时的行为见 [PRODUCTION-DEPLOY.md](PRODUCTION-DEPLOY.md) 的「更换发布包（原地升级）」。
 
 ## 停止、备份与审计
 

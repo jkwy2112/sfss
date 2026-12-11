@@ -811,6 +811,41 @@ def set_access_policy(data_dir: str, management: str = None, landing_green: str 
             "access_policy": written}
 
 
+RELEASE_CHANGES = {"upgraded": "platform.release.upgraded", "rolled_back": "platform.release.rolled_back"}
+
+
+def record_release_change(data_dir: str, action: str, previous: str, release: str, backup_sha256: str = "") -> dict:
+    """把主机上的发布包变更记入审计日志：管理台的审计页据此显示何时从哪个版本换到了哪个版本。
+
+    只用于原地升级（数据库结构不变的升级）及其回退，由部署工具在核心停止时调用。除了这条审计记录，不改动任何数据。
+    """
+    event = RELEASE_CHANGES.get(action)
+    if not event:
+        raise OperationError(f"未知的发布包变更类型: {action}")
+    for label, value in (("原发布编号", previous), ("新发布编号", release)):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value or ""):
+            raise OperationError(f"{label}不合法")
+    root = Path(data_dir)
+    db_path = root / "sfss.db"
+    if not db_path.is_file():
+        raise OperationError(f"数据库不存在: {db_path}")
+    lock = acquire_runtime_lock(root)
+    try:
+        details = {"previous": previous, "release": release}
+        if backup_sha256:
+            if not re.fullmatch(r"[0-9a-f]{64}", backup_sha256):
+                raise OperationError("备份摘要必须是 64 位十六进制")
+            details["backup_sha256"] = backup_sha256
+        store = Store(db_path)
+        store.transaction_audited((), audit={
+            "request_id": f"release-change-{int(time.time())}", "actor": "system", "action": event,
+            "object_id": "release", "outcome": "success", "source_zone": "local", "remote_addr": "local",
+            "details": details})
+    finally:
+        lock.close()
+    return {"status": "recorded", "action": event, "data_dir": str(root), **details}
+
+
 def main():
     parser = argparse.ArgumentParser(description="SFSS offline integrity and backup operations")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -827,6 +862,12 @@ def main():
     access_set_parser.add_argument("--landing-green-cidrs", help="comma-separated source networks the landing entry sends to the green portal")
     access_set_parser.add_argument("--landing-red-cidrs", help="comma-separated source networks the landing entry sends to the red portal")
     access_set_parser.add_argument("--initial", action="store_true", help="record the deployment values only when no record exists; never overwrite")
+    release_parser = commands.add_parser("record-release-change")
+    release_parser.add_argument("--data-dir", required=True)
+    release_parser.add_argument("--action", choices=tuple(RELEASE_CHANGES), required=True)
+    release_parser.add_argument("--previous", required=True, help="release installed before the change")
+    release_parser.add_argument("--release", required=True, help="release installed after the change")
+    release_parser.add_argument("--backup-sha256", default="", help="SHA-256 of the backup taken before an upgrade")
     fingerprint_parser = commands.add_parser("config-fingerprint"); fingerprint_parser.add_argument("--data-dir")
     migrate_parser = commands.add_parser("migrate"); migrate_parser.add_argument("--data-dir", required=True)
     backup_parser = commands.add_parser("backup"); backup_parser.add_argument("--data-dir", required=True); backup_parser.add_argument("--output", required=True)
@@ -860,6 +901,8 @@ def main():
         elif args.command == "set-access-policy":
             result = set_access_policy(args.data_dir, args.management_cidrs, args.landing_green_cidrs,
                                        args.landing_red_cidrs, args.initial)
+        elif args.command == "record-release-change":
+            result = record_release_change(args.data_dir, args.action, args.previous, args.release, args.backup_sha256)
         elif args.command == "migrate": result = migrate_data(Path(args.data_dir))
         elif args.command == "config-fingerprint":
             settings = Settings.from_env()

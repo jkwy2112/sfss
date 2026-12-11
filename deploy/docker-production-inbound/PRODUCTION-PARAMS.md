@@ -16,7 +16,7 @@
 | `HOST_SECRETS_DIR` | 必填 | 绝对、规范化、无符号链接的秘密目录，位于仓库外且与状态目录分离。不要把秘密放进答案文件或数据目录。 |
 | `HOST_TLS_DIR` | 必填 | 绝对、规范化的 TLS 输入目录。`blue/` 提供 `server.pem`、`server-key.pem`、`client-ca.pem`、`client-ca.crl.pem`；`green/`、`red/`、`admin/` 各自提供这四类内部文件以及企业 CA 签发的 `server.pem`、`server-key.pem`；`landing/` 提供 `server.pem`、`server-key.pem`。工具按运行要求复制并设定所有权/权限。 |
 | `STACK_DIR` | 必填（总入口） | 部署工具的私有工作目录：企业证书私钥、内部 CA 私钥、证书申请与更换的暂存区。绝对路径，与状态目录、秘密目录互不包含，保持 `0700`。 |
-| `SFSS_RELEASE_ID` | 必填 | 此部署的发布标识，禁止保留 `CHANGE-ME`。 |
+| `SFSS_RELEASE_ID` | 必填 | 此部署的发布标识，禁止保留 `CHANGE-ME`。原地升级（`stack.sh upgrade-release`）由工具把这一行改写成新发布包的编号，其余应答不变。 |
 | `SFSS_BOOTSTRAP_ADMINS` | 可选 | 平台引导管理员的身份源用户名（逗号分隔）；列出的账号首次登录即成为平台管理员。留空（推荐）则域用户不会成为管理员，管理员只有主机上创建的本地 `admin`，网页上也不能把域用户设为管理员。 |
 | `SFSS_AUTH_BACKEND` | 固定 `oidc` | 登录只经身份源（授权码 + PKCE）。LDAP 直连认证已移除。 |
 | `SFSS_SSO_ISSUER_URL` | 必填 | 身份源的 HTTPS issuer：`https://<主机名>[:端口]/realms/<realm名>`。浏览器和核心经它访问 Keycloak，核心所在主机必须能出站访问。只接受 HTTPS。 |

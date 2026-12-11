@@ -11,7 +11,7 @@ from sfss.db import Store
 from sfss.jobs import InlineJobQueue
 from sfss.operations import (OperationError, acquire_runtime_lock, backup, config_fingerprint,
                              export_audit, init_admin, initialize_data, migrate_data, preflight, release_manifest,
-                             restore, revoke_local_password, verify_audit_export, verify_data)
+                             record_release_change, restore, revoke_local_password, verify_audit_export, verify_data)
 from sfss.auth import AuthenticationError, LocalAuthenticator
 from sfss.scanners import MockScanner
 from sfss.service import SFSSService
@@ -231,6 +231,33 @@ class OperationsTest(unittest.TestCase):
         strict = preflight(self.service.settings)
         self.assertEqual("degraded", strict["status"])
         self.assertIn("configuration", strict["failed_checks"])
+
+    def test_record_release_change_only_adds_an_audit_event(self):
+        """发布包变更（原地升级及其回退）只增加一条审计记录，不改动任何数据；类型、编号或摘要不合法时拒绝。"""
+        tables = ("users", "objects", "system_config", "auth_sessions")
+        counts = lambda: {name: self.service.store.one(f"SELECT COUNT(*) AS n FROM {name}")["n"] for name in tables}
+        before = counts()
+        upgraded = record_release_change(str(self.root), "upgraded", "REL-A", "REL-B", "a" * 64)
+        self.assertEqual(("recorded", "platform.release.upgraded"), (upgraded["status"], upgraded["action"]))
+        event = self.service.store.one(
+            "SELECT actor, action, outcome, source_zone, details FROM audit_events ORDER BY id DESC LIMIT 1")
+        self.assertEqual(("system", "platform.release.upgraded", "success", "local"),
+                         (event["actor"], event["action"], event["outcome"], event["source_zone"]))
+        self.assertEqual({"previous": "REL-A", "release": "REL-B", "backup_sha256": "a" * 64}, json.loads(event["details"]))
+        self.assertEqual(before, counts())                                     # 除了审计记录（及其链），什么都没变
+        record_release_change(str(self.root), "rolled_back", "REL-B", "REL-A")
+        rolled = self.service.store.one("SELECT action, details FROM audit_events ORDER BY id DESC LIMIT 1")
+        self.assertEqual(("platform.release.rolled_back", {"previous": "REL-B", "release": "REL-A"}),
+                         (rolled["action"], json.loads(rolled["details"])))
+        for arguments, message in ((("unknown", "REL-A", "REL-B"), "未知的发布包变更类型"),
+                                   (("upgraded", "bad id!", "REL-B"), "不合法"),
+                                   (("rolled_back", "REL-B", "REL-A", "xyz"), "备份摘要")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(OperationError, message):
+                record_release_change(str(self.root), *arguments)
+        self.assertEqual(2, self.service.store.one(
+            "SELECT COUNT(*) AS n FROM audit_events WHERE action LIKE 'platform.release.%'")["n"])
+        self.assertEqual(self.service.store.one("SELECT COUNT(*) AS n FROM audit_events")["n"],
+                         self.service.store.verify_audit_chain()["events"])           # 审计链覆盖全部事件，仍然完整
 
     def test_offline_migrate_retires_ldap_sync_without_touching_users_or_leaking_secrets(self):
         """v11 → v12：清除 LDAP 同步的表/列/配置键并留审计；同步导入的用户原样保留。"""

@@ -6,10 +6,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -421,6 +423,271 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--management-cidrs", "10.20.10.0/24",
                           "--landing-green-cidrs", "", "--landing-red-cidrs", ""), calls[3])
         self.assertEqual(original, (deployment.config / "core.env").read_text())
+
+    # ---- 原地升级：换发布包而不重置数据 ----------------------------------------------------------------
+
+    def upgrade_fixture(self):
+        """一个已部署并封存的发布包 A；candidate() 可以在同一份部署上写出任意多个候选发布包 B。"""
+        deployment, lock, fake = self.access_policy_fixture()
+        self.initialized(deployment)
+
+        def document(letter):
+            return {"Id": "sha256:" + letter * 64, "Os": "linux", "Architecture": "amd64", "Created": "2026-12-11T00:00:00Z",
+                    "Config": {"Labels": {"qa.release": letter}}, "RootFS": {"Type": "layers", "Layers": []}}
+        images = {"sfss-release/core:rel-a": document("1"), "sfss-release/core:rel-b": document("9"),
+                  "sfss-release/updater:rel-a": document("2"), "sfss-release/updater:rel-b": document("2")}
+        fingerprint = lambda reference: DEPLOY.Deployment.image_fingerprint(images[reference])
+        first, second = "rel-2026.11.25-01", "rel-2026.12.11-99"       # 前者是应答文件里的发布编号：已部署的就是它
+        installed = {"format": 1, "release_id": first, "source_sha256": "a" * 64, "python": "3.12.12",
+                     "CORE_IMAGE": images["sfss-release/core:rel-a"]["Id"],
+                     "CORE_IMAGE_FINGERPRINT": fingerprint("sfss-release/core:rel-a"),
+                     "UPDATER_IMAGE": images["sfss-release/updater:rel-a"]["Id"],
+                     "UPDATER_IMAGE_FINGERPRINT": fingerprint("sfss-release/updater:rel-a")}
+        for name in ("PYTHON_IMAGE", "NGINX_IMAGE", "CLAMAV_IMAGE"):
+            installed[name], installed[name + "_ID"] = lock[name], lock[name + "_ID"]
+            installed[name + "_FINGERPRINT"] = name[0].lower() * 64
+        released = {**installed, "release_id": second, "source_sha256": deployment.build_source_sha256(),
+                    "CORE_IMAGE": images["sfss-release/core:rel-b"]["Id"],
+                    "CORE_IMAGE_FINGERPRINT": fingerprint("sfss-release/core:rel-b"),
+                    "CORE_IMAGE_REF": "sfss-release/core:rel-b", "UPDATER_IMAGE_REF": "sfss-release/updater:rel-b"}
+        deployment.save_lock(installed)
+        seal = {"compose.yaml": DEPLOY.sha(DEPLOY.HERE / "compose.yaml"), "core.env": "0" * 64}
+        (deployment.config / "deployment.lock.json").write_text(json.dumps(seal))
+        return SimpleNamespace(deployment=deployment, installed=installed, released=released, images=images, fake=fake,
+                               seal=seal, first=first, second=second)
+
+    @staticmethod
+    def upgrade_patches(fixture, trace, backup, **behaviour):
+        """升级用到的全部外部依赖的替身：Docker、一次性容器、备份、封存与预检。trace 按顺序记下每一步。"""
+
+        def admin(*args):
+            trace.append(("admin",) + args)
+            if "admin" in behaviour: raise behaviour["admin"]
+            return {"status": "ok"}
+
+        def preflight():
+            trace.append(("preflight",))
+            return behaviour.get("preflight", {"status": "ok", "production_candidate": True})
+
+        def inspected(reference):
+            if reference not in fixture.images: raise ValueError(f"image is not available locally: {reference}")
+            return fixture.images[reference]
+
+        deployment = fixture.deployment
+        return {
+            "lock": patch.object(deployment, "lock", return_value=fixture.installed),
+            "offline": patch.object(deployment, "offline"),
+            "run": patch.object(DEPLOY, "run", side_effect=fixture.fake),
+            "inspected": patch.object(deployment, "inspected", side_effect=inspected),
+            "schema": patch.object(deployment, "image_schema_version", side_effect=behaviour.get("schema", [15, 15])),
+            "export": patch.object(deployment, "export", side_effect=lambda *args: trace.append(("export",) + args) or backup),
+            "fingerprint": patch.object(deployment, "fingerprint", side_effect=lambda: trace.append(("fingerprint",))),
+            "preflight": patch.object(deployment, "preflight", side_effect=preflight),
+            "admin": patch.object(deployment, "admin", side_effect=admin),
+        }
+
+    UPGRADE_FILES = ("images.lock.json", "compose.env", "core.env", "deployment.lock.json")
+
+    def upgrade_files(self, deployment):
+        return {name: (deployment.config / name).read_bytes() for name in self.UPGRADE_FILES}
+
+    def candidate(self, name, released, **changes):
+        """写一份候选发布包的镜像锁：同一个已部署的发布包可以面对多个候选。"""
+        file = self.root / f"{name}.images.lock.json"
+        file.write_text(json.dumps({**released, **changes}))
+        return str(file), DEPLOY.sha(file)
+
+    def test_upgrade_release_installs_the_new_core_and_keeps_everything_else(self):
+        fixture = self.upgrade_fixture()
+        deployment = fixture.deployment
+        trace, backup = [], {"sha256": "c" * 64, "output": "/var/backups/sfss-inbound/upgrade.tar"}
+        with ExitStack() as stack:
+            patchers = self.upgrade_patches(fixture, trace, backup)
+            handles = {name: stack.enter_context(patcher) for name, patcher in patchers.items()}
+            result = deployment.upgrade_release(*self.candidate("REL-B", fixture.released))
+        # 顺序：停机备份 → 重新渲染（先读数据库里的访问白名单）→ 重新封存 → 记审计 → 预检
+        self.assertEqual(["export", "admin", "fingerprint", "admin", "preflight"], [item[0] for item in trace])
+        self.assertEqual("backup", trace[0][1])                                            # 不给路径：默认位置，文件名带两个发布编号
+        self.assertRegex(trace[0][2], r"/var/backups/sfss-inbound/upgrade-rel-2026\.11\.25-01-rel-2026\.12\.11-99-\d{8}T\d{6}Z\.tar")
+        self.assertEqual("show-access-policy", trace[1][1])
+        self.assertEqual(("admin", "record-release-change", "--data-dir", "/srv/sfss-inbound", "--action", "upgraded",
+                          "--previous", fixture.first, "--release", fixture.second, "--backup-sha256", "c" * 64), trace[3])
+        self.assertEqual([fixture.installed["CORE_IMAGE"], fixture.images["sfss-release/core:rel-b"]["Id"]],
+                         [call.args[0] for call in handles["schema"].call_args_list])      # 比较的是新旧核心镜像
+        core = fixture.images["sfss-release/core:rel-b"]["Id"]
+        on_disk = json.loads((deployment.config / "images.lock.json").read_text())
+        self.assertEqual((fixture.second, core, core), (on_disk["release_id"], on_disk["CORE_IMAGE"], on_disk["CORE_IMAGE_ID"]))
+        self.assertEqual(fixture.installed["PYTHON_IMAGE"], on_disk["PYTHON_IMAGE"])            # 基础镜像原样保留
+        compose = dict(line.split("=", 1) for line in (deployment.config / "compose.env").read_text().splitlines())
+        self.assertEqual(core, compose["CORE_IMAGE"])
+        self.assertIn(f"SFSS_RELEASE_ID={fixture.second}\n", self.answers.read_text())            # 应答文件只改这一行
+        self.assertEqual(fixture.second, deployment.values["SFSS_RELEASE_ID"])
+        self.assertIn(f"SFSS_RELEASE_ID={fixture.second}\n", (deployment.config / "core.env").read_text())
+        self.assertEqual({"previous": fixture.first, "release": fixture.second, "backup": backup, "status": "ok"},
+                         {key: result[key] for key in ("previous", "release", "backup", "status")})
+        snapshot = Path(result["snapshot"])                                                  # 回退要恢复的就是这份快照
+        self.assertTrue(deployment.state / "changes" in snapshot.parents)
+        self.assertEqual(fixture.first, json.loads((snapshot / "config" / "images.lock.json").read_text())["release_id"])
+        self.assertIn(f"SFSS_RELEASE_ID={fixture.first}\n", (snapshot / "answers.env").read_text())
+        self.assertEqual(0o600, (snapshot / "answers.env").stat().st_mode & 0o777)
+
+    def test_upgrade_release_refuses_anything_outside_its_envelope_before_touching_the_deployment(self):
+        fixture = self.upgrade_fixture()
+        deployment = fixture.deployment
+
+        def refused(name, changes, reasons, schema=(15, 15), seal=None):
+            if seal is not None: (deployment.config / "deployment.lock.json").write_text(json.dumps(seal))
+            before, answers_before = self.upgrade_files(deployment), self.answers.read_text()
+            trace, backup = [], {"sha256": "c" * 64, "output": "/var/backups/sfss-inbound/upgrade.tar"}
+            with ExitStack() as stack:
+                patchers = self.upgrade_patches(fixture, trace, backup, schema=schema)
+                handles = {key: stack.enter_context(patcher) for key, patcher in patchers.items()}
+                with self.assertRaisesRegex(ValueError, "cannot be installed in place") as error:
+                    deployment.upgrade_release(*self.candidate(name, fixture.released, **changes))
+                for reason in reasons: self.assertIn(reason, str(error.exception))
+                handles["export"].assert_not_called()                 # 什么都没动：连备份都没做
+                self.assertEqual(before, self.upgrade_files(deployment))
+                self.assertEqual(answers_before, self.answers.read_text())
+                return handles["schema"], str(error.exception)
+
+        # 每一条原因都列出来，一次看完；新核心镜像没有加载时，谈不上数据库结构
+        probe, message = refused(
+            "many-reasons",
+            dict(NGINX_IMAGE_FINGERPRINT="f" * 64, S3_IMAGE="sha256:" + "5" * 64, S3_IMAGE_FINGERPRINT="e" * 64,
+                 source_sha256="0" * 64, CORE_IMAGE_REF="sfss-release/core:not-loaded"),
+            ("NGINX_IMAGE differs", "S3_IMAGE is selected in only one", "run the new release's own kit",
+             "compose.yaml differs", "image is not available locally"),
+            seal={"compose.yaml": "0" * 64})
+        probe.assert_not_called()
+        self.assertNotIn("database schema", message)
+        (deployment.config / "deployment.lock.json").write_text(json.dumps(fixture.seal))
+        refused("same", dict(release_id=fixture.first), ("already the installed release",))
+        refused("tampered", dict(CORE_IMAGE_FINGERPRINT="0" * 64), ("loaded image content differs",))
+        refused("unnamed", dict(release_id="CHANGE-ME"), ("no valid release ID",))
+        refused("migrating", dict(), ("database schema changes from version 15 to 16",), schema=(15, 16))
+        # 读不出结构版本（例如镜像里的应用根本起不来）：与其它原因一起列出，异常不盖掉已经查到的原因
+        refused("unreadable", dict(source_sha256="0" * 64),
+                ("run the new release's own kit", "schema version of a core image could not be read", "does not start"),
+                schema=ValueError("the application in the image does not start"))
+        with patch.object(deployment, "lock", return_value=fixture.installed), patch.object(deployment, "offline"), \
+             patch.object(deployment, "export") as exporter:
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):                 # 摘要不符：连内容都不读
+                target, _ = self.candidate("REL-B", fixture.released)
+                deployment.upgrade_release(target, "0" * 64)
+            exporter.assert_not_called()
+        self.assertEqual(fixture.first, deployment.values["SFSS_RELEASE_ID"])
+
+    def test_image_schema_version_runs_an_expression_the_application_really_satisfies(self):
+        """探测命令在真实源码上执行一遍：镜像里装的就是同一份源码。SCHEMA_VERSION 是 Store 的类属性——
+        此前表达式按模块级名字导入，真实镜像上每次升级都在这一步失败，而这里的测试把整个探测替换掉了。"""
+        from sfss.db import Store
+        deployment = DEPLOY.Deployment(self.answers)
+        image = "sha256:" + "1" * 64
+        with patch.object(DEPLOY, "run", return_value=str(Store.SCHEMA_VERSION)) as run:   # run() 返回去掉首尾空白的输出
+            self.assertEqual(Store.SCHEMA_VERSION, deployment.image_schema_version(image))
+        command = run.call_args.args[0]
+        self.assertEqual(("none", "10001:10001", image, DEPLOY.Deployment.SCHEMA_PROBE),
+                         (command[command.index("--network") + 1], command[command.index("--user") + 1],
+                          command[-3], command[-1]))
+        self.assertIn("--read-only", command)
+        result = subprocess.run([sys.executable, "-c", command[-1]], cwd=ROOT, capture_output=True, text=True,
+                                env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+        self.assertEqual((0, str(Store.SCHEMA_VERSION)), (result.returncode, result.stdout.strip()), result.stderr)
+        with patch.object(DEPLOY, "run", side_effect=subprocess.CalledProcessError(1, "docker")):
+            with self.assertRaisesRegex(ValueError, "does not start"):
+                deployment.image_schema_version(image)
+        with patch.object(DEPLOY, "run", return_value="Traceback (most recent call last)"):
+            with self.assertRaisesRegex(ValueError, "does not report"):
+                deployment.image_schema_version(image)
+
+    def test_upgrade_release_restores_the_installed_release_when_a_later_step_fails(self):
+        fixture = self.upgrade_fixture()
+        deployment = fixture.deployment
+        target = self.candidate("REL-B", fixture.released)
+        before, answers_before = self.upgrade_files(deployment), self.answers.read_text()
+        for step, behaviour in (("rendering", {"admin": subprocess.CalledProcessError(125, "docker compose run")}),
+                                ("preflight", {"preflight": {"status": "degraded", "production_candidate": False,
+                                                             "failed_checks": ["scanners"]}})):
+            with self.subTest(step=step):
+                trace, backup = [], {"sha256": "c" * 64, "output": "/var/backups/sfss-inbound/upgrade.tar"}
+                with ExitStack() as stack:
+                    for patcher in self.upgrade_patches(fixture, trace, backup, **behaviour).values():
+                        stack.enter_context(patcher)
+                    with self.assertRaisesRegex(ValueError, "release upgrade failed and was rolled back "
+                                                            "\\(the previous release is installed again\\)"):
+                        deployment.upgrade_release(*target, "/var/backups/chosen.tar")     # 指定的备份路径原样使用
+                self.assertEqual(("export", "backup", "/var/backups/chosen.tar"), trace[0])
+                # 不留下“镜像锁是新值、其余是旧值”的半成品：配置目录与应答文件都回到升级前
+                self.assertEqual(before, self.upgrade_files(deployment))
+                self.assertEqual(answers_before, self.answers.read_text())
+                self.assertEqual(fixture.first, deployment.values["SFSS_RELEASE_ID"])
+
+    def test_rollback_release_puts_the_previous_release_back_and_records_it(self):
+        fixture = self.upgrade_fixture()
+        deployment = fixture.deployment
+        trace, backup = [], {"sha256": "c" * 64, "output": "/var/backups/sfss-inbound/upgrade.tar"}
+        with ExitStack() as stack:
+            for patcher in self.upgrade_patches(fixture, trace, backup).values():
+                stack.enter_context(patcher)
+            result = deployment.upgrade_release(*self.candidate("REL-B", fixture.released))
+        self.assertEqual(fixture.second, json.loads((deployment.config / "images.lock.json").read_text())["release_id"])
+        calls = []
+
+        def admin(*args):
+            calls.append(args)
+            return {"status": "ok"}
+
+        with patch.object(deployment, "lock", return_value=fixture.installed), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", side_effect=lambda args, **kwargs: calls.append(tuple(args[-2:])) or ""), \
+             patch.object(deployment, "admin", side_effect=admin):
+            rolled = deployment.rollback_release(result["snapshot"])
+        self.assertEqual(("stop", "core"), calls[0])                              # 先停掉没有通过验证的新核心
+        self.assertEqual(("record-release-change", "--data-dir", "/srv/sfss-inbound", "--action", "rolled_back",
+                          "--previous", fixture.second, "--release", fixture.first), calls[1])
+        self.assertEqual(("rolled back", fixture.second, fixture.first, []),
+                         (rolled["status"], rolled["previous"], rolled["release"], rolled["problems"]))
+        on_disk = json.loads((deployment.config / "images.lock.json").read_text())
+        self.assertEqual((fixture.first, fixture.installed["CORE_IMAGE"]), (on_disk["release_id"], on_disk["CORE_IMAGE"]))
+        self.assertIn(f"SFSS_RELEASE_ID={fixture.first}\n", self.answers.read_text())
+        self.assertEqual(fixture.first, deployment.values["SFSS_RELEASE_ID"])
+        self.assertIn(f"SFSS_RELEASE_ID={fixture.first}\n", (deployment.config / "core.env").read_text())
+        # 审计写不进去也不耽误恢复：如实报告
+        with patch.object(deployment, "lock", return_value=fixture.installed), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", return_value=""), \
+             patch.object(deployment, "admin", side_effect=ValueError("sfss-admin failed")):
+            rolled = deployment.rollback_release(result["snapshot"])
+        self.assertEqual(["the rollback is not in the audit log: sfss-admin failed"], rolled["problems"])
+        self.assertEqual(fixture.first, json.loads((deployment.config / "images.lock.json").read_text())["release_id"])
+        with patch.object(deployment, "admin") as admin:
+            with self.assertRaisesRegex(ValueError, "needs the snapshot directory"):
+                deployment.rollback_release(self.root)
+            admin.assert_not_called()
+
+    def test_release_upgrade_cli(self):
+        self.upgrade_fixture()
+        with patch.object(DEPLOY.Deployment, "upgrade_release", return_value={"status": "ok"}) as upgrade, \
+             patch.object(DEPLOY.Deployment, "rollback_release", return_value={"status": "rolled back"}) as rollback, \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            prefix = ["--env", str(self.answers)]
+            self.assertEqual(0, DEPLOY.main(prefix + ["upgrade-release", "--image-lock", "/root/b.json", "--expected-sha256", "d" * 64]))
+            upgrade.assert_called_once_with("/root/b.json", "d" * 64, None)
+            self.assertEqual("ok", json.loads(out.getvalue().strip().splitlines()[-1])["status"])
+            out.seek(0); out.truncate()
+            self.assertEqual(0, DEPLOY.main(prefix + ["upgrade-release", "--image-lock", "/root/b.json", "--expected-sha256", "d" * 64,
+                                                      "--backup-output", "/var/backups/chosen.tar"]))
+            upgrade.assert_called_with("/root/b.json", "d" * 64, "/var/backups/chosen.tar")
+            out.seek(0); out.truncate()
+            self.assertEqual(0, DEPLOY.main(prefix + ["rollback-release", "--snapshot", "/state/changes/upgrade-1"]))
+            rollback.assert_called_once_with("/state/changes/upgrade-1")
+            for arguments, detail in ((["upgrade-release", "--image-lock", "/root/b.json"], "requires --image-lock and --expected-sha256"),
+                                      (["rollback-release"], "requires --snapshot"),
+                                      (["fingerprint", "--snapshot", "/state/changes/upgrade-1"], "available only with rollback-release"),
+                                      (["fingerprint", "--backup-output", "/var/backups/x.tar"], "available only with upgrade-release")):
+                out.seek(0); out.truncate()
+                self.assertEqual(1, DEPLOY.main(prefix + arguments))
+                reply = json.loads(out.getvalue().strip().splitlines()[-1])
+                self.assertEqual("error", reply["status"])
+                self.assertIn(detail, reply["detail"])
 
     def test_zone_portals_carry_the_approver_to_do_and_decisions(self):
         """平台内审批的审批人是域用户，在绿区、红区门户处理待办：带外发的区域网关模板（独立部署包的

@@ -683,6 +683,78 @@ class Stack:
         log("白名单已写入数据库并生效：改动已记入审计日志，管理台「传输配置」里的“访问来源”随即显示新值")
         return result
 
+    def upgrade_release(self, image_lock, expected_sha256, backup_output, confirmed):
+        """更换发布包而不重置数据（原地升级）：停服 → 停机备份 → 换核心镜像、重新渲染并封存 → 预检 → 启动 → 验证。
+
+        只适用于两个发布包之间仅有核心与更新器镜像不同的情况；基础镜像、容器编排或数据库结构有变化的发布包仍需
+        全新部署，manage.sh 会列出不能原地升级的原因。新版本没有通过验证时自动回到上一个发布包。服务中断约 2 到 3 分钟。
+        """
+        require(os.geteuid() == 0,
+                "upgrade-release must be run as root on this host: the release can only be changed on the host")
+        require(image_lock and expected_sha256, "nothing to install: pass --image-lock and --expected-sha256")
+        installed = json.loads((self.config / "images.lock.json").read_text()).get("release_id")
+        try:
+            release = json.loads(Path(image_lock).read_text()).get("release_id")
+        except (OSError, ValueError):
+            release = None
+        log(f"发布包：{installed} → {release}（原地升级：数据、账号、证书与秘密都保留）")
+        log(f"升级前先做停机备份：{backup_output or '/var/backups/sfss-inbound/ 下的默认文件名'}")
+        if not confirmed:
+            require(sys.stdin.isatty(), "refusing to change the release without confirmation; rerun with --yes")
+            answer = input("停机备份并升级（服务中断约 2 到 3 分钟）？输入 yes 继续: ").strip().lower()
+            require(answer == "yes", "cancelled: nothing was changed")
+        step("停止服务（保留数据）")
+        self.stop()
+        step("停机备份；换上新发布包的镜像，重新渲染并封存配置")
+        try:
+            result = self.manage("upgrade-release", "--image-lock", image_lock, "--expected-sha256", expected_sha256,
+                                 *(["--backup-output", backup_output] if backup_output else []), output=True)
+        except DeployError as exc:
+            # 没换成（例如这个发布包需要全新部署），或 manage.sh 中途失败并已恢复成升级前的样子：
+            # 把上一个发布包启动回来，不让服务停在停止状态；原因照常报告。
+            step(f"发布包没有更换，重新启动 {installed}")
+            try:
+                self.manage("up", output=True)
+                self.wait_healthy()
+            except (DeployError, OSError, ValueError) as restart:
+                raise DeployError(f"the release was not changed ({exc}) and {installed} did not start again "
+                                  f"({restart}): the service is stopped. Fix the cause, then run 'start'") from exc
+            raise DeployError(f"the release was not changed and {installed} is running again. Cause: {exc}") from exc
+        try:
+            step("生产预检并启动新版本")
+            self.manage("up", output=True)
+            self.wait_healthy()
+            step("验证新版本")
+            self.verify()
+            status, _, body, _ = self.get("admin", "/ready")
+            running = json.loads(body or b"{}").get("configuration", {}).get("release_id") if status == 200 else None
+            require(running == result["release"], f"the running core reports release {running}, not {result['release']}")
+        except (DeployError, OSError, ValueError) as exc:
+            log(f"新版本没有通过验证：{exc}")
+            step("回到上一个发布包：恢复升级前的镜像锁、配置与应答文件")
+            try:
+                rolled = self.manage("rollback-release", "--snapshot", result["snapshot"], output=True)
+                for problem in rolled.get("problems") or []:
+                    log(f"回退时有问题：{problem}")
+                self.manage("up", output=True)
+                self.wait_healthy()
+            except (DeployError, OSError, ValueError) as rollback:
+                raise DeployError(f"release upgrade to {result['release']} failed ({exc}) and the rollback failed too "
+                                  f"({rollback}); the service is stopped. Snapshot: {result['snapshot']}; "
+                                  f"data backup: {result['backup']['output']}") from rollback
+            # 上一个发布包已恢复并运行。此后的验证若仍失败，原因就不在新发布包上（例如身份服务暂时不可达）：附带报告。
+            try:
+                self.verify()
+                still_failing = ""
+            except DeployError as remaining:
+                still_failing = f" Verification still fails after the rollback, so for a reason of its own: {remaining}"
+            raise DeployError(f"release upgrade to {result['release']} did not pass verification and was rolled back to "
+                              f"{result['previous']}; that release is running again. Cause: {exc}.{still_failing} "
+                              f"Data backup taken before the upgrade: {result['backup']['output']}") from exc
+        backup = result["backup"]
+        log(f"已从 {result['previous']} 升级到 {result['release']}，数据保留。停机备份：{backup['output']}（SHA-256 {backup['sha256']}）")
+        return result
+
 
 COMMANDS = {
     "check-host": "只读体检：应答文件、操作系统、Docker、目录、端口、DNS、部署输入",
@@ -705,6 +777,7 @@ COMMANDS = {
     "revoke-local-password": "撤销一个账号的本地口令：--username <账号>（此后只能经企业 SSO 登录）",
     "access-policy": "显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段；网页只读）",
     "set-access-policy": "修改网络访问白名单（只能以 root 在本机执行）：--management-cidrs 与/或 --landing-green-cidrs + --landing-red-cidrs；写入数据库、重新渲染并重启",
+    "upgrade-release": "更换发布包而不重置数据（原地升级，只能以 root 在本机执行）：--image-lock <新发布包的 images.lock.json> --expected-sha256 <摘要>；停机备份、换核心镜像、重新渲染封存、启动并验证，未通过验证自动回退",
 }
 
 
@@ -741,6 +814,11 @@ def main(argv=None):
             sub.add_argument("--grace", type=int, default=300, help="seconds to wait for in-flight transfers before stopping")
         if name == "revoke-local-password":
             sub.add_argument("--username", required=True, help="account whose local password is removed")
+        if name == "upgrade-release":
+            sub.add_argument("--image-lock", required=True, help="images.lock.json of the new release, whose images are already loaded with docker load")
+            sub.add_argument("--expected-sha256", required=True, help="independently approved SHA-256 of that image lock")
+            sub.add_argument("--backup-output", help="new absolute path of the data backup taken before the upgrade")
+            sub.add_argument("--yes", action="store_true", help="apply without the interactive confirmation")
         if name == "set-access-policy":
             sub.add_argument("--management-cidrs", help="comma-separated networks allowed to reach the management console and /admin on the landing entry")
             sub.add_argument("--landing-green-cidrs", help="comma-separated source networks the landing entry sends to the green portal")
@@ -798,6 +876,8 @@ def main(argv=None):
             stack.access_policy()
         elif args.command == "set-access-policy":
             stack.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs, args.yes)
+        elif args.command == "upgrade-release":
+            stack.upgrade_release(args.image_lock, args.expected_sha256, args.backup_output, args.yes)
     except DeployError as exc:
         print(f"\nERROR: {exc}", file=sys.stderr, flush=True)
         return 1

@@ -98,6 +98,9 @@ AUDIT_ACTIONS: Dict[str, str] = {
     'admin.user.approver': '变更审批员',
     'outbound.policy.update': '更新外发策略',
     'platform.network_policy.update': '修改上传来源白名单',
+    # 主机上的发布包变更（原地升级及其回退），由部署工具写入
+    'platform.release.upgraded': '升级发布包（原地升级）',
+    'platform.release.rolled_back': '回退发布包（原地升级未通过验证）',
     'request.denied': '请求拒绝',
     'upload.session.create': '创建分片上传',
     'upload.session.read': '查看上传会话',

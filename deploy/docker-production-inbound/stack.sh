@@ -15,6 +15,7 @@
 # 运行维护:
 #   status | start | stop | backup | export-audit | restore-drill | renew | pki rotate | admin-password | smtp-password
 #   revoke-local-password --username <账号> | access-policy | set-access-policy（仅 root；网络访问白名单）
+#   upgrade-release（仅 root；更换发布包而不重置数据）
 #
 # 参数说明见 answers.production.env.example 与 PRODUCTION-DEPLOY.md；逐命令帮助: ./stack.sh --help
 set -euo pipefail

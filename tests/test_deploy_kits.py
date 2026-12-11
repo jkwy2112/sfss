@@ -633,6 +633,126 @@ class StackTests(unittest.TestCase):
                                             "--landing-red-cidrs", "10.2.0.0/16"]))
             factory.return_value.set_access_policy.assert_called_with(None, "10.1.0.0/16", "10.2.0.0/16", False)
 
+    def test_release_upgrade_is_root_only_and_rolls_back_when_the_new_release_does_not_verify(self):
+        """更换发布包而不重置数据只能在主机上以 root 执行：停服 → 停机备份并换核心镜像 → 启动并验证；
+        新版本没有通过验证时自动回到上一个发布包，然后如实报错。"""
+        stack = stack_fixture(self.root)
+        config = Path(stack.values["HOST_STATE_DIR"]) / "config"
+        config.mkdir(parents=True)
+        (config / "images.lock.json").write_text(json.dumps({"release_id": "REL-A"}))
+        lock = self.root / "REL-B.images.lock.json"
+        lock.write_text(json.dumps({"release_id": "REL-B"}))
+        upgraded = {"status": "ok", "previous": "REL-A", "release": "REL-B", "snapshot": "/state/changes/upgrade-1",
+                    "backup": {"output": "/var/backups/x.tar", "sha256": "c" * 64}}
+        calls = []
+
+        def manage(command, *args, **kwargs):
+            calls.append((command, args))
+            return upgraded if command == "upgrade-release" else {"status": "ok"}
+
+        def ready(release):
+            return (200, {}, json.dumps({"configuration": {"release_id": release}}).encode(), None)
+
+        with patch.object(STACK.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(COMMON.DeployError, "run as root"):
+                stack.upgrade_release(str(lock), "d" * 64, "", True)
+        self.assertEqual([], calls)
+        with patch.object(STACK.os, "geteuid", return_value=0), patch.object(STACK.Stack, "stop") as stop, \
+             patch.object(STACK.Stack, "wait_healthy"), patch.object(STACK.Stack, "verify") as verify, \
+             patch.object(STACK.Stack, "manage", side_effect=manage), \
+             patch.object(STACK.Stack, "get", return_value=ready("REL-B")):
+            with self.assertRaisesRegex(COMMON.DeployError, "nothing to install"):
+                stack.upgrade_release("", "", "", True)
+            with patch("sys.stdin.isatty", return_value=False):                      # 非交互且没有 --yes：不做任何事
+                with self.assertRaisesRegex(COMMON.DeployError, "refusing to change"):
+                    stack.upgrade_release(str(lock), "d" * 64, "", False)
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="no"):
+                with self.assertRaisesRegex(COMMON.DeployError, "cancelled"):
+                    stack.upgrade_release(str(lock), "d" * 64, "", False)
+            self.assertEqual([], calls)
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="yes"):
+                self.assertEqual(upgraded, stack.upgrade_release(str(lock), "d" * 64, "", False))
+            stop.assert_called_once_with()
+            self.assertEqual([("upgrade-release", ("--image-lock", str(lock), "--expected-sha256", "d" * 64)), ("up", ())], calls)
+            verify.assert_called_once_with()
+            calls.clear()
+            # 验证不通过：回退并重新启动上一个发布包，然后如实报错（带回退前的数据备份在哪）
+            verify.side_effect = COMMON.DeployError("verify failed: 1 of 30 checks did not pass")
+            # 回退后 verify 仍因同一个原因失败：上一个发布包已在运行，失败原因如实附带报告，不算“回退失败”
+            with self.assertRaisesRegex(COMMON.DeployError, "rolled back to REL-A.*verify failed.*Verification still fails.*x\\.tar"):
+                stack.upgrade_release(str(lock), "d" * 64, "/var/backups/chosen.tar", True)
+            self.assertEqual([("upgrade-release", ("--image-lock", str(lock), "--expected-sha256", "d" * 64,
+                                                   "--backup-output", "/var/backups/chosen.tar")),
+                              ("up", ()),                                                  # 新版本启动过，验证没有通过
+                              ("rollback-release", ("--snapshot", "/state/changes/upgrade-1")), ("up", ())], calls)
+            calls.clear()
+            # 运行中的核心报告的不是新发布包：同样回退；回退后验证通过，报错里就没有附带的问题
+            verify.side_effect = None
+            with patch.object(STACK.Stack, "get", return_value=ready("REL-A")):
+                with self.assertRaisesRegex(COMMON.DeployError, "reports release REL-A, not REL-B") as failed:
+                    stack.upgrade_release(str(lock), "d" * 64, "", True)
+            self.assertNotIn("still fails", str(failed.exception))
+            self.assertEqual(("rollback-release", ("--snapshot", "/state/changes/upgrade-1")), calls[2])
+            calls.clear()
+            # 回退本身也失败：说明服务已停止，并留下快照与备份的位置
+            def failing(command, *args, **kwargs):
+                if command == "rollback-release":
+                    calls.append((command, args))
+                    raise COMMON.DeployError("manage.sh rollback-release failed")
+                return manage(command, *args, **kwargs)
+            verify.side_effect = COMMON.DeployError("verify failed")
+            with patch.object(STACK.Stack, "manage", side_effect=failing):
+                with self.assertRaisesRegex(COMMON.DeployError, "rollback failed too.*service is stopped.*upgrade-1.*x\\.tar"):
+                    stack.upgrade_release(str(lock), "d" * 64, "", True)
+            self.assertEqual([("upgrade-release", ("--image-lock", str(lock), "--expected-sha256", "d" * 64)), ("up", ()),
+                              ("rollback-release", ("--snapshot", "/state/changes/upgrade-1"))], calls)
+
+    def test_release_upgrade_starts_the_previous_release_again_when_the_release_was_not_changed(self):
+        """manage.sh upgrade-release 失败（这个发布包不能原地安装，或中途失败后已恢复成升级前的样子）：
+        服务不能停在停止状态——上一个发布包重新启动，原因照常报告；重新启动也失败时说明服务已停止。"""
+        stack = stack_fixture(self.root)
+        config = Path(stack.values["HOST_STATE_DIR"]) / "config"
+        config.mkdir(parents=True)
+        (config / "images.lock.json").write_text(json.dumps({"release_id": "REL-A"}))
+        lock = self.root / "REL-B.images.lock.json"
+        lock.write_text(json.dumps({"release_id": "REL-B"}))
+        calls = []
+        refused = COMMON.DeployError('manage.sh upgrade-release failed:\n    {"detail": "this release cannot be installed in place: compose.yaml differs"}')
+
+        def manage(command, *args, **kwargs):
+            calls.append((command, args))
+            if command == "upgrade-release": raise refused
+            return {"status": "ok"}
+
+        with patch.object(STACK.os, "geteuid", return_value=0), patch.object(STACK.Stack, "stop"), \
+             patch.object(STACK.Stack, "wait_healthy"), patch.object(STACK.Stack, "manage", side_effect=manage):
+            with self.assertRaisesRegex(COMMON.DeployError, "(?s)REL-A is running again.*cannot be installed in place") as failed:
+                stack.upgrade_release(str(lock), "d" * 64, "", True)
+            self.assertIs(refused, failed.exception.__cause__)                      # 原始原因保留为 cause
+            self.assertEqual([("upgrade-release", ("--image-lock", str(lock), "--expected-sha256", "d" * 64)), ("up", ())], calls)
+            calls.clear()
+
+            def failing(command, *args, **kwargs):
+                calls.append((command, args))
+                raise refused if command == "upgrade-release" else COMMON.DeployError("manage.sh up failed")
+
+            with patch.object(STACK.Stack, "manage", side_effect=failing):
+                with self.assertRaisesRegex(COMMON.DeployError, "(?s)upgrade-release failed.*up failed.*service is stopped.*run 'start'"):
+                    stack.upgrade_release(str(lock), "d" * 64, "", True)
+            self.assertEqual([("upgrade-release", ("--image-lock", str(lock), "--expected-sha256", "d" * 64)), ("up", ())], calls)
+
+    def test_release_upgrade_cli_options(self):
+        with patch.object(STACK, "Stack") as factory:
+            self.assertEqual(0, STACK.main(["--env", "answers", "upgrade-release", "--image-lock",
+                                            "/root/sfss-release-B/images.lock.json", "--expected-sha256", "d" * 64, "--yes"]))
+            factory.return_value.upgrade_release.assert_called_once_with(
+                "/root/sfss-release-B/images.lock.json", "d" * 64, None, True)
+            self.assertEqual(0, STACK.main(["--env", "answers", "upgrade-release", "--image-lock", "l", "--expected-sha256", "e",
+                                            "--backup-output", "/var/backups/b.tar"]))
+            factory.return_value.upgrade_release.assert_called_with("l", "e", "/var/backups/b.tar", False)
+        self.assertIn("upgrade-release", STACK.COMMANDS)
+        self.assertIn("upgrade-release", (ROOT / "deploy/docker-production-inbound/stack.sh").read_text(encoding="utf-8"))
+
     def test_gateways_serve_brand_assets_and_the_theme_script_as_static_files(self):
         """登录页引用 /assets/*.png 与 /theme-init.js。网关白名单不放行时，请求在网关就被 404，logo 显示不出来。"""
         for role in ("green", "red", "admin"):

@@ -67,6 +67,25 @@ docker load --input /root/sfss-release/images.tar
 引用改写为本机的不可变 ID。任何不匹配都不会写入锁文件，也不会开始 `prepare`。不要用重新拉取浮动标签、
 修改锁文件或跳过预检来处理失败。
 
+## 已有部署：原地更换发布包
+
+目标主机已经部署过一个发布包时，新发布包与它之间只有核心镜像和更新器镜像不同（基础镜像、`compose.yaml`、
+数据库结构都相同）就不必全新部署，数据与配置原地保留。发布方在发布说明里写明这三项与上一个发布包相比有没有
+变化；能不能原地安装最终由主机上的工具核对，不能时它列出全部原因，什么都不会改动。
+
+以 root 在目标主机收件：校验、解包、导入镜像与上节相同，只是解包到一个新的目录（上例是 `/opt/sfss-release`，
+这时不要覆盖它），然后**从新发布包自己的工具目录**执行：
+
+```bash
+LOCK_SHA256=$(sha256sum /root/sfss-release/images.lock.json | cut -d' ' -f1)
+cd /opt/sfss-release.new/sfss/deploy/docker-production-inbound
+./stack.sh --env /root/sfss-answers.env upgrade-release \
+  --image-lock /root/sfss-release/images.lock.json --expected-sha256 "$LOCK_SHA256"
+```
+
+命令先做停机备份，再换镜像、重新渲染封存、预检、启动并验证；新版本没有通过验证时自动回到上一个发布包。
+步骤与说明见主手册的「更换发布包（原地升级）」。基础镜像、容器编排或数据库结构有变化的发布包仍按上节全新部署。
+
 ## 签收条件
 
 目标机的 `verify`、管理网段登录和主手册第 8 步的实际绿红区传输必须分别留证。按变更窗口导出审计、
