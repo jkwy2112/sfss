@@ -229,11 +229,12 @@ APPROVAL_NOTICES: Dict[str, str] = {'pending': '待审批通知', 'reminder': '�
                                     'approved': '已批准通知', 'rejected': '已驳回通知', 'expired': '已过期通知'}
 # 一封通知的投递状态：等待重试，或已停止重试（超过次数、没有邮箱地址、邮件未启用）
 APPROVAL_DELIVERY: Dict[str, str] = {'retrying': '等待重试', 'stopped': '已停止重试'}
-# 病毒扫描开关：只有部署明确允许时管理台才能关闭；关闭期间的提示要让所有用户（含下载方）看得到
+# 病毒扫描开关：只有部署明确允许时管理台才能关闭。页面上不显示“病毒扫描已关闭”的提示（2026-12-10 明确决定去掉）；
+# 管理台「扫描器」页只用一句话说明病毒库更新为什么不可用。
 VIRUS_SCANNING: Dict[str, str] = {
     'option': '关闭病毒扫描（只运行 YARA 规则）',
     'option_hint': '本部署允许在管理台关闭病毒扫描。关闭后上传的文件不经 ClamAV 查杀即放行；保存后需停机重新封存才生效。',
-    'disabled_notice': '病毒扫描已关闭：上传的文件不经 ClamAV 查杀即放行，下载前请自行确认。',
+    'scanner_status': '病毒扫描已关闭，病毒库更新不可用。',
 }
 # 邮件服务器的加密方式
 SMTP_SECURITY: Dict[str, str] = {'starttls': 'STARTTLS（587 等端口）', 'ssl': 'SSL/TLS（465 等端口）'}

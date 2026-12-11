@@ -1,7 +1,7 @@
 """病毒扫描开关：生产模式默认必须启用 ClamAV，只有部署在应答文件里明确授权时管理台才能关闭。
 
 规则只有一处判定（scanner_policy.required_scanner_errors）；这里验证使用它的四个地方行为一致——
-启动校验、管理台保存、服务启动时读取数据库里保存的组合、离线预检——以及关闭期间页面能如实反映。
+启动校验、管理台保存、服务启动时读取数据库里保存的组合、离线预检——以及关闭期间接口如实报告状态。
 """
 import hashlib
 import json
@@ -22,7 +22,7 @@ from sfss.server import create_runtime
 from tests import test_http
 
 JSON = {"Content-Type": "application/json"}
-NOTICE = "病毒扫描已关闭：上传的文件不经 ClamAV 查杀即放行，下载前请自行确认。"
+SCANNER_STATUS = "病毒扫描已关闭，病毒库更新不可用。"
 
 
 class StubScanner:
@@ -124,8 +124,8 @@ class RequiredScannerRuleTests(unittest.TestCase):
 
     def test_the_console_wording_is_served_by_the_api(self):
         wording = labels.vocabulary()["virus_scanning"]
-        self.assertEqual({"option", "option_hint", "disabled_notice"}, set(wording))
-        self.assertEqual(NOTICE, wording["disabled_notice"])
+        self.assertEqual({"option", "option_hint", "scanner_status"}, set(wording))   # 页面顶部的提示已去掉，没有对应的词汇
+        self.assertEqual(SCANNER_STATUS, wording["scanner_status"])
         self.assertIn("不经 ClamAV 查杀", wording["option_hint"])
 
 
@@ -254,7 +254,7 @@ class VirusScanningSwitchTests(unittest.TestCase):
             self.assertEqual(["yara"], [scanner.name for scanner in self.service.scanners])
         me = self.me()
         self.assertEqual({"enabled": False, "may_disable": True}, me["virus_scanning"])
-        self.assertEqual(NOTICE, me["labels"]["virus_scanning"]["disabled_notice"])   # 页面顶部的提示文字由接口下发
+        self.assertEqual(SCANNER_STATUS, me["labels"]["virus_scanning"]["scanner_status"])   # 「扫描器」页的状态文字由接口下发
         self.assertEqual(503, self.data_plane())                                    # 和其他配置变更一样：封存前数据面关闭
         event = self.service.store.one(
             "SELECT details FROM audit_events WHERE action='admin.config.update' ORDER BY id DESC LIMIT 1")

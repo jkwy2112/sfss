@@ -167,7 +167,7 @@ ClamAV 使用独立的磁盘临时目录 `scanner-tmp`，权限 `0700`，不依�
 
 生产部署默认不能关闭病毒扫描。确有需要时，在应答文件里设 `SFSS_ALLOW_CLAMAV_DISABLE=yes`（属于封存配置，只能由主机上的
 root 修改），平台管理员才能在管理台「传输配置」里选择“关闭病毒扫描”。关闭期间上传的文件只经 YARA 规则检查即放行，
-所有页面顶部显示提示，操作记入审计日志。步骤见 [PRODUCTION-DEPLOY.md](PRODUCTION-DEPLOY.md) 的「关闭病毒扫描」。
+操作记入审计日志；页面上不显示提示。步骤见 [PRODUCTION-DEPLOY.md](PRODUCTION-DEPLOY.md) 的「关闭病毒扫描」。
 
 ### 扫描失败与隔离原因
 

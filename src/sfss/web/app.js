@@ -41,15 +41,8 @@ function applyLabels(labels){
 }
 function applyVirusScanning(me){
   // 病毒扫描（ClamAV）是否在扫描链里由后端按实际生效的扫描器回答（/v1/me 的 virus_scanning）。
-  // 关闭只可能发生在部署明确允许、且管理员主动操作之后；关闭期间每个页面顶部都显示提示。
+  // 页面上不显示“病毒扫描已关闭”的提示（2026-12-10 明确决定去掉，不要加回）；管理台「扫描器」页据此说明病毒库更新不可用。
   state.virusScanning=!(me.virus_scanning&&me.virus_scanning.enabled===false);
-  state.virusMayDisable=Boolean(me.virus_scanning&&me.virus_scanning.may_disable);
-  renderVirusScanBanner();
-}
-function renderVirusScanBanner(){
-  const banner=$("#virus-scan-banner"); if(!banner) return;
-  const notice=state.virusScanning?"":(((state.labels||{}).virus_scanning)||{}).disabled_notice||"";
-  banner.textContent=notice; banner.hidden=!notice;
 }
 function applyServerDirectory(me){
   applyLabels(me.labels); applyServerZones(me.zones);
@@ -212,7 +205,7 @@ document.addEventListener("DOMContentLoaded",async()=>{
 });
 $("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
-function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; setApprovalBadge(0); state.virusScanning=true; renderVirusScanBanner(); sessionStorage.removeItem("sfss_token"); showLogin(); }
+function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
   // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。
@@ -736,7 +729,7 @@ function renderClamavDatabase(data){
   $("#clamav-database-upload").disabled=!update.available||update.status==="running";
   if(state.virusScanning===false){
     // 病毒扫描已关闭（部署允许、管理员主动关闭）：如实说明，更新病毒库没有意义。
-    $("#clamav-update-status").textContent=(((state.labels||{}).virus_scanning)||{}).disabled_notice||"";
+    $("#clamav-update-status").textContent=(((state.labels||{}).virus_scanning)||{}).scanner_status||"";
     $("#clamav-update-log").textContent="";
     $("#clamav-database-update").disabled=true;
     $("#clamav-database-upload").disabled=true;

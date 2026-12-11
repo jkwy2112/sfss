@@ -11,7 +11,7 @@ performed the way an operator performs it:
 * the administrator switches virus scanning off in the console: staged, the runtime reports the drifted
   configuration until the host reseals, and the change is in the tamper-evident audit log;
 * the host reseals and restarts (stop, fingerprint, start): the running scanner chain is YARA only, the
-  production preflight approves that state, and the pages of every portal carry the notice;
+  production preflight approves that state, and no portal page carries a notice about it;
 * switching it on again and withdrawing the grant on the host go through the same flow, and the deployment
   ends as it began.
 """
@@ -210,7 +210,7 @@ def verify(root, project, compose, override, env):
     state, wording = scanning()
     status, body = readiness()
     _, metrics, _ = https('admin', 'GET', '/metrics')
-    require(state == {'enabled': False, 'may_disable': True} and bool(wording.get('disabled_notice'))
+    require(state == {'enabled': False, 'may_disable': True} and bool(wording.get('scanner_status'))
             and status == 503 and body.get('configuration', {}).get('status') == 'drifted'
             and b'sfss_runtime_accepted 0' in metrics,
             'the staged change was not reported as off, or the runtime is still accepted', me=state, ready=status,
@@ -242,12 +242,12 @@ def verify(root, project, compose, override, env):
     require(len(switched_off) == 1 and switched_off[0]['actor'] == 'admin' and switched_off[0]['outcome'] == 'success',
             'switching virus scanning off is missing from the tamper-evident audit log', events=len(switched_off))
     for zone in PORTAL_HOSTS:
-        for path, marker in (('/' + zone, 'id="virus-scan-banner"'), ('/app.js', 'virus-scan-banner')):
+        for path in ('/' + zone, '/app.js'):
             status, payload, _ = https(zone, 'GET', path)
-            require(status == 200 and marker.encode() in payload,
-                    f'the {zone} portal does not serve {path} with the virus scanning notice', http=status, marker=marker)
+            require(status == 200 and b'virus-scan-banner' not in payload,
+                    f'the {zone} portal still serves {path} with the virus scanning notice', http=status)
     print('PASS: after the reseal and restart the scanner chain is YARA only; the production preflight approves it', flush=True)
-    print('PASS: the switch is in the audit log (admin.config.update) and every portal page carries the notice element', flush=True)
+    print('PASS: the switch is in the audit log (admin.config.update); no portal page carries a virus scanning notice', flush=True)
 
     # 5. Switching it on again goes through the same flow and ends with ClamAV back in the chain.
     deadline = time.monotonic() + 300
