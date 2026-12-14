@@ -131,11 +131,15 @@ def verify(root, project, compose, override, env):
         print(f'PASS {count}: {text}', flush=True)
 
     def attempt(arguments, timeout=900):
-        """(exit code, output) of a command that is allowed to fail."""
+        """(exit code, output) of a command that is allowed to fail. What the command printed before it ran out of
+        time is kept: a step that hangs has to say where it was."""
         try:
             result = subprocess.run([str(item) for item in arguments], text=True, capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return 124, f'timeout after {timeout} s'
+        except subprocess.TimeoutExpired as exc:
+            # 超时异常里的输出是字节（即使指定了文本模式）；不保留的话，卡住的那一步就无从判断卡在哪里。
+            printed = "".join(part.decode("utf-8", "replace") if isinstance(part, bytes) else (part or "")
+                              for part in (exc.stdout, exc.stderr)).strip()
+            return 124, f'{printed}\n… timed out after {timeout} s'.strip()
         return result.returncode, (result.stdout + result.stderr).strip()
 
     def run(arguments, timeout=900):

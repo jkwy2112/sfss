@@ -242,6 +242,16 @@ class Smoke:
         alice_red = self.login("red", "qa-alice")
         bob_red = self.login("red", "qa-bob")
         admin = self.login("admin", "qa-admin")
+        # 夹具容器经容器端口 8443 登录；--keep 保留实例后，人在浏览器里经宿主机发布的端口访问。核心按浏览器带来的
+        # Host（含端口）生成回调地址，所以身份服务的客户端两边的回调地址都要登记，否则经发布端口登录会被拒绝
+        # （Invalid parameter: redirect_uri）。
+        client = json.loads((self.root / "keycloak/realm.json").read_text())["clients"][0]
+        values = dict(line.split("=", 1) for line in (self.root / "answers.env").read_text().splitlines()
+                      if line and not line.startswith("#"))
+        self.check(all(callback in client["redirectUris"] for zone in ZONES
+                       for callback in (f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback",
+                                         f"https://{PORTAL_HOSTS[zone]}:{values[zone.upper() + '_PORT']}/v1/auth/sso/callback")),
+                   "the identity provider admits the portal callbacks of the container port and of the host-published ports")
         self.check(self.request("admin", "/v1/admin/network-policy", cookie=admin)["status"] == 200,
                    "bootstrap administrator signs in through Keycloak SSO and manages inbound policy")
         self.check(self.request("admin", "/v1/admin/network-policy", "PUT", {

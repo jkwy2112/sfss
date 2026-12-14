@@ -160,7 +160,12 @@ def main():
         host_cidr = address(gateway, 1) + "/32"
         # 每个门户的页面在它自己域名加端口的根路径上。
         portal = {zone: f"https://{PORTAL_HOSTS[zone]}:{host_ports[zone]}" for zone in ZONES}
-        callbacks = [f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback" for zone in ZONES]
+        # 夹具容器在内部网络上直连容器的 8443 端口，冒烟的登录流程走这一边；--keep 保留实例后，人在浏览器里经
+        # 宿主机发布的端口访问。核心按浏览器带来的 Host（含端口）生成回调地址，所以两边的回调地址都要登记：
+        # 只登记 8443 时，经发布端口登录会被 Keycloak 以 “Invalid parameter: redirect_uri” 拒绝。
+        published = {"green": green_port, "red": red_port, "admin": admin_port}
+        callbacks = [f"https://{PORTAL_HOSTS[zone]}:{port}/v1/auth/sso/callback"
+                     for zone in ZONES for port in (8443, published[zone])]
         if args.skip_identity:
             # --skip-identity：不构建、不启动一次性的身份服务，也不跑单点登录流程。对接设置仍按生产方式书写
             # （issuer、回调地址、客户端密钥文件），只验证部署、离线操作与访问白名单命令。
@@ -275,7 +280,9 @@ def main():
         if args.keep:
             print(f"Fixture kept: {fixture}\nTemporary test CA (expires in 2 days): {fixture}/tls/clients/edge-ca.pem\n"
                   f"Fixture identity provider image (remove with 'docker image rm' when done): {keycloak_image}\n"
-                  f"Private credentials: {fixture}/credentials.json (qa-admin, qa-alice, qa-bob, keycloak-admin)\n"
+                  f"Private credentials: {fixture}/credentials.json (qa-admin, qa-alice, qa-bob, keycloak-admin; these sign in through the identity provider)\n"
+                  # 应急登录框只接受持有本地口令的本机管理员 admin；域账号（qa-admin 等）填进去会被拒绝并提示改用 SSO。
+                  f"Local administrator for the emergency sign-in at the management console: admin, password in {fixture}/qa-admin-password (that file holds admin's password, not qa-admin's)\n"
                   "Map each hostname below to 127.0.0.1 in your workstation hosts file and import the test CA:\n"
                   f"  landing entry   https://{LANDING_HOST}:{landing_port}/\n"
                   f"  green portal    https://{PORTAL_HOSTS['green']}:{green_port}/\n"
