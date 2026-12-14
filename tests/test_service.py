@@ -19,7 +19,7 @@ from sfss.jobs import InlineJobQueue, JobQueue, ThreadJobQueue
 from sfss.scanners import MockScanner, ScanResult, Scanner, YaraScanner
 from sfss.server import create_runtime, validate_bind_host, validate_listener
 from sfss.service import SFSSService, ServiceError
-from sfss.types import extension_conflicts
+from sfss.types import detect_content, extension_conflicts
 
 
 class ErrorScanner(Scanner):
@@ -112,6 +112,35 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("filename extension conflicts", obj["scan_detail"])
         with self.assertRaises(ServiceError):
             self.service.object_for_download(obj["id"], "reader")
+
+    def test_text_detection_tolerates_a_multibyte_character_cut_at_the_sample_boundary(self):
+        """取来判定的前缀可能正好截断在一个汉字中间：结尾这个不完整的字符不能让整份文本被当成二进制。
+        此前超过 8 KB 的中文 .txt/.csv/.json 约有三分之二因此被隔离（“扩展名与检测到的类型冲突”）。"""
+        line = "外发流程演练：两级审批后放行到绿区。\n".encode()            # 每行 55 字节
+        for size in (8192, 8193, 8194, 16384, 32768, 65536):                # 这些长度都不在行尾
+            detected = detect_content((line * 1000)[:size])
+            self.assertEqual(("text/plain", ".txt", True), (detected.media_type, detected.extension, detected.known), size)
+        emoji = "报表 🙂 请查收\n".encode()
+        for cut in (1, 2, 3):                                               # 四字节字符被截掉 1 到 3 个字节
+            self.assertEqual("text/plain", detect_content(emoji * 10 + emoji[:len(emoji) - cut]).media_type, cut)
+        # 其余判定不变：非法字节、空字节、空内容不是文本；纯英文是文本；内置签名仍然优先
+        self.assertEqual("application/octet-stream", detect_content(b"abc\xff\xfe").media_type)
+        self.assertEqual("application/octet-stream", detect_content(b"text\x00with nul").media_type)
+        self.assertEqual("application/octet-stream", detect_content(b"").media_type)
+        self.assertEqual("text/plain", detect_content(b"plain ascii text\n" * 2000).media_type)
+        self.assertEqual("application/pdf", detect_content(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").media_type)
+
+    def test_large_chinese_text_is_released_even_when_the_sample_boundary_splits_a_character(self):
+        """整条上传流程：第 8192 个字节落在汉字中间的中文文本照常放行；同样的内容冒充 .pdf 仍然被隔离。"""
+        content = ("外发流程演练：两级审批后放行到绿区。\n" * 3000).encode()  # 165000 字节
+        with self.assertRaises(UnicodeDecodeError):
+            content[:8192].decode("utf-8")                                  # 确认这份内容确实会在取样边界被截断
+        obj = self.upload("design.txt", content)
+        self.assertEqual(("released", "text/plain"), (obj["state"], obj["media_type"]), obj["scan_detail"])
+        self.assertEqual(hashlib.sha256(content).hexdigest(), obj["sha256"])
+        deceptive = self.upload("design.pdf", content)                       # 文本冒充 .pdf：扩展名冲突照旧隔离
+        self.assertEqual("quarantined", deceptive["state"])
+        self.assertIn("filename extension conflicts", deceptive["scan_detail"])
 
     def test_deceptive_or_nonportable_filenames_are_rejected_at_service_boundary(self):
         invalid = ("../escape.txt", "folder/file.txt", "folder\\file.txt", " report.txt",

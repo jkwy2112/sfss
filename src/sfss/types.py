@@ -1,3 +1,4 @@
+import codecs
 import json
 import re
 from dataclasses import dataclass
@@ -109,8 +110,11 @@ def detect_content(prefix: bytes, extra_signatures=()) -> DetectedType:
         if prefix.startswith(signature):
             return DetectedType(media_type, extension, True)
     if prefix and b"\x00" not in prefix:
+        # 取来判定的只是文件开头的一段（服务里是 8192 字节），可能正好截断在一个多字节字符的中间——超过 8 KB 的
+        # 中文文本里这很常见。按增量解码判断：结尾这个不完整的字符不算二进制，其余字节必须都是合法的 UTF-8。
+        # 此前按整段严格解码，这样的文本被当成 application/octet-stream，再因扩展名冲突被隔离。
         try:
-            prefix.decode("utf-8")
+            codecs.getincrementaldecoder("utf-8")(errors="strict").decode(prefix, final=False)
             return DetectedType("text/plain", ".txt", True)
         except UnicodeDecodeError:
             pass
