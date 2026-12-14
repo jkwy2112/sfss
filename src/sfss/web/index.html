@@ -447,6 +447,14 @@
             </div>
             <div class="table-heading"><h3>审批级别</h3><button class="secondary" type="button" id="approval-level-add">添加级别</button></div>
             <p class="table-note">按从上到下的顺序逐级审批。每级至少一名审批人；同一人不能出现在两个级别；服务账号不能作为审批人。</p>
+            <!-- 级别名称是管理台维护的一份可自定义的列表：各级别从下拉框里选，不再手写（app.js 的 addApprovalLevelName 等）。 -->
+            <div class="level-names">
+              <span class="level-names-label">级别名称</span>
+              <span id="approval-level-name-list"></span>
+              <input id="approval-level-name-new" maxlength="32" placeholder="新级别名称" autocomplete="off">
+              <button class="secondary small-action" type="button" id="approval-level-name-add">添加名称</button>
+            </div>
+            <p class="table-note">各级别从这里选名称，不用手写。名称可以先定义、留到以后用；同一个名称在一份流程里只用一次。增减名称不影响进行中的申请（它们用的是发起时的流程）。</p>
             <div id="approval-levels" class="approval-levels"></div>
             <div class="table-heading"><h3>邮件通知</h3></div>
             <div class="config-fields">

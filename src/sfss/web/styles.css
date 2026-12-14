@@ -537,6 +537,15 @@ dialog::backdrop { background: var(--xt-backdrop) }
   padding: 8px 10px; font-size: 13px; background: var(--xt-surface); color: var(--xt-text); min-height: var(--xt-touch) }
 .approval-level-order { font-size: 16px; font-weight: 800; color: var(--xt-text-muted); align-self: center }
 .approval-level .small-action { margin-right: 0 }
+/* 级别名称：管理台维护的可自定义列表，各级别的下拉框从这里取选项。 */
+.level-names { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 20px 0 }
+.level-names-label { font-size: 13px; font-weight: 700; color: var(--xt-text) }
+.level-names input { border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard); padding: 8px 10px;
+  font-size: 13px; background: var(--xt-surface); color: var(--xt-text); min-height: var(--xt-touch); width: 180px }
+.level-names input:focus { outline: none; border-color: var(--xt-accent-strong) }
+.level-name-chip { display: inline-flex; align-items: center; gap: 6px; padding-left: 10px; font-size: 13px;
+  border: 1px solid var(--xt-border); border-radius: var(--xt-radius-tag); background: var(--xt-surface); color: var(--xt-text) }
+.level-name-chip .small-action { margin: 4px; min-height: 32px; padding: 4px 8px }
 .decision-comment { display: block; font-size: 13px; font-weight: 700; margin: 14px 0 16px }
 .decision-comment textarea { display: block; width: 100%; margin-top: 6px; border: 1px solid var(--xt-border);
   border-radius: var(--xt-radius-standard); padding: 10px 12px; font: inherit; font-size: 14px; font-weight: 400;

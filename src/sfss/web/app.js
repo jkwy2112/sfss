@@ -19,6 +19,7 @@ let pageNames = {}, modeNames = {}, directionNames = {}, scannerNames = {}, scan
 let auditOutcomes = {}, auditPlaces = {}, objectStateOrder = [], outboundStateOrder = [];
 let approvalStates = {}, approvalDecisions = {}, approvalNotices = {}, approvalDelivery = {}, smtpSecurity = {};
 let approvalUsersCache = [];   // 审批流程页的审批人候选：用户管理列表里的普通账号（loadAdmin 填充）
+let approvalLevelNames = [];   // 审批流程页可自定义的级别名称：各级别从这里选，不再手写（loadApprovalFlow 填充）
 
 /* ---- 区域目录与显示文字：全部来自后端接口 ----
  * 登录后 /v1/me 的 zones、labels、portal_titles 字段填充这里的内容。前端不再自带区域清单、通道说明、
@@ -1643,10 +1644,11 @@ function approverLabel(user){
 function approvalLevelRow(level, index){
   const row = document.createElement("div"); row.className = "approval-level";
   const order = document.createElement("span"); order.className = "approval-level-order"; order.textContent = String(index + 1);
-  const nameLabel = document.createElement("label"); nameLabel.textContent = "级别名称";
-  const nameInput = document.createElement("input"); nameInput.maxLength = 32; nameInput.className = "approval-level-name";
-  nameInput.value = level.name || ""; nameInput.placeholder = `第 ${index + 1} 级`;
-  nameLabel.append(nameInput);
+  const nameLabel = document.createElement("label"); nameLabel.textContent = "级别";
+  // 级别名称从可自定义的列表里选（approvalLevelNames），不再手写；别的级别已选的名称在这里置灰。
+  const nameSelect = document.createElement("select"); nameSelect.className = "approval-level-name";
+  approvalNameOptions(nameSelect, level.name || "", approvalLevelNamesInUse().concat(level.name || ""), index);
+  nameLabel.append(nameSelect);
   const approversLabel = document.createElement("label"); approversLabel.textContent = "审批人（可多选；任一人处理即通过）";
   const select = document.createElement("select"); select.multiple = true; select.className = "approval-level-approvers";
   const chosen = level.approvers || [];
@@ -1664,16 +1666,71 @@ function approvalLevelRow(level, index){
   row.append(order, nameLabel, approversLabel, remove);
   return row;
 }
+/* 级别名称：管理台维护的一份可自定义的列表，各级别从这里选（此前每级是一个手写的文本框）。名称可以先定义、留到以后用；
+   同一个名称在一份流程里只用一次。进行中的申请用的是发起时的流程快照，增减名称不影响它们。 */
+function approvalLevelNamesInUse(){
+  // 各级别当前选中的名称（按级别顺序）；还没选的是空串
+  return [...document.querySelectorAll("#approval-levels .approval-level-name")].map(select => (select.selectedOptions[0] || {}).value || "");
+}
+function approvalNameOptions(select, current, inUse, index){
+  select.replaceChildren();
+  const blank = document.createElement("option"); blank.value = ""; blank.textContent = "选择级别名称"; select.append(blank);
+  approvalLevelNames.forEach(name=>{
+    const option = document.createElement("option"); option.value = name; option.textContent = name;
+    const usedBy = inUse.indexOf(name);
+    option.disabled = name !== current && usedBy >= 0 && usedBy !== index;
+    if(option.disabled) option.textContent = `${name}（已用于第 ${usedBy + 1} 级）`;
+    option.selected = name === current;
+    select.append(option);
+  });
+  // 这一级的名称不在列表里（旧数据）：保留为已选项，保存时随列表一起提交，不会被静默丢掉。
+  if(current && !approvalLevelNames.includes(current)){
+    const option = document.createElement("option"); option.value = current; option.textContent = current; option.selected = true; select.append(option);
+  }
+  if(!current) blank.selected = true;
+}
+function refreshApprovalLevelNames(){
+  const selects = [...document.querySelectorAll("#approval-levels .approval-level-name")];
+  const inUse = selects.map(select => (select.selectedOptions[0] || {}).value || "");
+  selects.forEach((select, index)=>approvalNameOptions(select, inUse[index], inUse, index));
+  renderApprovalLevelNameList();
+}
+function renderApprovalLevelNameList(){
+  const list = $("#approval-level-name-list"); if(!list) return;
+  list.replaceChildren();
+  approvalLevelNames.forEach(name=>{
+    const chip = document.createElement("span"); chip.className = "level-name-chip";
+    const label = document.createElement("span"); label.textContent = name;
+    chip.append(label, actionButton("移除", ()=>removeApprovalLevelName(name), true));
+    list.append(chip);
+  });
+}
+function addApprovalLevelName(){
+  const input = $("#approval-level-name-new");
+  const name = String(input.value || "").trim();
+  if(!name){ toast("请填写级别名称"); return; }
+  if(name.length > 32){ toast("级别名称最多 32 个字符"); return; }
+  if(approvalLevelNames.includes(name)){ toast(`级别名称“${name}”已经有了`); return; }
+  approvalLevelNames.push(name); input.value = "";
+  refreshApprovalLevelNames();
+}
+function removeApprovalLevelName(name){
+  const usedBy = approvalLevelNamesInUse().indexOf(name);
+  if(usedBy >= 0){ toast(`“${name}”正被第 ${usedBy + 1} 级使用：先给那一级另选一个名称`); return; }
+  approvalLevelNames = approvalLevelNames.filter(item => item !== name);
+  refreshApprovalLevelNames();
+}
 function renumberApprovalLevels(){
   document.querySelectorAll("#approval-levels .approval-level").forEach((row, index)=>{
     row.querySelector(".approval-level-order").textContent = String(index + 1);
-    row.querySelector(".approval-level-name").placeholder = `第 ${index + 1} 级`;
   });
+  refreshApprovalLevelNames();       // “已用于第 N 级”的提示随重新编号一起更新
 }
 function renderApprovalLevels(levels){
   const container = $("#approval-levels"); if(!container) return;
   container.replaceChildren();
   (levels && levels.length ? levels : [{}]).forEach((level, index)=>container.append(approvalLevelRow(level, index)));
+  refreshApprovalLevelNames();
 }
 function renderApprovalDeliveryProblems(problems){
   const rows = $("#approval-delivery-rows"); if(!rows) return;
@@ -1734,6 +1791,10 @@ async function loadApprovalFlow(){
   $("#approval-password-status").textContent = data.password_file_present
     ? "邮件口令文件已就绪。口令只在服务器的私有文件里，不进数据库。"
     : "邮件口令文件尚未就绪：在服务器主机上以 root 执行 stack.sh smtp-password 放入口令。在此之前邮件不会发出，原因列在下方。";
+  // 级别名称：接口下发的可自定义列表。流程里出现、却不在列表里的名称（旧数据）补进来，打开页面时就有对应的选项。
+  approvalLevelNames = (Array.isArray(workflow.level_names) ? workflow.level_names : []).slice();
+  (workflow.levels || []).forEach(level=>{ if(level.name && !approvalLevelNames.includes(level.name)) approvalLevelNames.push(level.name); });
+  $("#approval-level-name-new").value = "";
   renderApprovalLevels(workflow.levels || []);
   renderApprovalDeliveryProblems(data.delivery_problems || []);
   await loadApprovalRequests();
@@ -1773,22 +1834,28 @@ function renderApprovalProviderNote(){
 function approvalRuleText(policy,channel){const approval=channel.approval;if(!approval)return "不需要审批";const base=`${approval.provider_label||(policy.approval_providers||{})[approval.provider]||approval.provider}（${approval.timeout_label}内处理）`;const flow=approval.workflow;return flow?`${base} · ${flow.name||"未命名流程"} · ${flow.level_count} 级${flow.ready?"":" · 流程未启用或没有级别，外发申请会被隔离"}`:base;}
 $("#approval-level-add")?.addEventListener("click", ()=>{
   const levels = $("#approval-levels");
-  const row = approvalLevelRow({}, levels.querySelectorAll(".approval-level").length);
+  // 新加的级别预先选中第一个还没用到的名称；都用上了就先去添加名称
+  const unused = approvalLevelNames.find(name => !approvalLevelNamesInUse().includes(name));
+  if(!unused){ toast("级别名称都用上了：先在“级别名称”里添加一个"); $("#approval-level-name-new")?.focus(); return; }
+  const row = approvalLevelRow({name: unused}, levels.querySelectorAll(".approval-level").length);
   levels.append(row);
-  row.querySelector(".approval-level-name")?.focus();
+  refreshApprovalLevelNames();
+  row.querySelector(".approval-level-approvers")?.focus();
 });
+$("#approval-level-name-add")?.addEventListener("click", addApprovalLevelName);
+$("#approval-level-name-new")?.addEventListener("keydown", event=>{ if(event.key === "Enter"){ event.preventDefault(); addApprovalLevelName(); } });
 $("#approval-flow-form")?.addEventListener("submit", async event=>{
   event.preventDefault();
   const field = id => $(id);
   const levels = [...document.querySelectorAll("#approval-levels .approval-level")].map(row=>({
-    name: row.querySelector(".approval-level-name").value,
+    name: (row.querySelector(".approval-level-name").selectedOptions[0] || {}).value || "",
     approvers: [...row.querySelector(".approval-level-approvers").selectedOptions].map(option=>option.value)
   }));
   const payload = {
     enabled: field("#approval-flow-enabled").checked, name: field("#approval-flow-name").value,
     remind_after_minutes: Number(field("#approval-remind-after").value || 0),
     remind_repeat_minutes: Number(field("#approval-remind-repeat").value || 0),
-    levels,
+    levels, level_names: approvalLevelNames.slice(),
     email: {notify: field("#approval-email-notify").checked, host: field("#approval-smtp-host").value,
             port: Number(field("#approval-smtp-port").value || 587), security: field("#approval-smtp-security").value,
             username: field("#approval-smtp-username").value, sender: field("#approval-smtp-sender").value,

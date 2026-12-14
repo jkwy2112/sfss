@@ -130,6 +130,55 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual((False, 1, ["approver3"]), (saved["enabled"], len(saved["levels"]), saved["levels"][0]["approvers"]))
         self.assertEqual(1, self.service.store.one("SELECT COUNT(*) AS n FROM approval_level_approvers")["n"])
 
+    def test_level_names_are_a_customizable_list_that_levels_select_from(self):
+        """级别名称是管理台维护的一份可自定义的列表：各级别从中选，不再手写。列表里可以有暂时没用到的名称；
+        给出列表时每一级都必须选一个；没有给出列表的旧调用方保持原有行为。"""
+        status, payload = self.admin("GET", "/v1/admin/approval-workflow")
+        self.assertEqual((200, []), (status, payload["workflow"]["level_names"]))
+        names = ["部门主管", "安全负责人", "法务"]                      # “法务”先定义，暂不使用
+        status, payload = self.admin("PUT", "/v1/admin/approval-workflow", self.workflow_body(
+            level_names=names, levels=[{"name": "安全负责人", "approvers": ["approver3"]},
+                                        {"name": "部门主管", "approvers": ["approver1"]}]))
+        self.assertEqual((200, names), (status, payload["workflow"]["level_names"]))
+        self.assertEqual(["安全负责人", "部门主管"], [level["name"] for level in payload["workflow"]["levels"]])
+        self.assertEqual(names, [row["name"] for row in self.service.store.all(
+            "SELECT name FROM approval_level_names ORDER BY rowid")])                  # 按添加顺序存在数据库里
+        # 列表随流程整体替换：移除的名称不再可选，新加的立即可选
+        status, payload = self.admin("PUT", "/v1/admin/approval-workflow", self.workflow_body(
+            level_names=["部门主管", "安全负责人", "保密审查"],
+            levels=[{"name": "部门主管", "approvers": ["approver1"]}, {"name": "安全负责人", "approvers": ["approver3"]}]))
+        self.assertEqual(["部门主管", "安全负责人", "保密审查"], payload["workflow"]["level_names"])
+        two_levels = [{"name": "部门主管", "approvers": ["approver1"]}, {"name": "安全负责人", "approvers": ["approver3"]}]
+        for bad, reason in (
+                ({"level_names": "部门主管"}, "级别名称必须是一个列表"),
+                ({"level_names": ["部门主管", "部门主管"]}, "级别名称“部门主管”重复"),
+                ({"level_names": ["部门主管", "  "]}, "级别名称不能为空"),
+                ({"level_names": ["部" * 33]}, "超过 32 个字符"),
+                ({"level_names": ["部门主管", "法务"]}, "第 2 级的名称“安全负责人”不在级别名称列表里"),
+                ({"levels": [{"approvers": ["approver1"]}, two_levels[1]]}, "第 1 级还没有选择级别名称")):
+            with self.subTest(bad=bad):
+                body = self.workflow_body(level_names=["部门主管", "安全负责人"], levels=two_levels)
+                body.update(bad)
+                status, reply = self.admin("PUT", "/v1/admin/approval-workflow", body)
+                self.assertEqual((400, True), (status, reason in (reply or {}).get("error", "")), reply)
+                self.assertEqual(2, self.service.store.one("SELECT COUNT(*) AS n FROM approval_levels")["n"])   # 被拒绝时不改动
+        self.assertEqual(["部门主管", "安全负责人", "保密审查"],
+                         self.admin("GET", "/v1/admin/approval-workflow")[1]["workflow"]["level_names"])
+        # 没有给出列表的旧调用方：各级别的名称就是列表，空名称沿用“第 N 级”的默认值
+        status, payload = self.admin("PUT", "/v1/admin/approval-workflow", self.workflow_body(
+            levels=[{"approvers": ["approver1"]}, {"name": "安全负责人", "approvers": ["approver3"]}]))
+        self.assertEqual((200, ["第 1 级", "安全负责人"]), (status, payload["workflow"]["level_names"]))
+
+    def test_upgrade_puts_the_names_of_existing_levels_into_the_list(self):
+        """v15 → v16：已有流程里的级别名称补进列表；重复执行 initialize 不会重复，也不会丢。"""
+        self.configure()
+        self.service.store.execute("DELETE FROM approval_level_names")
+        self.service.store.initialize()
+        self.assertEqual(["部门主管", "安全负责人"], approval_workflow.definition(self.service.store)["level_names"])
+        self.service.store.initialize()
+        self.assertEqual(["部门主管", "安全负责人"], [row["name"] for row in self.service.store.all(
+            "SELECT name FROM approval_level_names ORDER BY rowid")])
+
     def test_requests_are_approved_level_by_level_by_the_designated_approvers(self):
         self.use_workflow()
         status, transfer = self.submit()

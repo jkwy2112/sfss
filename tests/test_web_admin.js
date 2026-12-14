@@ -428,7 +428,8 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.match(flowSection, /class="page admin-page"/, 'the workflow definition is an admin-console page');
   assert.match(pages, /data-page="approvals"[^>]*id="nav-approvals"><span class="nav-ico">✓<\/span><span class="nav-label">待我审批<\/span><span id="approvals-badge" class="count-badge" hidden>/);
   for (const id of ['approval-flow-form', 'approval-flow-enabled', 'approval-flow-name', 'approval-remind-after', 'approval-remind-repeat',
-                    'approval-level-add', 'approval-levels', 'approval-email-notify', 'approval-smtp-host', 'approval-smtp-port',
+                    'approval-level-add', 'approval-level-name-list', 'approval-level-name-new', 'approval-level-name-add', 'approval-levels',
+                    'approval-email-notify', 'approval-smtp-host', 'approval-smtp-port',
                     'approval-smtp-security', 'approval-smtp-username', 'approval-smtp-sender', 'approval-portal-url', 'approval-password-status',
                     'approval-flow-status', 'approval-delivery-rows', 'approval-request-rows'])
     assert.ok(flowSection.includes(`id="${id}"`), id);
@@ -688,9 +689,12 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.deepEqual(get('#approval-smtp-security').children.map(option => option.textContent), ['STARTTLS（587 等端口）', 'SSL/TLS（465 等端口）']);
   assert.match(get('#approval-password-status').textContent, /尚未就绪[\s\S]*stack\.sh smtp-password/);
   const levels = () => get('#approval-levels').children;
+  const selectedName = row => (row.children[1].children[0].selectedOptions[0] || {}).value || '';
   assert.equal(levels().length, 2);
   assert.deepEqual(texts(levels()[0]).slice(0, 1), ['1']);
-  assert.equal(levels()[0].children[1].children[0].value, '部门主管');
+  assert.equal(selectedName(levels()[0]), '部门主管');
+  assert.deepEqual(levels()[0].children[1].children[0].children.map(option => [option.value, option.selected, option.disabled]),
+                   [['', false, false], ['部门主管', true, false], ['安全负责人', false, true]]);
   assert.deepEqual(levels()[0].children[2].children[0].children.map(option => [option.value, option.selected, option.textContent]),
                    [['alice', true, 'alice（alice@example.internal）'], ['bob', true, 'bob · 未设邮箱'], ['carol', false, 'carol · 已停用，未设邮箱']]);
   assert.deepEqual(levels()[1].children[2].children[0].children.slice(0, 2).map(option => [option.value, option.selected]),
@@ -701,12 +705,16 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
     new Date(1700000000 * 1000).toLocaleString(), new Date(1700864000 * 1000).toLocaleString()]);
   assert.deepEqual(texts(get('#approval-request-rows').children[1]).slice(2, 4), ['已驳回', '第 1/2 级 · bob · 拒绝：缺少审批单号']);
   assert.deepEqual(texts(get('#approval-request-rows').children[2]).slice(2), ['已过期', '—', new Date(1700000000 * 1000).toLocaleString(), '—']);
-  // 添加一级并保存：提交的就是页面上编辑的内容；成功后整页重新读接口
+  // 名称都用上了时先提示添加名称；添加自定义名称后再添加一级，自动选中新名称并保存
+  get('#approval-level-add').listeners.click();
+  assert.equal(levels().length, 2);
+  assert.match(toasts.pop(), /先在“级别名称”里添加一个/);
+  get('#approval-level-name-new').value = '第三级';
+  get('#approval-level-name-add').listeners.click();
   get('#approval-level-add').listeners.click();
   assert.equal(levels().length, 3);
   const added = levels()[2];
-  assert.equal(added.children[1].children[0].placeholder, '第 3 级');
-  added.children[1].children[0].value = '第三级';
+  assert.equal(selectedName(added), '第三级');
   added.children[2].children[0].children.find(option => option.value === 'carol').selected = true;
   get('#approval-remind-after').value = '90';
   const save = makeNode('button'); save.type = 'submit';
@@ -716,15 +724,18 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                    {enabled: true, name: '外发审批', remind_after_minutes: 90, remind_repeat_minutes: 0,
                     levels: [{name: '部门主管', approvers: ['alice', 'bob']}, {name: '安全负责人', approvers: ['sso-first-login']},
                              {name: '第三级', approvers: ['carol']}],
+                    level_names: ['部门主管', '安全负责人', '第三级'],
                     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss',
                             sender: 'sfss@example.internal', portal_url: 'https://red.example.internal'}});
   assert.deepEqual([save.disabled, get('#approval-flow-status').textContent.slice(0, 7)], [false, '审批流程已保存']);
   assert.equal(calls.some(call => call.refreshed === 'admin'), true);
   assert.equal(levels().length, 2);                                                      // 保存后按接口返回的内容重新渲染
-  // 删除级别后重新编号
+  // 删除级别后重新编号，并可移除不再使用的名称
   levels()[0].children[3].onclick();
   assert.deepEqual(levels().map(level => textOf(level.children[0])), ['1']);
-  assert.equal(levels()[0].children[1].children[0].value, '安全负责人');
+  assert.equal(selectedName(levels()[0]), '安全负责人');
+  get('#approval-level-name-list').children[0].children[1].onclick();                    // “部门主管”已不再被使用，可移除
+  assert.deepEqual(get('#approval-level-name-list').children.map(chip => chip.children[0].textContent), ['安全负责人']);
   // 后端一次给出全部原因：逐条留在页面上，不重新读接口，也不丢掉已填内容
   const before = calls.length;
   replies['/v1/admin/approval-workflow'] = new Error('第 3 级的审批人“bad name!”不是合法的账号名; 启用的流程至少需要一个审批级别');

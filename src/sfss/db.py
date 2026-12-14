@@ -14,7 +14,7 @@ class MutationConflictError(RuntimeError):
 class Store:
     # Version 3 replaces project scoping with personal user spaces,
     # platform-level approver roles, and global transfer policies.
-    SCHEMA_VERSION = 15
+    SCHEMA_VERSION = 16
 
     def __init__(self, path: Path, read_only: bool = False):
         self.path = path.resolve() if read_only else path
@@ -338,6 +338,13 @@ class Store:
               username TEXT NOT NULL,
               PRIMARY KEY(level_id, username)
             );
+            -- 审批级别名称（v16）：管理台配置流程时，各级别从这张表里选名称，不再手写。名称可以先定义而不被
+            -- 任何流程使用；进行中的申请用的是发起时的快照，改这里不影响它们。不计入配置指纹。
+            CREATE TABLE IF NOT EXISTS approval_level_names (
+              name TEXT PRIMARY KEY,
+              created_at INTEGER NOT NULL,
+              created_by TEXT NOT NULL DEFAULT 'system'
+            );
             CREATE TABLE IF NOT EXISTS approval_requests (
               id TEXT PRIMARY KEY REFERENCES outbound_transfers(id) ON DELETE CASCADE,
               snapshot TEXT NOT NULL,
@@ -618,6 +625,12 @@ class Store:
                 ]
                 for _r in _defaults:
                     db.execute("INSERT INTO roles(id,label,description,capabilities,admin_pages,can_approve,can_transfer,is_system,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", _r)
+            # v15 → v16：审批级别改为从可自定义的名称列表里选。已有流程里的级别名称补进列表（幂等），
+            # 升级后的流程打开时各级别都有对应的名称可选。
+            db.execute("INSERT OR IGNORE INTO approval_level_names(name,created_at,created_by) "
+                       "SELECT DISTINCT name,?,'system' FROM approval_levels WHERE workflow_id=1 AND name<>''",
+                       (int(time.time()),))
+
             # v8 → v9：修复 v8 迁移中途被打断导致的默认角色缺失（幂等补齐）
             _now2 = int(time.time())
             _repair = [

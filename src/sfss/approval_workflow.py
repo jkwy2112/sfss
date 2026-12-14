@@ -19,6 +19,8 @@ from .auth import valid_username
 PROVIDER = "workflow"
 MAX_LEVELS = 10
 MAX_APPROVERS_PER_LEVEL = 20
+MAX_LEVEL_NAMES = 50                # 可自定义的级别名称的上限
+MAX_LEVEL_NAME_LENGTH = 32
 MAX_MINUTES = 60 * 24 * 30
 # 邮件重试的退避：失败后按 1、2、4… 分钟延后，最多六次；之后不再尝试，错误留在记录里供管理员查看。
 MAX_DELIVERY_ATTEMPTS = 6
@@ -26,6 +28,11 @@ NEVER = 2147483647
 
 EMAIL_DEFAULTS = {"notify": False, "host": "", "port": 587, "security": "starttls",
                   "username": "", "sender": "", "portal_url": ""}
+
+
+def level_names(store) -> List[str]:
+    """可自定义的级别名称，按添加顺序。管理台配置流程时各级别从这里选，不再手写。"""
+    return [row["name"] for row in store.all("SELECT name FROM approval_level_names ORDER BY rowid")]
 
 
 def definition(store) -> Dict:
@@ -37,7 +44,8 @@ def definition(store) -> Dict:
             "SELECT username FROM approval_level_approvers WHERE level_id=? ORDER BY username", (level["id"],))]
         levels.append({"order": level["level_order"], "name": level["name"], "approvers": approvers})
     result = {"enabled": False, "name": "", "remind_after_minutes": 0, "remind_repeat_minutes": 0,
-              "levels": levels, "email": dict(EMAIL_DEFAULTS), "updated_at": 0, "updated_by": "system"}
+              "levels": levels, "level_names": level_names(store),
+              "email": dict(EMAIL_DEFAULTS), "updated_at": 0, "updated_by": "system"}
     if row:
         result.update({"enabled": bool(row["enabled"]), "name": row["name"],
                        "remind_after_minutes": row["remind_after_minutes"],
@@ -93,6 +101,27 @@ def validate(data: Dict) -> Dict:
     if remind_repeat and not remind_after:
         errors.append("设置了重复提醒间隔就必须设置提醒时间")
 
+    # 级别名称：管理台维护的一份可自定义的列表，各级别从这里选。没有给出列表（旧的调用方）时，以各级别
+    # 现有的名称作为列表，保持原有行为。
+    raw_names = data.get("level_names")
+    if raw_names is not None and not isinstance(raw_names, list):
+        errors.append("级别名称必须是一个列表")
+        raw_names = None
+    if isinstance(raw_names, list) and len(raw_names) > MAX_LEVEL_NAMES:
+        errors.append(f"级别名称最多 {MAX_LEVEL_NAMES} 个")
+        raw_names = raw_names[:MAX_LEVEL_NAMES]
+    names: List[str] = []
+    for raw in raw_names if isinstance(raw_names, list) else []:
+        name = str(raw).strip()
+        if not name:
+            errors.append("级别名称不能为空")
+        elif len(name) > MAX_LEVEL_NAME_LENGTH:
+            errors.append(f"级别名称“{name[:20]}…”超过 {MAX_LEVEL_NAME_LENGTH} 个字符")
+        elif name in names:
+            errors.append(f"级别名称“{name}”重复")
+        else:
+            names.append(name)
+
     raw_levels = data.get("levels")
     if not isinstance(raw_levels, list):
         raw_levels = []
@@ -123,6 +152,20 @@ def validate(data: Dict) -> Dict:
                 seen_people[username] = index
         levels.append({"order": index, "name": _text(raw.get("name"), f"第 {index} 级的名称", 32, errors,
                                                      default=f"第 {index} 级"), "approvers": unique})
+    # 给出了名称列表时，每一级都必须从中选一个名称；列表里可以有暂时没用到的名称。没有给出列表时，各级别的
+    # 名称就是列表（旧的调用方）。
+    if isinstance(raw_names, list):
+        for index, level in enumerate(levels, 1):
+            typed = (raw_levels[index - 1] if isinstance(raw_levels[index - 1], dict) else {}).get("name")
+            if not str(typed or "").strip():
+                errors.append(f"第 {index} 级还没有选择级别名称")
+            elif level["name"] not in names:
+                errors.append(f"第 {index} 级的名称“{level['name']}”不在级别名称列表里")
+    else:
+        names = []
+        for level in levels:
+            if level["name"] not in names:
+                names.append(level["name"])
     if enabled and not levels:
         errors.append("启用的流程至少需要一个审批级别")
 
@@ -148,7 +191,7 @@ def validate(data: Dict) -> Dict:
             errors.append("启用邮件通知必须填写发件人")
     clean = {
         "enabled": enabled, "name": name, "remind_after_minutes": remind_after, "remind_repeat_minutes": remind_repeat,
-        "levels": levels,
+        "levels": levels, "level_names": names,
         "email": {"notify": notify, "host": host, "port": _integer(email.get("port"), "邮件端口", 1, 65535, errors,
                                                                 default=EMAIL_DEFAULTS["port"]),
                   "security": security, "username": _text(email.get("username"), "邮件账号", 128, errors),
@@ -174,7 +217,10 @@ def save(store, clean: Dict, actor: str, audit=None) -> Dict:
          int(clean["email"]["notify"]), clean["email"]["host"], clean["email"]["port"], clean["email"]["security"],
          clean["email"]["username"], clean["email"]["sender"], clean["email"]["portal_url"], now, actor)),
         ("DELETE FROM approval_levels WHERE workflow_id=1", ()),
+        ("DELETE FROM approval_level_names", ()),          # 级别名称列表随流程整体替换
     ]
+    for name in clean.get("level_names") or []:
+        statements.append(("INSERT INTO approval_level_names(name,created_at,created_by) VALUES(?,?,?)", (name, now, actor)))
     for level in clean["levels"]:
         statements.append(("INSERT INTO approval_levels(workflow_id,level_order,name) VALUES(1,?,?)",
                            (level["order"], level["name"])))
