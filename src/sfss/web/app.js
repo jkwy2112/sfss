@@ -1594,19 +1594,44 @@ function showApprovalHistory(transfer){
   if(!history.length) lines.push("尚无处理记录");
   openEvidenceDialog(`审批记录 · ${transfer.filename}`, lines);
 }
-/* 驳回后修改重提：沿用“提交外发”的表单，上传时带上被驳回的那次申请（multipartUpload → POST /v1/uploads 的 supersedes）。 */
+/* 驳回后修改重提：沿用“提交外发”的表单，上传时带上被驳回的那次申请（multipartUpload → POST /v1/uploads 的 supersedes）。
+   表单自己要让人看出它在“重新提交”：标题、说明、按钮和上次的驳回原因都在表单里，并滚到顶栏下方；提交或取消后恢复。
+   此前只在表单下方留一行提示，表单本身和新建申请时一模一样，看不出来该在哪里操作。 */
+const OUTBOUND_FORM_DEFAULTS = {title:"提交外发", lead:"提交后进入审批流程。请填写外发用途，审批员将据此判断。", submit:"提交外发审批"};
+function resubmitMode(on){
+  const form = $("#outbound-upload-form"); if(!form) return;
+  const classes = String(form.className || "").split(/\s+/).filter(name => name && name !== "resubmitting");
+  form.className = classes.concat(on ? ["resubmitting"] : []).join(" ");
+}
 function startResubmit(transfer){
   const input = $("#outbound-supersedes"); if(!input) return;
   input.value = transfer.id;
+  $("#outbound-form-title").textContent = `重新提交：${transfer.filename}`;
+  $("#outbound-form-lead").textContent = "上传修改后的文件并填写外发用途。新的申请会取代被驳回的那次，重新走审批流程。";
   $("#outbound-resubmit-text").textContent = `正在重新提交“${transfer.filename}”的修改版：请选择修改后的文件并填写外发用途，然后提交。`;
+  // 上次是谁、以什么决定处理的、原因是什么：优先取审批记录的最后一步，旧的本地审批没有记录时取申请上的字段。
+  const last = ((transfer.approval || {}).history || []).slice(-1)[0];
+  const actor = last ? last.username : transfer.approval_actor;
+  const comment = last ? last.comment : transfer.approval_comment;
+  const decision = approvalDecisions[(last || {}).decision] || approvalDecisions.rejected || "处理";
+  $("#outbound-resubmit-reason").textContent = `上次${actor ? `由 ${actor} ` : ""}${decision}：${comment || "（未填写原因）"}`;
   $("#outbound-resubmit-note").hidden = false;
-  $("#outbound-file")?.focus();
+  $("#outbound-submit").textContent = "提交修改版";
+  if(transfer.purpose && !$("#outbound-purpose").value) $("#outbound-purpose").value = transfer.purpose;
+  resubmitMode(true);
+  $("#outbound-upload-form").scrollIntoView?.({block:"start"});     // 卡片顶部停在吸顶顶栏下方（样式里的 scroll-margin-top）
+  $("#outbound-file")?.focus({preventScroll:true});
 }
 function cancelResubmit(){
   const input = $("#outbound-supersedes"); if(!input) return;
   input.value = "";
+  $("#outbound-form-title").textContent = OUTBOUND_FORM_DEFAULTS.title;
+  $("#outbound-form-lead").textContent = OUTBOUND_FORM_DEFAULTS.lead;
+  $("#outbound-submit").textContent = OUTBOUND_FORM_DEFAULTS.submit;
   $("#outbound-resubmit-text").textContent = "";
+  $("#outbound-resubmit-reason").textContent = "";
   $("#outbound-resubmit-note").hidden = true;
+  resubmitMode(false);
 }
 
 /* ---- 审批流程配置（管理台）：流程定义存在数据库里，经 /v1/admin/approval-workflow 读写 ---- */

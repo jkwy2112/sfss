@@ -314,6 +314,14 @@ tbody tr:hover { background: var(--tbl-hover) }
 .upload input[type=file] { border: 1px dashed var(--xt-border); border-radius: var(--xt-radius-standard);
                            padding: 12px; background: var(--xt-bg); width: 100%; color: var(--xt-text-muted) }
 .purpose-label { display: block; font-size: 13px; font-weight: 700; margin: 6px 0 }
+/* “提交外发”的卡片滚进视野时，顶部停在吸顶顶栏（60px）下方。 */
+.upload { scroll-margin-top: 76px }
+/* 重新提交被驳回的申请：卡片加边框强调；提示放在表单里，用错误语义的令牌（与“审批拒绝”状态标签一致）。 */
+.upload.resubmitting { border-color: var(--xt-error) }
+.resubmit-note { margin-top: 10px; padding: 10px 12px; border-radius: var(--xt-radius-standard);
+                 background: var(--xt-error-tint); color: var(--xt-error-text); font-size: 13px; line-height: 1.6 }
+.resubmit-note span { display: block }
+.resubmit-note .small-action { margin-top: 6px }
 .purpose-label textarea { width: 100%; border: 1px solid var(--xt-border);
                           border-radius: var(--xt-radius-standard); padding: 10px 12px;
                           background: var(--xt-surface); color: var(--xt-text); resize: vertical }

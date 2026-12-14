@@ -332,15 +332,23 @@
         <section id="page-transfer-submit" class="page" hidden>
           <div class="flow card"><span class="zone red">选择文件</span><i>→</i><span>扫描与分类</span><i>→</i><span>审批</span><i>→</i><span class="zone green">绿区可下载</span></div>
           <form id="outbound-upload-form" class="upload card">
-            <div><h3>提交外发</h3><p>提交后进入审批流程。请填写外发用途，审批员将据此判断。</p></div>
-            <!-- 驳回后修改重提：沿用本表单，上传时带上被驳回的那次申请（app.js 的 startResubmit / cancelResubmit）。 -->
+            <div>
+              <h3 id="outbound-form-title">提交外发</h3>
+              <p id="outbound-form-lead">提交后进入审批流程。请填写外发用途，审批员将据此判断。</p>
+              <!-- 驳回后修改重提：沿用本表单，上传时带上被驳回的那次申请。进入该状态时标题、说明、按钮和这里的提示一起变，
+                   上次的驳回原因就显示在表单里（app.js 的 startResubmit / cancelResubmit）。 -->
+              <div id="outbound-resubmit-note" class="resubmit-note" role="status" aria-live="polite" hidden>
+                <span id="outbound-resubmit-text"></span>
+                <span id="outbound-resubmit-reason"></span>
+                <button id="outbound-resubmit-cancel" class="secondary small-action" type="button">取消重新提交</button>
+              </div>
+            </div>
             <input id="outbound-supersedes" type="hidden">
             <input id="outbound-file" type="file" required>
             <label class="purpose-label">外发用途（必填）<textarea id="outbound-purpose" rows="3" maxlength="500" required placeholder="交付客户 X 的 GDS 出片，工单 #12345"></textarea></label>
-            <button class="primary" type="submit">提交外发审批</button>
+            <button id="outbound-submit" class="primary" type="submit">提交外发审批</button>
           </form>
           <p id="outbound-upload-result" role="status" aria-live="polite"></p>
-          <p id="outbound-resubmit-note" class="table-note" role="status" aria-live="polite" hidden><span id="outbound-resubmit-text"></span> <button id="outbound-resubmit-cancel" class="secondary small-action" type="button">取消重新提交</button></p>
           <div class="table-card card">
             <div class="table-heading"><h3>我的外发记录</h3><span>状态、审批人、有效期</span></div>
             <div class="table-wrap"><table><thead><tr><th>文件</th><th>分类</th><th>状态</th><th>详情</th><th>审批人</th><th>有效期</th><th>操作</th></tr></thead><tbody id="outbound-rows"></tbody></table></div>

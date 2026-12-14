@@ -577,6 +577,21 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.equal(get('#outbound-supersedes').value, 'w-2');
   assert.equal(get('#outbound-resubmit-note').hidden, false);
   assert.match(get('#outbound-resubmit-text').textContent, /^正在重新提交“b\.txt”的修改版/);
+  // 表单自己说明它处在“重新提交”状态：标题、说明、按钮和驳回原因都在表单里，上次填的用途也带进来。
+  // 此前只在表单下方留一行提示，表单和新建申请时一模一样，看不出该在哪里操作（2026-12 在浏览器里实测确认）。
+  assert.deepEqual([get('#outbound-form-title').textContent, get('#outbound-form-lead').textContent, get('#outbound-submit').textContent,
+                    get('#outbound-resubmit-reason').textContent, get('#outbound-upload-form').className],
+                   ['重新提交：b.txt', '上传修改后的文件并填写外发用途。新的申请会取代被驳回的那次，重新走审批流程。', '提交修改版',
+                    '上次拒绝：（未填写原因）', 'resubmitting']);
+  ctx.startResubmit({id: 'w-5', filename: 'e.txt', purpose: '交付客户评审',
+                     approval: {history: [{username: 'approver2', decision: 'approved', comment: '同意'}, {username: 'approver3', decision: 'rejected', comment: '含内部项目代号'}]}});
+  assert.deepEqual([get('#outbound-resubmit-reason').textContent, get('#outbound-purpose').value],
+                   ['上次由 approver3 拒绝：含内部项目代号', '交付客户评审']);          // 取审批记录的最后一步；决定用接口下发的名称
+  ctx.cancelResubmit();
+  assert.deepEqual([get('#outbound-form-title').textContent, get('#outbound-submit').textContent, get('#outbound-resubmit-note').hidden,
+                    get('#outbound-resubmit-reason').textContent, get('#outbound-upload-form').className],
+                   ['提交外发', '提交外发审批', true, '', '']);                        // 取消后表单恢复成新建申请的样子
+  ctx.startResubmit({id: 'w-2', filename: 'b.txt'});                                 // 回到下面提交测试要用的状态
   get('#outbound-file').files = [{name: 'b-fixed.txt', size: 5}]; get('#outbound-purpose').value = '已脱敏，重新提交';
   await form.listeners.submit({preventDefault() {}, target: form, submitter: makeNode('button')});
   const upload = calls.filter(call => call.multipart).pop();
