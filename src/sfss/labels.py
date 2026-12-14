@@ -156,6 +156,7 @@ AUDIT_ACTIONS: Dict[str, str] = {
     'approval.started': '发起外发审批',
     'approval.decision': '外发审批决定',
     'approval.pending.list': '查看待我审批',
+    'approval.pending.evidence': '查看审批证据（文件类型与结构）',
     'admin.approval_workflow.read': '查看审批流程',
     'admin.approval_workflow.update': '修改审批流程',
     'admin.approval_requests.read': '查看审批申请',
@@ -241,6 +242,11 @@ VIRUS_SCANNING: Dict[str, str] = {
 }
 # 邮件服务器的加密方式
 SMTP_SECURITY: Dict[str, str] = {'starttls': 'STARTTLS（587 等端口）', 'ssl': 'SSL/TLS（465 等端口）'}
+# 内置内容类型的名称：审批通知与待办里的“文件类型”用它（结构摘要见 structure.py）
+FILE_TYPES: Dict[str, str] = {'application/pdf': 'PDF 文档', 'application/zip': 'ZIP 压缩包',
+                              'application/gzip': 'gzip 压缩文件', 'image/png': 'PNG 图像', 'image/jpeg': 'JPEG 图像',
+                              'application/x-elf': 'ELF 目标或可执行文件', 'text/plain': '纯文本',
+                              'application/octet-stream': '未知二进制'}
 
 
 # 审计记录里的结果与位置（“区域”一列除区域外还会出现隔离区、维护任务、启动过程等）
@@ -270,6 +276,7 @@ def vocabulary() -> Dict[str, dict]:
         "approval_providers": APPROVAL_PROVIDERS, "approval_states": APPROVAL_STATES,
         "approval_decisions": APPROVAL_DECISIONS, "approval_notices": APPROVAL_NOTICES,
         "approval_delivery": APPROVAL_DELIVERY, "smtp_security": SMTP_SECURITY,
+        "file_types": FILE_TYPES,
         "virus_scanning": VIRUS_SCANNING,
         "portal_titles": {**PORTAL_TITLES, **{
             zone_id: {"brand": DATA_PORTAL_BRAND.format(name=name), "login": DATA_PORTAL_LOGIN.format(name=name)}

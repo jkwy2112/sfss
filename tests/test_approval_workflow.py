@@ -297,6 +297,30 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(409, self.decide(transfer["id"], "r1", True)[0])
         self.assertIn(("expired", "alice"), [(row["kind"], row["recipient"]) for row in self.notifications(transfer["id"])])
 
+    def test_pending_list_and_evidence_show_a_reference_and_the_file_shape_never_its_content(self):
+        """审批人看到的是编号、类型与结构（“形状”），文件内容既不进待办列表，也不进证据接口。"""
+        self.use_workflow()
+        _, transfer = self.submit(content=b"top secret schematic\nsecond line\n")
+        reference = approval_workflow.reference_code(transfer["id"], transfer["created_at"])
+        pending = self.pending("r1")
+        self.assertEqual(reference, pending[0]["reference"])
+        self.assertRegex(reference, r"^SFSS-\d{8}-[0-9A-F]{12}$")
+        self.assertEqual(reference, approval_workflow.reference_code(transfer["id"], transfer["created_at"]))   # 可重复推导
+        self.assertNotEqual(reference, approval_workflow.reference_code("3aa37aec-470d-4995-acba-63edd87b6ac7", transfer["created_at"]))
+        self.assertNotIn("top secret", json.dumps(pending))                                 # 待办列表不带内容
+        def evidence(who, transfer_id=transfer["id"]):
+            status, _, payload = self.request("GET", f"/v1/approvals/pending/{transfer_id}/evidence",
+                                              headers={"Authorization": f"Bearer {who}", "X-SFSS-Zone": "red"})
+            return status, (json.loads(payload) if payload else None)
+        status, payload = evidence("r1")
+        self.assertEqual((200, "纯文本（text/plain，.txt）", reference), (status, payload["file_type"], payload["reference"]))
+        self.assertIn("2 行文本，最长一行 20 个字符", "；".join(payload["facts"]))
+        self.assertNotIn("top secret", json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(404, evidence("r3")[0])            # 下一级的审批人现在还看不到
+        self.assertEqual(404, evidence("a")[0])             # 申请人不是审批人
+        self.assertEqual(404, evidence("r1", "00000000-0000-0000-0000-000000000001")[0])
+        self.assertEqual(401, self.request("GET", f"/v1/approvals/pending/{transfer['id']}/evidence")[0])
+
     def test_email_is_sent_through_the_configured_server_and_failures_stay_visible(self):
         with tempfile.TemporaryDirectory() as folder:
             secret = Path(folder) / "smtp-password"
@@ -349,6 +373,10 @@ class ApprovalWorkflowTests(unittest.TestCase):
             for expected in ("申请人：alice", "当前级别：部门主管（第 1/2 级）", "https://red.example.internal:8444"):
                 self.assertIn(expected, body)
             self.assertNotIn("outbound design notes", body)                               # 邮件不携带文件内容
+            # 申请编号、文件类型与结构摘要随邮件发出；摘要只有“形状”，同样不含内容
+            self.assertIn(f"申请编号：{approval_workflow.reference_code(transfer['id'], transfer['created_at'])}", body)
+            self.assertIn("文件类型：纯文本（text/plain，.txt）", body)
+            self.assertIn("文件结构：1 行文本，最长一行 21 个字符；仅 ASCII 字符", body)
             self.assertEqual([("pending", "approver2")], [(row["kind"], row["recipient"]) for row in approval_workflow.delivery_problems(self.service.store)])
             # 连续失败六次后不再重试，原因留在记录里
             self.service.store.execute("UPDATE approval_notifications SET sent_at=0, error='', attempts=5 WHERE recipient='approver1'")

@@ -2112,6 +2112,14 @@ def make_handler(service: SFSSService, authenticator):
                 self.audit(actor, "approval.pending.list", "success", details={"count": len(pending)})
                 return self.respond(200, {"requests": pending})
 
+            if (method == "GET" and len(path) == 5 and path[:3] == ["v1", "approvals", "pending"]
+                    and path[4] == "evidence"):
+                # 审批人点开待办里的一份申请：文件类型与结构摘要（只有“形状”，不含内容）。与待办列表同一组
+                # 网关白名单路径；不可缓存。
+                evidence = service.approval_evidence(path[3], actor)
+                self.audit(actor, "approval.pending.evidence", "success", path[3], {"facts": len(evidence["facts"])})
+                return self.respond(200, evidence, {"Cache-Control": "no-store"})
+
             if method in {"GET", "PUT"} and path == ["v1", "admin", "approval-workflow"]:
                 # 审批流程的定义：平台管理员在管理台配置，存在数据库里。
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")

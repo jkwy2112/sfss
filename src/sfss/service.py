@@ -25,6 +25,7 @@ from .types import (custom_signatures, detect_content,
                      extension_conflicts, parse_custom_types)
 from .classifiers import OutboundClassifier
 from .approvals import LocalApprovalProvider, WeComApprovalProvider
+from . import structure
 
 
 ALLOWED_TRANSITIONS = {
@@ -1173,7 +1174,7 @@ class SFSSService:
                 approval_workflow.finish(self.store, row["id"], "expired", now)
                 approval_workflow.queue(self.store, row["id"], "expired",
                                         [self.store.one("SELECT uploader FROM outbound_transfers WHERE id=?", (row["id"],))["uploader"]])
-            result = notify_email.flush(self.store, self.settings.smtp_password_file, now)
+            result = notify_email.flush(self.store, self.settings.smtp_password_file, now, summarizer=self.structure_summary)
             stats["approval_emails_sent"] = result["sent"]
             stats["approval_emails_failed"] = result["failed"]
         except Exception as exc:  # 通知只是辅助：记录后继续下一次维护
@@ -1382,50 +1383,24 @@ class SFSSService:
 
     @classmethod
     def _gds_summary(cls, head: bytes) -> Dict:
-        """Walk leading GDSII records only; any parse doubt falls back to hex."""
-        offset = 0; version = None; libname = None; units = None; structures = 0; truncated = False
-        names = []
-        while offset + 4 <= len(head):
-            length = int.from_bytes(head[offset:offset + 2], "big")
-            if length < 4: return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
-            record_type = head[offset + 2]; data_type = head[offset + 3]
-            data = head[offset + 4:offset + length]
-            if offset + length > len(head): truncated = True; break
-            if record_type == 0x00 and data_type == 0x02: version = int.from_bytes(data[:2], "big") if len(data) >= 2 else None
-            elif record_type == 0x02 and data_type == 0x06:
-                libname = data.rstrip(b"\x00").decode("ascii", errors="replace") or None
-            elif record_type == 0x03 and data_type == 0x05 and len(data) == 16:
-                units = f"user={int.from_bytes(data[:8], 'big')} dbu-exp={int.from_bytes(data[8:], 'big')}"
-            elif record_type == 0x05 and data_type == 0x02: structures += 1
-            elif record_type == 0x06 and data_type == 0x06 and len(names) < 10:
-                names.append(data.rstrip(b"\x00").decode("ascii", errors="replace"))
-            offset += length
-        if version is None and libname is None and units is None:
+        """审批证据预览里的 GDSII 一段：解析与结构摘要（structure.py）共用同一份头部解析。"""
+        parsed = structure.parse_gds(head)
+        if parsed is None:
             return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
         return {"kind": "gds", "preview": "\n".join(filter(None, [
-            f"GDSII 版本: {version}" if version is not None else None,
-            f"库名 (LIBNAME): {libname}" if libname else None,
-            f"单元数 (BGNSTR): {structures}{'+' if truncated else ''}{'（头部截断，仅统计前 1 MiB）' if truncated else ''}",
-            f"首批单元名: {', '.join(names)}" if names else None,
+            f"GDSII 版本: {parsed['version']}" if parsed["version"] is not None else None,
+            f"库名 (LIBNAME): {parsed['libname']}" if parsed["libname"] else None,
+            f"单元数 (BGNSTR): {parsed['structures']}{'+' if parsed['truncated'] else ''}{'（头部截断，仅统计前 1 MiB）' if parsed['truncated'] else ''}",
+            f"首批单元名: {', '.join(parsed['names'])}" if parsed["names"] else None,
         ])) or "(GDSII 结构已识别但头部无摘要字段)"}
 
     @classmethod
     def _fpga_summary(cls, head: bytes) -> Dict:
-        magic = b"\x00\x09\x0f\xf0\x0f\xf0\x0f\xf0\x0f\xf0\x00\x00\x01"
-        if not head.startswith(magic):
+        parsed = structure.parse_fpga(head)
+        if parsed is None:
             return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
-        offset = len(magic); fields = {}
-        for tag, label in ((b"a", "设计名"), (b"b", "器件"), (b"c", "日期"), (b"d", "时间")):
-            if offset + 3 > len(head) or head[offset:offset + 1] != tag:
-                return cls._hex_summary(head[:cls.PREVIEW_HEX_BYTES])
-            length = int.from_bytes(head[offset + 1:offset + 3], "big")
-            fields[label] = head[offset + 3:offset + 3 + length].decode("ascii", errors="replace")
-            offset += 3 + length
-        bit_length = None
-        if head[offset:offset + 1] == b"e" and offset + 5 <= len(head):
-            bit_length = int.from_bytes(head[offset + 1:offset + 5], "big")
-        lines = [f"{label}: {value}" for label, value in fields.items() if value]
-        if bit_length is not None: lines.append(f"位流数据长度: {bit_length} 字节")
+        lines = [f"{label}: {value}" for label, value in parsed["fields"] if value]
+        if parsed["bit_length"] is not None: lines.append(f"位流数据长度: {parsed['bit_length']} 字节")
         return {"kind": "fpga", "preview": "\n".join(lines) or "(FPGA 位流容器已识别)"}
 
     @staticmethod
@@ -1437,6 +1412,43 @@ class SFSSService:
             ascii_part = "".join(chr(byte) if 0x20 <= byte < 0x7f else "." for byte in block)
             lines.append(f"{base:08x}  {hex_part:<47}  {ascii_part}")
         return {"kind": "hex", "preview": "\n".join(lines) or "(空文件)"}
+
+    # ---- 文件结构摘要（通知与待办共用；不含文件内容）--------------------------------------------
+    STRUCTURE_SPOOL_MAX_BYTES = 256 * 1024 * 1024   # 对象存储上的文件不超过这个大小才落盘解析结构
+
+    def structure_summary(self, transfer: Dict) -> Dict:
+        """审批人判断申请时要看的文件“形状”：类型与结构事实（structure.py），不含正文、单元格或十六进制转储。
+
+        文件读不到、或在对象存储上且过大时只报类型并写明原因，绝不因此让通知或待办失败。
+        """
+        result = {"file_type": structure.file_type(transfer), "facts": []}
+        storage = str(transfer.get("storage_path") or "")
+        if not storage:
+            result["facts"] = ["文件已按保留策略清除"]
+            return result
+        spooled = None
+        try:
+            if storage.startswith("s3://"):
+                if int(transfer.get("size") or 0) > self.STRUCTURE_SPOOL_MAX_BYTES:
+                    result["facts"] = [f"文件在对象存储上且超过 {structure.human_size(self.STRUCTURE_SPOOL_MAX_BYTES)}，未解析结构"]
+                    return result
+                spooled = self.payload_file(storage)
+            with structure.PayloadSource(spooled if spooled is not None else self.payload_file(storage)) as source:
+                result["facts"] = structure.facts(transfer, source)
+        except OSError:
+            result["facts"] = ["文件暂时读不到，未解析结构"]
+        finally:
+            self._discard_spool(spooled, storage)
+        return result
+
+    def approval_evidence(self, transfer_id: str, actor: str) -> Dict:
+        """「待我审批」里点开一份申请时看到的证据：文件类型、结构摘要、编号。只有当前级别的审批人能看。"""
+        pending = next((item for item in approval_workflow.pending_for(self.store, actor) if item["id"] == transfer_id), None)
+        if pending is None:
+            raise ServiceError(404, "approval request not found")
+        transfer = self.get_outbound(transfer_id)
+        summary = self.structure_summary(transfer)
+        return {"id": transfer_id, "reference": pending["reference"], "file_type": summary["file_type"], "facts": summary["facts"]}
 
     def rescan(self, object_id: str):
         self.require_workflow("inbound")

@@ -30,6 +30,17 @@ EMAIL_DEFAULTS = {"notify": False, "host": "", "port": 587, "security": "starttl
                   "username": "", "sender": "", "portal_url": ""}
 
 
+def reference_code(transfer_id: str, created_at: int = 0) -> str:
+    """申请的短编号，如 SFSS-20261214-A1B2C3D4E5F6：日期取申请创建日（UTC），后 12 位取申请 UUID 的前 12 个十六进制位。
+
+    不新增存储：每次上传的申请都有新的 UUID，所以编号也随之唯一；通知、审批意见和审计里用它指代一份申请，
+    比完整的 UUID 好读、好引用。
+    """
+    clean = re.sub(r"[^A-Fa-f0-9]", "", str(transfer_id or ""))[:12].upper() or "0" * 12
+    stamp = time.strftime("%Y%m%d", time.gmtime(int(created_at))) if created_at else "00000000"
+    return f"SFSS-{stamp}-{clean}"
+
+
 def level_names(store) -> List[str]:
     """可自定义的级别名称，按添加顺序。管理台配置流程时各级别从这里选，不再手写。"""
     return [row["name"] for row in store.all("SELECT name FROM approval_level_names ORDER BY rowid")]
@@ -326,7 +337,8 @@ def pending_for(store, username: str) -> List[Dict]:
         if username not in approvers_of(snap, row["current_level"]):
             continue
         current = next((level for level in snap.get("levels", []) if level["order"] == row["current_level"]), {})
-        result.append({"id": row["id"], "filename": row["filename"], "uploader": row["uploader"], "size": row["size"],
+        result.append({"id": row["id"], "reference": reference_code(row["id"], row["created_at"]),
+                       "filename": row["filename"], "uploader": row["uploader"], "size": row["size"],
                        "sha256": row["sha256"], "media_type": row["media_type"], "type_conflict": row["type_conflict"],
                        "scan_detail": row["scan_detail"], "classification": row["classification"], "purpose": row["purpose"],
                        "approval_expires_at": row["approval_expires_at"], "current_level": row["current_level"],

@@ -893,10 +893,14 @@ function openEvidenceDialog(title,lines,previewText){
   close.onclick=()=>dialog.close();actions.append(close);dialog.append(actions);
   dialog.addEventListener("close",()=>dialog.remove());
   document.body.append(dialog);dialog.showModal();
+  return dialog;
 }
+/* 待办里的“证据”：类型、哈希、扫描结论、用途，以及文件的类型与结构摘要（GET …/evidence，按需读取——要读隔离区里的文件，
+   所以不放进待办列表）。摘要只有“形状”：不含正文、单元格或十六进制转储。 */
 function showApprovalEvidence(transfer){
   const commitment=transfer.expected_sha256===undefined?"":transfer.expected_sha256===transfer.sha256?"已核验：上传者声明的哈希与最终文件一致":transfer.expected_sha256?"不一致：最终文件与上传时声明不同！":"未声明：上传者未承诺文件哈希";
-  openEvidenceDialog("外发审批证据",[
+  const structureLine=`文件结构：${transfer.reference ? `${transfer.reference} · ` : ""}读取中…`;
+  const dialog=openEvidenceDialog("外发审批证据",[
     `文件：${transfer.filename}`,
     `申请人：${transfer.uploader}`,
     `大小：${formatSize(transfer.size)}`,
@@ -908,7 +912,14 @@ function showApprovalEvidence(transfer){
     `审批截止：${transfer.approval_expires_at?new Date(transfer.approval_expires_at*1000).toLocaleString():"—"}`,
     "",
     formatScanDetail(transfer.scan_detail),
+    "",
+    structureLine,
   ].filter(Boolean));
+  const lines=dialog.children[1].textContent.split("\n");
+  api(`/v1/approvals/pending/${transfer.id}/evidence`).then(evidence=>{
+    lines[lines.length-1]=`文件结构：${evidence.file_type}`+((evidence.facts||[]).length?`\n${(evidence.facts||[]).map(fact=>`· ${fact}`).join("\n")}`:"");
+    dialog.children[1].textContent=lines.join("\n");
+  }).catch(()=>{ lines[lines.length-1]="文件结构：暂时读不到"; dialog.children[1].textContent=lines.join("\n"); });
 }
 async function showOutboundPreview(transfer){
   try{

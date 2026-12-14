@@ -13,7 +13,7 @@ from email.message import EmailMessage
 from email.utils import formatdate
 from typing import Dict
 
-from . import approval_workflow
+from . import approval_workflow, structure
 
 SUBJECTS = {
     "pending": "待你审批的外发申请",
@@ -93,12 +93,24 @@ def send(settings: Dict, secret: str, sender: str, recipient: str, subject: str,
 
 
 def compose(settings: Dict, kind: str, transfer: Dict, detail: Dict) -> tuple:
-    """生成邮件的主题与正文：只有文件名、申请人、级别和处理意见，不含文件内容。"""
+    """生成邮件的主题与正文：申请编号、文件名、文件类型、结构摘要、申请人、级别和处理意见；不含文件内容或预览。
+
+    detail 里的 file_type / structure_facts 来自 service.structure_summary（只读文件的“形状”）。
+    """
+    reference = transfer.get("reference") or (
+        approval_workflow.reference_code(transfer["id"], transfer.get("created_at") or 0) if transfer.get("id") else ""
+    )
     subject = f"【SFSS】{SUBJECTS.get(kind, '外发审批通知')}：{transfer['filename']}"
-    lines = [f"文件名称：{transfer['filename']}",
-             f"申请人：{transfer['uploader']}",
-             f"文件大小：{transfer['size']} 字节",
-             f"申请时间：{_clock(transfer['created_at'])}"]
+    lines = []
+    if reference:
+        lines.append(f"申请编号：{reference}")
+    lines += [f"文件名称：{transfer['filename']}",
+              f"申请人：{transfer['uploader']}",
+              f"文件大小：{structure.human_size(transfer['size'])}（{transfer['size']} 字节）",
+              f"文件类型：{detail.get('file_type') or structure.file_type(transfer)}"]
+    if detail.get("facts"):
+        lines.append("文件结构：" + "；".join(detail["facts"]))
+    lines.append(f"申请时间：{_clock(transfer['created_at'])}")
     if transfer.get("purpose"):
         lines.append(f"申请说明：{transfer['purpose']}")
     if detail.get("level_name"):
@@ -123,8 +135,12 @@ def _clock(timestamp) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(timestamp))) + " (UTC)" if timestamp else "—"
 
 
-def flush(store, password_file: str, now: int = None, limit: int = 20) -> Dict:
-    """发送到期的通知。返回计数；逐封记录成功或失败原因，失败的按退避重试。"""
+def flush(store, password_file: str, now: int = None, limit: int = 20, summarizer=None) -> Dict:
+    """发送到期的通知。返回计数；逐封记录成功或失败原因，失败的按退避重试。
+
+    summarizer(transfer) 返回 {"file_type", "facts"}（service.structure_summary）：给审批人的通知里带上文件的类型与
+    结构摘要——只有“形状”，没有内容。没有传 summarizer 时邮件里只有文件名等基本信息。
+    """
     import time
     now = int(time.time()) if now is None else now
     stats = {"sent": 0, "failed": 0, "skipped": 0}
@@ -161,8 +177,8 @@ def flush(store, password_file: str, now: int = None, limit: int = 20) -> Dict:
         stats["failed"] += len(ready)
         return stats
     for row in ready:
-        transfer = store.one("SELECT filename, uploader, size, created_at, purpose FROM outbound_transfers WHERE id=?",
-                             (row["request_id"],))
+        transfer = store.one("SELECT id, filename, uploader, size, created_at, purpose, media_type, classification, storage_path "
+                             "FROM outbound_transfers WHERE id=?", (row["request_id"],))
         detail = {}
         if row["kind"] in ("pending", "reminder"):
             current = approval_workflow.request(store, row["request_id"]) or {}
@@ -172,9 +188,14 @@ def flush(store, password_file: str, now: int = None, limit: int = 20) -> Dict:
             transfer_row = store.one("SELECT approval_actor, approval_comment, approval_expires_at FROM outbound_transfers WHERE id=?",
                                      (row["request_id"],))
             detail = {"actor": (transfer_row or {}).get("approval_actor"), "comment": (transfer_row or {}).get("approval_comment")}
+        if transfer and summarizer is not None and row["kind"] in ("pending", "reminder"):
+            try:
+                detail.update(summarizer(dict(transfer)))
+            except Exception:
+                pass                      # 摘要只是辅助证据：读不到文件就不写这一段，邮件照发
         try:
-            subject, body = compose(settings, row["kind"], dict(transfer or {"filename": row["request_id"], "uploader": "",
-                                                                           "size": 0, "created_at": 0}), detail)
+            subject, body = compose(settings, row["kind"], dict(transfer or {"id": row["request_id"], "filename": row["request_id"],
+                                                                           "uploader": "", "size": 0, "created_at": 0}), detail)
             send(settings, secret, settings["sender"], row["email"], subject, body)
         except Exception as exc:
             attempts = row["attempts"] + 1
