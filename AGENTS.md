@@ -25,8 +25,8 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 
 ## 测试
 
-- 全量约 735 项，**skip ~239 是常态**（ClamAV/V2/S3 等可选依赖未安装），只看 FAILED。装了可选依赖的环境里 skip 会明显减少，属正常。
-- `db.py` 的 `SCHEMA_VERSION` 改动后，`tests/test_zones.py` 里 `assertEqual(N, store.schema_version())` 要同步加一。
+- 全量约 875 项，**skip ~240 是常态**（ClamAV/V2/S3 等可选依赖未安装），只看 FAILED。装了可选依赖的环境里 skip 会明显减少，属正常。
+- `db.py` 的 `SCHEMA_VERSION` 改动后，`tests/test_zones.py` 里 `assertEqual(N, store.schema_version())` 要同步加一（`test_operations.py`、`test_console_data.py` 里也写死了这个数）。现在是 16。**结构版本一变，已有部署就不能原地升级到这一代发布包**（`upgrade-release` 会拒绝并说明要走全新部署），所以新增表 / 列要一次攒齐，别为小事升版本。
 - 测试各自建临时 data dir，互不干扰，但**不要**在跑测试时占用 8080 或共享 data dir。
 
 ## v1 后端（src/sfss/server.py）
@@ -55,9 +55,14 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 外发审批的提供者有三种：`local`（生产禁用）、`wecom`、`workflow`（平台内逐级审批，不依赖企业微信）。流程在管理台「系统」→「审批流程」页配置，存 `approval_workflows` / `approval_levels` / `approval_level_approvers`；每份申请在**发起时保存流程快照**（`approval_requests.snapshot`），之后改流程不影响在途申请。
 - 审批人是**域用户**，在绿区、红区门户的「文件传输」→「待我审批」里处理（`GET /v1/approvals/pending`、`POST /v1/outbound/<id>/decision`）。这两个路径已加进 `deploy/nginx/{red,green}-outbound.conf`、`red.conf`、`green.conf` 和双向单核包 `deploy/docker-unified/templates/routes/data-{upload,download}.conf` 的白名单，纯入站包的 `*-inbound.conf` 不放行（入站部署没有外发）。决定路由因此不再只限管理面：**处理器按提供者区分**，`local` / `wecom` 的决定经区域网关来的一律 403。
 - 规则全部由核心判定：只有当前级别的审批人能处理；**申请人不能审批自己的申请**（发起时把申请人从各级名单里去掉；某一级因此空了，这份申请直接隔离并写明原因）；同一人不能出现在两个级别；服务账号不能作为审批人。改这几处判定时同步 `tests/test_approval_workflow.py`。
-- 通知只是辅助，失败不影响审批：站内待办 + 邮件（`approval_notifications` 队列，`notify_email.flush` 按退避重试、最多六次，原因留在记录里并显示在「审批流程」页“未送到的邮件”）。收件地址以账号**发送时**的邮箱为准。SMTP 口令不进数据库，只在主机私有文件 `SFSS_SMTP_PASSWORD_FILE`：生产用 `stack.sh smtp-password` 设置（经一次性容器写入 `secrets/smtp-password`，不计入配置封存，不用重启）。
+- 通知只是辅助，失败不影响审批：站内待办 + 三条渠道（邮件、企业微信、飞书）。队列在 `approval_notifications`，由 `approval_notify.flush` 按退避重试、最多六次，原因留在记录里并显示在「审批流程」页“未送到的通知”。每条通知只走一条渠道：账号指定了“审批通知方式”就用它，否则按 企业微信 → 飞书 → 邮件 挑第一个已启用且有地址的。通知内容由 `approval_notice.build` 统一生成；邮件由核心自己发（`notify_email`），SMTP 口令只在主机私有文件 `SFSS_SMTP_PASSWORD_FILE`（生产用 `stack.sh smtp-password` 设置，不计入配置封存，不用重启）。收件地址以账号**发送时**的邮箱为准。
 - 「通道策略」页的审批方式下拉框、名称与顺序来自 `/v1/admin/effective-policy` 的 `approval_providers` / `approval_provider_order`；审批方式指向没启用的流程时，后端在 `directions.outbound.approval.workflow.ready` 里如实报告，这种申请会被隔离。
 - 管理接口（流程定义、全部申请）**只接受平台管理员**，没有放宽角色种子；`pageVisible("approval-flow")` 与此一致。
+- **审批级别名称是管理台维护的一份列表**（`approval_level_names` 表），各级别从下拉框里选，不再手写；账号的审批通知资料（企业微信 / 飞书账号标识、偏好的渠道）在 `users` 表的三列里。
+- **通知里只有文件的“形状”**：申请编号（`approval_workflow.reference_code`，由 UUID 与创建时间推导，不新增存储）、文件类型、结构摘要（`structure.py`：GDS/FPGA 元数据、PDF 页数与加密/嵌入文件/脚本、ZIP 条目与宏/可执行文件、图片尺寸、文本行列与 JSON/CSV 结构）。任何情况下不输出正文、单元格或十六进制转储，读取有上限，解析失败只报类型。`outbound_preview`（管理台的证据预览）与它共用 GDSII / FPGA 的头部解析。待办的证据对话框按需取 `GET /v1/approvals/pending/<id>/evidence`——要读隔离区文件，所以不放进待办列表（`pending_for` 在每次 `/v1/me` 里都会被调用）。
+- **企业微信 / 飞书经审批连接器投递**（`deploy/approval-connector/`，协议见 `docs/APPROVAL_CONNECTOR.md`）：连接器部署在出网区，只主动外连 IM 平台、不监听公网端口（处理页监听可选），与核心之间沿用 `SFSS_APPROVAL_RELAY_*` 的 mTLS + HMAC，不新增环境变量。带决定的通知有一次性令牌（记在通知行上，**不进审计日志**，不出现在任何卡片或消息上）；`POST /v1/integrations/approval-connector/callback` 只在申请仍停在令牌对应的那一级时有效，其余判定与门户里审批完全相同——连接器说“是谁点的”不算数。IM 账号靠一次性绑定码对上人（管理员在用户管理的“通知”里生成，本人向机器人发“绑定 <码>”）。启用即时通讯通知或处理页地址前，核心要求连接器链路配齐；链路后来配坏时不挡住流程的其它修改。
+- 连接器的 IM 细节来自企业微信 / 飞书的开放文档，**没有在真实租户上验证过**（README 列了上线前必须逐条确认的事项）；只能部署一个实例。测试里企业微信用脚本化的假连接、飞书用假 SDK 对象（`tests/test_approval_connector_kit.py`），核心与连接器逻辑在一起的端到端在 `tests/test_approval_connector.py`。
+- `notify_email._tls_context` 曾有一个只在第二封邮件才触发的缺陷（单测把 `send` 整个替换掉，所以一直没发现）：现在 `tests/test_notify_email.py` 对着进程内的 SMTP 服务器真实握手连发两封。改邮件发送时别只靠替换 `send` 的用例。
 
 ## 前端（src/sfss/web/）
 
@@ -65,7 +70,8 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 整个控制台是单文件 `app.js`（约 1200+ 行压缩风格），改完必跑 `node --check src/sfss/web/app.js`（CI 里有）。
 - 后端布尔字段以 SQLite 整数返回（0/1）。前端判断必须 `x === 1 || x === true`，写 `x !== false` 会把 `0` 当真——已经踩过一次（管理员看到文件传输导航）。
 - 用户/角色管理的表单是统一 slide-in 抽屉（`#user-form`、`#role-form`），列表行按钮 `openDrawer(id)` 打开；新增和编辑共用同一抽屉。
-- 审批相关的全部文字（状态、决定、通知类型、投递状态、加密方式）同样来自 `labels`（`approval_states` / `approval_decisions` / `approval_notices` / `approval_delivery` / `smtp_security`）。审批人是**身份不是角色**：`/v1/me` 的 `approval_approver` 决定「待我审批」页与导航徽标是否出现。审批代码集中在 `app.js` **文件末尾**的“审批”一节：`tests/test_web_admin.js` 按注释标记切片执行代码，新代码块不要插进「区域总览」到「管理员数据加载」之间，否则会被卷进那个切片；被 `renderPolicyRules` 调用的辅助函数要写成单行（那个测试按行加载它们）。「提交外发」表单沿用同一张表单做“修改后重新提交”：进入该状态时标题、按钮、表单内的驳回原因和预填的用途都要变（`startResubmit` / `cancelResubmit`），并滚到顶栏下方——2026-12 之前只在表单外留一行提示，表单和新建申请时一模一样，在真实浏览器里看不出该在哪里操作。`tests/test_web_admin.js` 审批一节的假 DOM 节点只有 `focus()` 等少数方法，没有 `scrollIntoView`、`classList`：脚本里用可选调用（`?.scrollIntoView?.()`）并直接改 `className`，否则行为测试里是 TypeError。
+- 用户列表里的“通知”按钮打开账号的审批通知设置对话框（`openUserNotifyDialog`）：邮箱、审批通知方式（选项来自 `labels.notify_channels`）、企业微信 / 飞书绑定码（`POST /v1/admin/users/<name>/im-binding`）。
+- 审批相关的全部文字（状态、决定、通知类型、投递状态、加密方式、通知渠道）同样来自 `labels`（`approval_states` / `approval_decisions` / `approval_notices` / `approval_delivery` / `smtp_security`）。审批人是**身份不是角色**：`/v1/me` 的 `approval_approver` 决定「待我审批」页与导航徽标是否出现。审批代码集中在 `app.js` **文件末尾**的“审批”一节：`tests/test_web_admin.js` 按注释标记切片执行代码，新代码块不要插进「区域总览」到「管理员数据加载」之间，否则会被卷进那个切片；被 `renderPolicyRules` 调用的辅助函数要写成单行（那个测试按行加载它们）。「提交外发」表单沿用同一张表单做“修改后重新提交”：进入该状态时标题、按钮、表单内的驳回原因和预填的用途都要变（`startResubmit` / `cancelResubmit`），并滚到顶栏下方——2026-12 之前只在表单外留一行提示，表单和新建申请时一模一样，在真实浏览器里看不出该在哪里操作。`tests/test_web_admin.js` 审批一节的假 DOM 节点只有 `focus()` 等少数方法，没有 `scrollIntoView`、`classList`：脚本里用可选调用（`?.scrollIntoView?.()`）并直接改 `className`，否则行为测试里是 TypeError。
 - **SSO 部署（`auth_backend=oidc`）的账号规则**：人员账号一律经企业 SSO 登录；登录框只留给持有本地口令的本机管理员 `admin`。`POST /v1/auth/login` 对没有本地口令的账号返回 403 `sso_required` 且不校验口令；网页不提供、后端也拒绝创建本地账号和设置口令，管理员不能在网页上被停用、降级或删除。**域用户不能成为平台管理员**：`SFSS_BOOTSTRAP_ADMINS` 留空（生产包的默认）时没有账号会被自动提升，网页上把域用户改成 `admin` 角色或勾选管理员标志也会被拒绝（`_may_hold_administrator_role`）；只有主机上用 `stack.sh admin-password` 创建的本地账号、或应答文件里明确列出的引导账号可以是管理员。`revoke-local-password` 撤销本地口令。
 - 登录页在 SSO 可用时默认只引导 SSO：账号口令框 `#local-login` 隐藏，且**只在管理台入口**经 `#sso-switch-local` 手动切换（绿区、红区不显示切换开关，管理员不在用户门户上输入口令）；后端对管理台入口之外的账号口令登录返回 403 `admin_entrance_only`。管理台按 `/v1/me` 的 `auth_backend` 决定是否显示口令相关操作。
 - **新增静态资源要同步放行网关白名单**：核心提供的文件还须写进 `deploy/nginx/*` 各网关模板的 location 正则，否则请求在网关就被 404（`theme-init.js`、`assets/*` 的 logo 曾因此显示不出来）。
@@ -80,7 +86,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 
 ## 部署物料（deploy/）
 
-- 两个独立部署包：`deploy/docker-production-inbound/`（SFSS 入站）与 `deploy/keycloak-standalone/`（身份服务）。运行时互不依赖，只通过标准 OIDC 对接；共用 `deploy/deploy_common.py`。入站交付必须带完整版本源码；目标机免构建交付另带预构建镜像与经批准的锁摘要，见 `deploy/docker-production-inbound/RELEASE-HANDOFF.md`。
+- 三个独立部署包：`deploy/docker-production-inbound/`（SFSS，**入站与出站共用**，方向写在应答文件的 `SFSS_DEPLOYMENT_MODE` 里，缺省为入站）、`deploy/keycloak-standalone/`（身份服务）、`deploy/approval-connector/`（审批连接器，只出网）。出站应答样例是 `answers.outbound.env.example`；随方向变化的一切命名收在 `manage.py` 的 `direction_profile` 一处，不要在别处再写死 `sfss-inbound` / `blue-in-sfss` 之类。接审批连接器时应答里给三个 PEM 的主机路径与连接器地址，PEM 被放进秘密目录（核心本来就只读挂载它）。**Docker 冒烟目前仍只按入站跑**，出站路径只有单元测试覆盖。运行时互不依赖，只通过标准 OIDC 对接；共用 `deploy/deploy_common.py`。入站交付必须带完整版本源码；目标机免构建交付另带预构建镜像与经批准的锁摘要，见 `deploy/docker-production-inbound/RELEASE-HANDOFF.md`。
 - Keycloak **不在** SFSS 部署里运行，不要把它加回 `compose.yaml`（`tests/test_docker_production.py` 有守护测试）。SFSS 只需要 issuer、客户端 ID、回调地址、客户端密钥文件和企业 CA 信任包。
 - 入口是 `stack.sh` / `keycloak.sh`，形式都是 `--env <应答文件> <命令>`；逐参数说明在 `answers.production.env.example` / `keycloak.env.example`，流程在 `PRODUCTION-DEPLOY.md` / `keycloak-standalone/README.md`。
 - **原地更换发布包**：`stack.sh upgrade-release --image-lock <新发布包的 images.lock.json> --expected-sha256 <摘要>`（仅 root）。只换核心与更新器镜像；基础镜像、`compose.yaml` 或数据库结构版本有任何不同就拒绝，并把全部原因一次列出（这类发布包走全新部署）。判定只在 `manage.py` 的 `upgrade_release`，顺序是：核对 → 停机备份 → 配置快照（`state/changes/upgrade-<id>/`）→ 换镜像锁并改写应答文件里的 `SFSS_RELEASE_ID`（只改这一行）→ 重新渲染（访问白名单仍以数据库记录为准）→ 重新封存 → 审计 → 预检。必须从**新发布包自己的工具目录**执行（源码摘要要与新锁一致），升级之后的操作也都用它的工具目录。新版本没有通过验证时 `rollback-release` 用快照恢复并重启上一个发布包；`manage.sh upgrade-release` 自己失败时 `stack.py` 同样把上一个发布包启动回来，不让服务停在停止状态。审计动作 `platform.release.upgraded` / `platform.release.rolled_back` 的名称在 `labels.py`。
@@ -102,7 +108,9 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 | `src/sfss/server.py` | v1 全部 HTTP 路由 + Handler（约 2200 行） |
 | `src/sfss/db.py` | schema 定义与迁移（`SCHEMA_VERSION`） |
 | `src/sfss/roles.py` | 角色表读写与权限判定 |
-| `src/sfss/approval_workflow.py` / `notify_email.py` | 平台内审批流程（定义、快照、逐级决定、提醒、通知队列）与邮件发送 |
+| `src/sfss/approval_workflow.py` / `approval_notify.py` / `notify_email.py` | 平台内审批流程（定义、快照、逐级决定、提醒）、通知队列与渠道选择、邮件发送 |
+| `src/sfss/approval_connector.py` / `structure.py` / `approval_notice.py` | 核心一侧的连接器客户端、文件结构摘要（不含内容）、通知内容 |
+| `deploy/approval-connector/` | 审批连接器（内部接口、处理页、企业微信 / 飞书渠道）；`dev-certs.sh` + `dev-smtp-sink.py` 用于本机联调 |
 | `src/sfss/service.py` | 业务层（上传/扫描/放行/外发） |
 | `src/sfss/config.py` | `Settings` 与全部 `SFSS_*` 环境变量 |
 | `src/sfss/web/{index.html,app.js,styles.css}` | 控制台前端 |
