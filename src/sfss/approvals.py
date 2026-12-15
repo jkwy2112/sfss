@@ -19,12 +19,17 @@ def relay_signature(key: str, timestamp: str, nonce: str, body: bytes) -> str:
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
 
 
-def relay_post(settings, body: bytes, headers: dict) -> bytes:
-    """经 mTLS 把一段字节 POST 到审批中继 / 连接器：校验服务端证书、出示客户端证书，不使用环境里的代理设置。"""
+def relay_opener(settings):
+    """到审批中继 / 连接器的 HTTPS 客户端：校验服务端证书、出示客户端证书，不使用环境里的代理设置。"""
     context = ssl.create_default_context(cafile=settings.approval_relay_ca_file)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(settings.approval_relay_client_cert, settings.approval_relay_client_key)
-    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+    return build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+
+
+def relay_post(settings, body: bytes, headers: dict) -> bytes:
+    """经 mTLS 把一段字节 POST 到审批中继；非 2xx 一律抛出（旧的企业微信中继协议不需要对端的拒绝原因）。"""
+    opener = relay_opener(settings)
     request = Request(settings.approval_relay_url, data=body, headers=headers, method="POST")
     with opener.open(request, timeout=settings.approval_relay_timeout_seconds) as response:
         if response.status not in {200, 201}: raise RuntimeError("approval relay rejected request")

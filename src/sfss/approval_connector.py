@@ -10,9 +10,11 @@ docs/APPROVAL_CONNECTOR.md）。核心与连接器之间沿用 WeCom 中继协�
 import json
 import secrets
 import time
-from typing import Dict, List
+from typing import Dict, List, Tuple
+from urllib.error import HTTPError
+from urllib.request import Request
 
-from .approvals import relay_post, relay_signature
+from .approvals import relay_opener, relay_signature
 
 PROTOCOL_VERSION = 2
 MAX_NOTICE_BYTES = 48 * 1024
@@ -48,17 +50,25 @@ class ApprovalConnector:
                 self.settings.approval_relay_submit_hmac_key, timestamp, nonce, body),
         }
         try:
-            raw = self.transport(body, headers)
+            status, raw = self.transport(body, headers)
         except Exception as exc:
             raise ConnectorError(f"审批连接器无法访问：{type(exc).__name__}: {exc}"[:240]) from exc
         if len(raw) > 64 * 1024:
             raise ConnectorError("审批连接器的响应过大")
         try:
-            response = json.loads(raw)
+            response = json.loads(raw) if raw else None
         except Exception as exc:
             raise ConnectorError("审批连接器返回了无法解析的内容") from exc
-        if not isinstance(response, dict) or response.get("accepted") is not True:
-            raise ConnectorError("审批连接器没有接受这条通知")
+        # 连接器拒绝时状态码是 4xx，原因写在响应体的 error 里（例如“连接器没有配置飞书渠道”）：原样带给管理员
+        reason = str(response.get("error") or "")[:200] if isinstance(response, dict) else ""
+        if status != 200 or not isinstance(response, dict) or response.get("accepted") is not True:
+            raise ConnectorError("审批连接器没有接受这条通知" + (f"：{reason}" if reason else ""))
 
-    def _post(self, body: bytes, headers: dict) -> bytes:
-        return relay_post(self.settings, body, headers)
+    def _post(self, body: bytes, headers: dict) -> Tuple[int, bytes]:
+        """返回 (状态码, 响应体)。连接器拒绝时是 4xx——不抛出，把原因带回去。"""
+        request = Request(self.settings.approval_relay_url, data=body, headers=headers, method="POST")
+        try:
+            with relay_opener(self.settings).open(request, timeout=self.settings.approval_relay_timeout_seconds) as response:
+                return response.status, response.read(64 * 1024 + 1)
+        except HTTPError as exc:
+            return exc.code, exc.read(64 * 1024)

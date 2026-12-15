@@ -1,0 +1,46 @@
+name: ${COMPOSE_PROJECT_NAME:-sfss-approval-connector}
+# SFSS 审批连接器：部署在出网区。两个监听分开绑定——内部接口（核心来登记通知，mTLS + 签名）只绑内网地址；
+# 处理页绑在出网地址。不需要处理页（只用 IM 卡片）时删掉第二个端口映射，并在配置里去掉 public。
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  stop_grace_period: 20s
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "5"}
+services:
+  connector:
+    <<: *hardened
+    image: ${CONNECTOR_IMAGE:-sfss-approval-connector:1.0.0}
+    # 与镜像里的运行用户一致；secrets/ 与 state/ 里的文件必须属于这个 UID（见 README）
+    user: "10001:10001"
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001
+    ports:
+      - "${INTERNAL_BIND:?set INTERNAL_BIND to the internal address, e.g. 10.20.30.10}:8443:8443"
+      - "${PUBLIC_BIND:-0.0.0.0}:8444:8444"
+    volumes:
+      - type: bind
+        source: ./config/config.json
+        target: /etc/sfss-approval-connector/config.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./secrets
+        target: /etc/sfss-approval-connector/secrets
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./tls
+        target: /etc/sfss-approval-connector/tls
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./state
+        target: /var/lib/sfss-approval-connector
+        bind: {create_host_path: false}

@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!sfss_approval_connector/
+!sfss_approval_connector/*.py
+!sfss_approval_connector/channels/
+!sfss_approval_connector/channels/*.py
+**/__pycache__

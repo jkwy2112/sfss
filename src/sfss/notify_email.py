@@ -47,10 +47,9 @@ def _tls_context():
     """TLS 上下文每个进程只建一次：加载系统证书库不便宜（机器负载高时更要花上几秒），不该在每封邮件前重做。"""
     global _CONTEXT
     if _CONTEXT is None:
-        context = ssl.create_default_context()
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        _CONTEXT = context
-    return context
+        _CONTEXT = ssl.create_default_context()
+        _CONTEXT.minimum_version = ssl.TLSVersion.TLSv1_2
+    return _CONTEXT
 
 
 def send(settings: Dict, secret: str, sender: str, recipient: str, subject: str, body: str) -> None:

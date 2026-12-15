@@ -1,0 +1,169 @@
+"""飞书自建应用渠道：长连接接收事件与卡片回调（只主动外连），经开放平台接口发消息。
+
+要点（来自飞书开放文档，未在真实租户上验证，见 README）：
+- 应用需开启“机器人”能力并发布版本，在“事件与回调”里选择“使用长连接接收回调”，订阅 card.action.trigger 与
+  im.message.receive_v1；长连接是集群模式——同一个回调只会发给其中一个连接，所以连接器只能部署一个实例；
+- 发消息用 im/v1/messages，receive_id_type 为 open_id（账号绑定过）或 email（没绑定时按账号邮箱定位）；
+- 卡片按钮的回调里带 context.open_message_id：必须等于我们发出那条消息的 message_id，才能确定点按钮的人
+  就是收到这条消息的人（单聊里只有机器人与他本人）；
+- 回调处理必须在 3 秒内返回：先回一个提示，核心的往返放在后面做，结果另发一条消息；
+- 官方 Python SDK（lark-oapi ≥ 1.4.0）的长连接客户端是阻塞的、跑在自己的事件循环线程里；卡片按钮的回调值
+  必须是对象。
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import threading
+from typing import Callable, Dict, Optional
+
+from .base import Channel, ChannelError, neutralize
+
+DEFAULT_DOMAIN = "https://open.feishu.cn"
+MAX_CARD_BYTES = 24 * 1024            # 平台限制一张卡片 30 KB，留出余量
+
+
+def message_card(notice: dict, card_id: str) -> dict:
+    """带两个按钮的卡片（JSON 1.0）。按钮的 value 是对象，里面只有连接器生成的卡片标识，没有决定令牌。"""
+    lines = [neutralize(line) for line in notice["lines"]]
+    while lines and len(json.dumps(lines, ensure_ascii=False).encode("utf-8")) > MAX_CARD_BYTES - 1500:
+        lines.pop()
+        if lines and not lines[-1].endswith("）"):
+            lines[-1] += "…（内容过长，余下部分省略）"
+    return {
+        "config": {"enable_forward": False, "update_multi": True},
+        "header": {"template": "red" if "驳回" in notice["title"] else "blue",
+                   "title": {"tag": "plain_text", "content": neutralize(notice["title"])}},
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}},
+            {"tag": "action", "layout": "bisected", "actions": [
+                {"tag": "button", "type": "primary", "text": {"tag": "plain_text", "content": "批准"},
+                 "value": {"card": card_id, "decision": "approved"}},
+                {"tag": "button", "type": "danger", "text": {"tag": "plain_text", "content": "驳回"},
+                 "value": {"card": card_id, "decision": "rejected"}}]},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": "只有收到这条通知的审批人可以处理。"}]},
+        ],
+    }
+
+
+def _get(obj, name, default=None):
+    """SDK 的模型对象与普通字典都按属性取值。"""
+    value = obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+    return default if value is None else value
+
+
+class FeishuChannel(Channel):
+    name = "feishu"
+
+    def __init__(self, app_id: str, app_secret: str, domain: str = DEFAULT_DOMAIN, *, sdk=None, im=None, response_class=None,
+                 logger: Optional[Callable[[str], None]] = None):
+        self.app_id, self.app_secret, self.domain = app_id, app_secret, domain
+        self._sdk, self._im, self._response_class = sdk, im, response_class
+        self._logger = logger or (lambda message: None)
+        self._client = None
+        self._status = "stopped"
+
+    def configured(self) -> bool:
+        return bool(self.app_id and self.app_secret)
+
+    def status(self) -> str:
+        return self._status
+
+    def _lark(self):
+        if self._sdk is None:
+            import lark_oapi as lark       # 可选依赖：只有启用飞书渠道才需要
+            self._sdk = lark
+        return self._sdk
+
+    def _messages(self):
+        if self._im is None:
+            self._im = importlib.import_module("lark_oapi.api.im.v1")
+        return self._im
+
+    def start(self, sink) -> None:
+        lark = self._lark()
+        handler = (lark.EventDispatcherHandler.builder("", "")
+                   .register_p2_card_action_trigger(lambda data, _options: self._card(sink, data))
+                   .register_p2_im_message_receive_v1(lambda data, _options: self._message(sink, data))
+                   .build())
+        self._client = lark.Client.builder().app_id(self.app_id).app_secret(self.app_secret).domain(self.domain).build()
+        if self._response_class is None:
+            module = importlib.import_module("lark_oapi.event.callback.model.p2_card_action_trigger")
+            self._response_class = getattr(module, "P2CardActionTriggerResponse", None)
+        self._status = "connected"
+        try:
+            lark.ws.Client(self.app_id, self.app_secret, event_handler=handler, domain=self.domain,
+                           log_level=lark.LogLevel.INFO).start()      # 阻塞：SDK 自己重连
+        finally:
+            self._status = "stopped"
+
+    # ---- 收到审批人的操作 -------------------------------------------------------------------------
+    def _card(self, sink, data):
+        event = _get(data, "event", {})
+        header = _get(data, "header", {})
+        event_id = str(_get(header, "event_id", ""))
+        if event_id and not sink.store.seen_event("feishu:" + event_id):
+            return self._reply(True, "已经处理过这次点击")
+        value = _get(_get(event, "action", {}), "value", {})
+        accepted, message = False, "无效的按钮"
+        if value.get("decision") in ("approved", "rejected") and value.get("card"):
+            accepted, message = sink.card_decision(
+                "feishu", str(_get(_get(event, "operator", {}), "open_id", "")), str(value["card"]), value["decision"],
+                message_id=str(_get(_get(event, "context", {}), "open_message_id", "")))
+        return self._reply(accepted, message)
+
+    def _reply(self, accepted: bool, message: str):
+        if self._response_class is None:
+            return None
+        return self._response_class({"toast": {"type": "info" if accepted else "error", "content": message[:60]}})
+
+    def _message(self, sink, data):
+        event = _get(data, "event", {})
+        message = _get(event, "message", {})
+        event_id = str(_get(_get(data, "header", {}), "event_id", ""))
+        if _get(message, "message_type", "") != "text" or _get(message, "chat_type", "") != "p2p":
+            return None
+        if event_id and not sink.store.seen_event("feishu:" + event_id):
+            return None
+        address = str(_get(_get(_get(event, "sender", {}), "sender_id", {}), "open_id", ""))
+        try:
+            text = str(json.loads(_get(message, "content", "{}")).get("text") or "").strip()
+        except ValueError:
+            text = ""
+        if not address or not text or len(text) > 4000:
+            return None
+        threading.Thread(target=self._answer, args=(sink, address, text), name="feishu-answer", daemon=True).start()
+        return None
+
+    def _answer(self, sink, address: str, text: str) -> None:
+        try:
+            reply = sink.handle_text("feishu", address, text)
+            self.send_text(address, "open_id", reply)
+        except Exception as exc:
+            self._logger(f"feishu: could not answer a message ({type(exc).__name__}: {exc})")
+
+    # ---- 发送 -------------------------------------------------------------------------------------
+    def _create(self, receive_id_type: str, receive_id: str, msg_type: str, content: dict, uuid: str) -> str:
+        if self._client is None:
+            raise ChannelError("飞书长连接没有建立")
+        api = self._messages()
+        body = api.CreateMessageRequestBody.builder().receive_id(receive_id).msg_type(msg_type).content(
+            json.dumps(content, ensure_ascii=False))
+        if uuid:
+            body = body.uuid(uuid)        # 同一个 uuid 一小时内最多发出一条：连接器重试时不会发重
+        request = api.CreateMessageRequest.builder().receive_id_type(receive_id_type).request_body(body.build()).build()
+        response = self._client.im.v1.message.create(request)
+        if not response.success():
+            raise ChannelError(f"飞书拒绝了这条消息（code {response.code}）")
+        return response.data.message_id
+
+    def send(self, notice: dict) -> dict:
+        digest = hashlib.sha256(notice["token"].encode()).hexdigest()
+        card_id = "f" + digest[:22]
+        message_id = self._create(notice["address_type"], notice["address"], "interactive", message_card(notice, card_id),
+                                  uuid="n" + digest[:32])
+        return {"card_id": card_id, "message_id": str(message_id)}
+
+    def send_text(self, address: str, address_type: str, text: str) -> None:
+        self._create(address_type or "open_id", address, "text", {"text": neutralize(text)[:4000]}, uuid="")

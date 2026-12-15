@@ -1,0 +1,31 @@
+{
+  "state_path": "/var/lib/sfss-approval-connector/state.db",
+  "internal": {
+    "host": "0.0.0.0",
+    "port": 8443,
+    "cert": "/etc/sfss-approval-connector/tls/internal.crt",
+    "key": "/etc/sfss-approval-connector/tls/internal.key",
+    "client_ca": "/etc/sfss-approval-connector/tls/relay-ca.crt"
+  },
+  "public": {
+    "host": "0.0.0.0",
+    "port": 8444,
+    "cert": "/etc/sfss-approval-connector/tls/public.crt",
+    "key": "/etc/sfss-approval-connector/tls/public.key",
+    "url": "https://approve.example.com"
+  },
+  "core": {
+    "callback_url": "https://admin.sfss.example.internal:8445/v1/integrations/approval-connector/callback",
+    "ca": "/etc/sfss-approval-connector/tls/admin-gateway-ca.crt",
+    "submit_hmac_key_file": "/etc/sfss-approval-connector/secrets/approval-submit-hmac",
+    "callback_hmac_key_file": "/etc/sfss-approval-connector/secrets/approval-callback-hmac"
+  },
+  "wecom": {
+    "bot_id": "replace-with-the-bot-id",
+    "secret_file": "/etc/sfss-approval-connector/secrets/wecom-bot-secret"
+  },
+  "feishu": {
+    "app_id": "cli_replace_with_app_id",
+    "app_secret_file": "/etc/sfss-approval-connector/secrets/feishu-app-secret"
+  }
+}

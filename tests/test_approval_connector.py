@@ -8,9 +8,11 @@
 """
 import json
 import secrets
+import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +20,14 @@ from unittest.mock import patch
 from sfss import approval_notify, approval_workflow, notify_email
 from sfss.approvals import relay_signature
 from tests import test_approval_workflow as base, test_http
+
+KIT = Path(__file__).resolve().parent.parent / "deploy" / "approval-connector"
+if str(KIT) not in sys.path:
+    sys.path.insert(0, str(KIT))
+from sfss_approval_connector import protocol as kit_protocol                     # noqa: E402
+from sfss_approval_connector.channels import base as kit_channel_base            # noqa: E402
+from sfss_approval_connector.service import Connector as KitConnector             # noqa: E402
+from sfss_approval_connector.store import Store as KitStore                       # noqa: E402
 
 SUBMIT_KEY, CALLBACK_KEY = "s" * 32, "c" * 32
 CONNECTOR = "/v1/integrations/approval-connector/callback"
@@ -51,13 +61,14 @@ class ApprovalConnectorTests(unittest.TestCase):
                                   approval_relay_callback_hmac_key=CALLBACK_KEY, **settings))
 
     def deliver(self, outcome=b'{"accepted": true}'):
-        """跑一次投递，返回连接器收到的 (body, headers) 列表。outcome 是异常时模拟连接器不可达。"""
+        """跑一次投递，返回连接器收到的 (body, headers) 列表。outcome 是异常时模拟连接器不可达；
+        是 (状态码, 响应体) 时模拟连接器带着原因拒绝。"""
         received = []
         def transport(_client, body, headers):
             received.append((body, headers))
             if isinstance(outcome, Exception):
                 raise outcome
-            return outcome
+            return outcome if isinstance(outcome, tuple) else (200, outcome)
         with patch("sfss.approval_connector.ApprovalConnector._post", transport):
             self.service.service_approvals(int(time.time()))
         return received
@@ -155,8 +166,10 @@ class ApprovalConnectorTests(unittest.TestCase):
         self.assertIn("ConnectorError: 审批连接器无法访问", row["error"])
         self.assertGreater(row["next_attempt_at"], int(time.time()))
         token = row["token"]
-        self.assertEqual(1, len(self.retry(b'{"accepted": false}')))            # 连接器没有接受：同样重试
-        self.assertIn("审批连接器没有接受这条通知", self.rows(transfer["id"])["pending", "approver1"]["error"])
+        refused = (422, '{"error": "连接器没有配置飞书渠道"}'.encode())
+        self.assertEqual(1, len(self.retry(refused)))                 # 连接器带着原因拒绝：原因给管理员看，同样重试
+        self.assertIn("ConnectorError: 审批连接器没有接受这条通知：连接器没有配置飞书渠道",
+                      self.rows(transfer["id"])["pending", "approver1"]["error"])
         self.assertEqual(2, self.rows(transfer["id"])["pending", "approver1"]["attempts"])
         self.retry()
         row = self.rows(transfer["id"])["pending", "approver1"]
@@ -344,3 +357,124 @@ class ApprovalConnectorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EndToEndTests(unittest.TestCase):
+    """核心与真正的连接器逻辑放在一起走一遍：登记、投递、点按钮、回传、绑定、处理页。中间只把网络换成函数调用。"""
+    request = test_http.HttpTest.request
+    admin_token = test_http.HttpTest.admin_token
+    restart_with = test_http.HttpTest.restart_with
+    tearDown = test_http.HttpTest.tearDown
+    setUp = base.ApprovalWorkflowTests.setUp
+    admin = base.ApprovalWorkflowTests.admin
+    workflow_body = base.ApprovalWorkflowTests.workflow_body
+    configure = base.ApprovalWorkflowTests.configure
+    use_workflow = base.ApprovalWorkflowTests.use_workflow
+    submit = base.ApprovalWorkflowTests.submit
+    notifications = base.ApprovalWorkflowTests.notifications
+    enable_connector = ApprovalConnectorTests.enable_connector
+    rows = ApprovalConnectorTests.rows
+
+    class Stub(kit_channel_base.Channel):
+        def __init__(self, name):
+            self.name, self.sent, self.texts = name, [], []
+
+        def configured(self):
+            return True
+
+        def send(self, notice):
+            self.sent.append(notice)
+            return {"card_id": "card-" + notice["token"][:6], "message_id": "om_" + notice["token"][:6]}
+
+        def send_text(self, address, address_type, text):
+            self.texts.append(text)
+
+    def setUpEndToEnd(self):
+        self.enable_connector()
+        self.kit = KitConnector(KitStore(":memory:"), self, submit_key=SUBMIT_KEY)
+        for name in ("wecom", "feishu"):
+            self.kit.channels[name] = self.Stub(name)
+            self.kit.replies[name] = self.kit.channels[name].send_text
+
+    # 连接器 → 核心：经核心真实的回传处理器（验签、防重放、判定）
+    def post(self, event, **_options):
+        body = kit_protocol.canonical(event)
+        headers = kit_protocol.signed_headers(CALLBACK_KEY, body)
+        status, _, payload = self.request("POST", CONNECTOR, body, {"Content-Type": "application/json",
+                                                                   "Content-Length": str(len(body)), **headers})
+        return status, (json.loads(payload) if payload else None)
+
+    # 核心 → 连接器：经连接器真实的登记入口（验签、防重放、幂等）
+    def transport(self, body, headers):
+        try:
+            return 200, json.dumps(self.kit.register(body, headers.get)).encode()
+        except kit_protocol.ProtocolError as exc:
+            return exc.status, json.dumps({"error": exc.message}).encode()
+
+    def deliver(self):
+        with patch("sfss.approval_connector.ApprovalConnector._post", lambda _client, body, headers: self.transport(body, headers)):
+            self.service.service_approvals(int(time.time()))
+        return self.kit.deliver_pending()
+
+    def test_binding_card_clicks_reasons_and_the_page_all_end_in_core_decisions(self):
+        self.setUpEndToEnd()
+        self.use_workflow(channels={"wecom": True, "feishu": True, "decision_url": "https://approve.example.com"})
+        self.service.store.execute("UPDATE users SET email='three@example.internal' WHERE username='approver3'")
+        # 绑定：管理员生成绑定码，审批人把它发给机器人，连接器回传，核心把 IM 账号记到审批人身上
+        status, binding = self.admin("POST", "/v1/admin/users/approver1/im-binding", {"channel": "wecom"})
+        self.assertEqual(201, status)
+        self.assertEqual("已绑定 SFSS 账号 approver1。之后待你审批的通知会发到这里。",
+                         self.kit.handle_text("wecom", "wm_zhangsan", "绑定 " + binding["code"]))
+        self.assertEqual("wm_zhangsan", approval_workflow.notify_profile(self.service.store, "approver1")["wecom_userid"])
+        # 第一级：通知经连接器投递到企业微信；审批人点“批准”，决定回到核心，进入第二级
+        _, transfer = self.submit(content=CONTENT)
+        self.assertEqual(1, self.deliver())                                     # approver2 没有绑定企业微信：核心一侧就发不出
+        wecom, feishu = self.kit.channels["wecom"], self.kit.channels["feishu"]
+        self.assertEqual(1, len(wecom.sent))
+        self.assertNotIn(CONTENT.decode().strip(), json.dumps(wecom.sent[0]["lines"], ensure_ascii=False))
+        token = self.rows(transfer["id"])["pending", "approver1"]["token"]
+        self.assertEqual((True, "已收到，正在处理…"), self.kit.card_decision("wecom", "wm_zhangsan", "card-" + token[:6], "approved"))
+        self.kit.flush()
+        self.assertEqual(("sent", 2), (self.kit.store.one("SELECT state FROM decisions")["state"],
+                                       self.service.approval_view(transfer["id"])["current_level"]))    # 决定回到核心，进入第二级
+        self.assertIn("已批准：", wecom.texts[0])
+        self.assertEqual(1, self.deliver())                                          # 第二级：approver3 经飞书（按邮箱定位）
+        third = self.rows(transfer["id"])["pending", "approver3"]
+        registered = self.kit.store.one("SELECT channel, address_type, address FROM notices WHERE token=?", (third["token"],))
+        self.assertEqual(("feishu", "feishu", "email", "three@example.internal"),
+                         (third["channel"], registered["channel"], registered["address_type"], registered["address"]))
+        token3 = self.rows(transfer["id"])["pending", "approver3"]["token"]
+        card = "card-" + token3[:6]
+        self.assertEqual((True, "请直接回复一条消息写明驳回原因（15 分钟内有效）；不回复就不会驳回。"),
+                         self.kit.card_decision("feishu", "ou_three", card, "rejected", message_id="om_" + token3[:6]))
+        self.assertEqual("已收到驳回原因，正在处理。", self.kit.handle_text("feishu", "ou_three", "缺少审批单号"))
+        current = self.service.get_outbound(transfer["id"])
+        self.assertEqual(("approval_rejected", "approver3", "缺少审批单号"), (current["state"], current["approval_actor"], current["approval_comment"]))
+        steps = self.service.approval_view(transfer["id"])["history"]
+        self.assertEqual([("approver1", "approved"), ("approver3", "rejected")], [(step["username"], step["decision"]) for step in steps])
+        self.assertIn("已驳回：", feishu.texts[0])
+
+    def test_an_email_link_decision_runs_through_the_connector_page(self):
+        with tempfile.TemporaryDirectory() as folder:
+            secret = Path(folder) / "smtp-password"
+            self.enable_connector(smtp_password_file=str(secret))
+            secret.write_text("mail-secret\n"); secret.chmod(0o600)
+            self.setUpEndToEnd()
+            self.service.store.execute("UPDATE users SET email='one@example.internal' WHERE username='approver1'")
+            self.use_workflow(email={"notify": True, "host": "127.0.0.1", "port": 2525, "security": "starttls",
+                                     "username": "sfss", "sender": "sfss@example.internal"},
+                              channels={"decision_url": "https://approve.example.com"})
+            _, transfer = self.submit(content=CONTENT)
+            original = notify_email.send
+            notify_email.send = lambda settings, key, sender, recipient, subject, body: None
+            try:
+                self.service.store.execute("UPDATE approval_notifications SET next_attempt_at=0")
+                self.deliver()
+            finally:
+                notify_email.send = original
+            token = self.rows(transfer["id"])["pending", "approver1"]["token"]
+            self.assertEqual(("open", ""), self.kit.page_result(token))
+            self.assertEqual(("refused", "驳回必须写明原因"), self.kit.page_decision(token, "rejected", ""))
+            self.assertEqual(("done", "已批准"), self.kit.page_decision(token, "approved", "同意"))
+            self.assertEqual(2, self.service.approval_view(transfer["id"])["current_level"])
+            self.assertEqual(("done", "已批准，这条链接不能再使用。"), self.kit.page_result(token))
