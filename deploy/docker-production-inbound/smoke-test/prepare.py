@@ -4,6 +4,10 @@ The fixture's edge CA stands in for an enterprise CA: it signs every browser-fac
 (portals, landing entry, and the throwaway identity provider) and is handed to the deployment as
 TRUSTED_CA_FILE. The identity provider's files live under tls/fixture-keycloak: they belong to the
 test fixture, not to the deployment's own roles.
+
+The names follow the deployment direction (direction.py): portal hostnames, the identity provider's
+hostname and the blue ingress's internal name — the kit's blue_common_name of that direction, which
+the zone gateways verify when they connect to the ingress.
 """
 import json
 from pathlib import Path
@@ -11,17 +15,15 @@ import secrets
 import subprocess
 import sys
 
-ZONES = ("green", "red", "admin")
-PORTAL_HOSTS = {zone: f"{zone}-in.sfss.example.internal" for zone in ZONES}
-KEYCLOAK_HOST = "keycloak-in.sfss.example.internal"
-LANDING_HOST = "sfss.example.internal"
+from direction import LANDING_HOST, profile
 
 
 def run(*args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def prepare(root):
+def prepare(root, direction):
+    hosts, keycloak_host, blue = direction["portal_hosts"], direction["keycloak_host"], direction["blue_common_name"]
     root = Path(root).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     pki = root / "pki-work"
@@ -59,16 +61,16 @@ def prepare(root):
         target.chmod(0o444)
         target.with_name(target.stem + "-key.pem").chmod(0o400)
 
-    issue("blue", "blue-in-sfss.internal", tls / "blue/server.pem", "serverAuth", "blue-in-sfss.internal")
+    issue("blue", blue, tls / "blue/server.pem", "serverAuth", blue)
     copy(pki / "gateway-ca.pem", tls / "blue/client-ca.pem")
     copy(pki / "gateway-ca.crl.pem", tls / "blue/client-ca.crl.pem")
-    for zone, hostname in PORTAL_HOSTS.items():
+    for zone, hostname in hosts.items():
         issue("edge", hostname, tls / zone / "server.pem", "serverAuth", hostname)
         issue("gateway", f"sfss-{zone}-gateway", tls / zone / "client.pem", "clientAuth")
         copy(pki / "blue-ca.pem", tls / zone / "blue-ca.pem")
         copy(pki / "blue-ca.crl.pem", tls / zone / "blue-ca.crl.pem")
     issue("edge", LANDING_HOST, tls / "landing/server.pem", "serverAuth", LANDING_HOST)
-    issue("edge", KEYCLOAK_HOST, tls / "fixture-keycloak/server.pem", "serverAuth", KEYCLOAK_HOST)
+    issue("edge", keycloak_host, tls / "fixture-keycloak/server.pem", "serverAuth", keycloak_host)
     # 一次性身份源以 UID 1000 运行，而夹具由普通用户创建：这把测试私钥对它可读（目录本身仅属主可进入）。
     (tls / "fixture-keycloak/server-key.pem").chmod(0o444)
     copy(pki / "edge-ca.pem", tls / "clients/edge-ca.pem")
@@ -81,9 +83,9 @@ def prepare(root):
     credentials = root / "credentials.json"
     credentials.write_text(json.dumps(accounts))
     credentials.chmod(0o400)
-    print("Synthetic isolated test PKI (portals, landing entry, Keycloak) and 3 fixture accounts prepared; "
-          "credentials remain in private files.")
+    print(f"Synthetic isolated test PKI for the {direction['mode']} deployment (portals, landing entry, Keycloak) "
+          "and 3 fixture accounts prepared; credentials remain in private files.")
 
 
 if __name__ == "__main__":
-    prepare(*sys.argv[1:])
+    prepare(sys.argv[1], profile())          # run on its own: the direction comes from SFSS_SMOKE_DIRECTION
