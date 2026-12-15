@@ -26,7 +26,7 @@ import sys
 import time
 import uuid
 
-from prepare import PORTAL_HOSTS
+from direction import fixture
 
 GRANT = 'SFSS_ALLOW_CLAMAV_DISABLE'
 OFF, ON = 'yara', 'clamav,yara'
@@ -43,6 +43,7 @@ def require(condition, message, **observed):
 
 def verify(root, project, compose, override, env):
     root = Path(root)
+    hosts = fixture(root)['portal_hosts']
     answers = root / 'answers.env'
     values = dict(line.split('=', 1) for line in answers.read_text().splitlines()
                   if line and not line.startswith('#'))
@@ -64,7 +65,7 @@ def verify(root, project, compose, override, env):
     def https(zone, method, path, body=None, headers=None):
         """One HTTPS request from the host through a published gateway port, verifying the fixture CA and name."""
         raw = b'' if body is None else json.dumps(body).encode()
-        hostname = PORTAL_HOSTS[zone]
+        hostname = hosts[zone]
         request = [f'{method} {path} HTTP/1.1', f'Host: {hostname}', 'Connection: close', 'Content-Length: ' + str(len(raw))]
         request += [f'{name}: {value}' for name, value in (headers or {}).items()]
         with socket.create_connection(('127.0.0.1', int(values[zone.upper() + '_PORT'])), timeout=15) as plain:
@@ -241,7 +242,7 @@ def verify(root, project, compose, override, env):
             scanners=preflight.get('checks', {}).get('scanners'))
     require(len(switched_off) == 1 and switched_off[0]['actor'] == 'admin' and switched_off[0]['outcome'] == 'success',
             'switching virus scanning off is missing from the tamper-evident audit log', events=len(switched_off))
-    for zone in PORTAL_HOSTS:
+    for zone in hosts:
         for path in ('/', '/app.js'):
             status, payload, _ = https(zone, 'GET', path)
             require(status == 200 and b'virus-scan-banner' not in payload,

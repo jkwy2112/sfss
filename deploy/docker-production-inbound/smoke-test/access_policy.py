@@ -16,11 +16,12 @@ import sys
 import time
 import uuid
 
-from prepare import PORTAL_HOSTS
+from direction import fixture
 
 
 def verify(root, project, compose, override, env):
     root = Path(root)
+    admin_host = fixture(root)['portal_hosts']['admin']
     values = dict(line.split('=', 1) for line in (root / 'answers.env').read_text().splitlines()
                   if line and not line.startswith('#'))
     dc = ['docker', 'compose', '--env-file', str(env), '-p', project, '-f', str(compose), '-f', str(override)]
@@ -47,7 +48,7 @@ def verify(root, project, compose, override, env):
     def wait_ready():
         """宿主机（127.0.0.1）仍在白名单里：管理门户必须像以前一样可达并报告就绪。"""
         context = ssl.create_default_context(cafile=str(root / 'tls/clients/edge-ca.pem'))
-        hostname = PORTAL_HOSTS['admin']
+        hostname = admin_host
         deadline = time.monotonic() + 420
         while time.monotonic() < deadline:
             try:

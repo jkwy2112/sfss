@@ -21,6 +21,13 @@ here by a service identity (platform administrators may not transfer files), so 
 SSO flow having run. The access policy is first given a value that is in no answers file, so that the
 re-render is seen to follow the database record.
 
+Everything follows the deployment direction (direction.py): the upload and download portals, the service-token
+permissions, the upload source key and the image tags of the two releases. On an outbound deployment a transfer
+downloads only after an approval, and the stage signs in from the host as the local administrator alone: so it
+first saves, through the console, a one-level workflow whose approver is that administrator (nobody else here
+could decide), points the outbound policy at it, and approves its own transfer through the management console.
+The fixture ends with that workflow in place.
+
 This is the last stage. It replaces the running core, and everything after an upgrade has to be done with the
 new release's own kit. The deployment ends on the working release, with the access policy it began with.
 """
@@ -36,7 +43,7 @@ import subprocess
 import sys
 import time
 
-from prepare import PORTAL_HOSTS
+from direction import fixture
 
 KIT = Path(__file__).resolve().parent.parent             # the installed release's own kit
 ACCOUNT = 'qa-release-upgrade'                           # a service identity: platform administrators may not transfer files
@@ -54,7 +61,7 @@ def require(condition, message, **observed):
         raise RuntimeError(message + (f' -- {observed}' if observed else ''))
 
 
-def build_release(root, answers, installed, release_id, broken, record):
+def build_release(root, answers, installed, release_id, broken, record, image_prefix):
     """The build workstation, for one release: a copy of this source carrying the release's own difference,
     locked, built and exported with its own kit, as RELEASE-HANDOFF.md makes a release."""
     home, repo = root / 'releases' / release_id, root / 'releases' / release_id / 'source'
@@ -101,7 +108,8 @@ def build_release(root, answers, installed, release_id, broken, record):
 
     step('lock-images', '--offline-images')
     step('build')
-    tags.extend(f'sfss-inbound-{kind}:{release_id}' for kind in ('production', 'updater'))
+    # What the build tagged (the kit names its images by the deployment direction); harness.py removes the tags with the fixture.
+    tags.extend(f'{image_prefix}-{kind}:{release_id}' for kind in ('production', 'updater'))
     remember()
     exported = json.loads(step('export-release', '--output', str(home / 'export')))
     tags.extend(exported['images'].values())
@@ -116,6 +124,13 @@ def build_release(root, answers, installed, release_id, broken, record):
 
 def verify(root, project, compose, override, env):
     root = Path(root)
+    direction = fixture(root)
+    hosts, mode = direction['portal_hosts'], direction['mode']
+    inbound = mode == 'inbound'
+    # Where the probe file is uploaded and downloaded (green -> red inbound, red -> green outbound), where a transfer is
+    # read and downloaded, and what the pipeline calls a released transfer.
+    upload_zone, download_zone = direction['upload_zone'], direction['download_zone']
+    route, released = ('/v1/objects', 'released') if inbound else ('/v1/outbound', 'released_to_green')
     answers = root / 'answers.env'
     values = dict(line.split('=', 1) for line in answers.read_text().splitlines()
                   if line and not line.startswith('#'))
@@ -160,11 +175,11 @@ def verify(root, project, compose, override, env):
 
     def https(zone, method, path, raw=b'', headers=None):
         """One HTTPS request from the host through a published gateway port, verifying the fixture CA and name."""
-        request = [f'{method} {path} HTTP/1.1', f'Host: {PORTAL_HOSTS[zone]}', 'Connection: close',
+        request = [f'{method} {path} HTTP/1.1', f'Host: {hosts[zone]}', 'Connection: close',
                    'Content-Length: ' + str(len(raw))]
         request += [f'{name}: {value}' for name, value in (headers or {}).items()]
         with socket.create_connection(('127.0.0.1', int(values[zone.upper() + '_PORT'])), timeout=15) as plain:
-            with context.wrap_socket(plain, server_hostname=PORTAL_HOSTS[zone]) as tls:
+            with context.wrap_socket(plain, server_hostname=hosts[zone]) as tls:
                 tls.sendall(('\r\n'.join(request) + '\r\n\r\n').encode() + raw)
                 response = http.client.HTTPResponse(tls)
                 response.begin()
@@ -284,18 +299,18 @@ def verify(root, project, compose, override, env):
         status, access = call('GET', '/v1/admin/access-policy')
         status, network = call('GET', '/v1/admin/network-policy')
         status, mail = call('GET', '/v1/admin/approval-workflow')
-        require(status == 200 and access.get('recorded') and network.get('inbound_upload_cidrs')
+        require(status == 200 and access.get('recorded') and network.get(direction['upload_key'])
                 and 'password_file_present' in mail,
                 'an allowlist or the mail password state was not answered', http=status)
-        status, payload, _ = https('red', 'GET', f'/v1/objects/{probe}/download',
-                                   headers={'Authorization': 'Bearer ' + tokens['red']})
-        require(status == 200, f'the file uploaded before does not download from the red portal: HTTP {status}',
+        status, payload, _ = https(download_zone, 'GET', f'{route}/{probe}/download',
+                                   headers={'Authorization': 'Bearer ' + tokens[download_zone]})
+        require(status == 200, f'the file uploaded before does not download from the {download_zone} portal: HTTP {status}',
                 reply=payload[:300])
         return {
             'accounts': sorted((row['username'], row['principal_type'], row['role'], bool(row['enabled']),
                                 bool(row['local_account']), bool(row['global_admin'])) for row in overview['users']),
             'files': sorted((row['id'], row['uploader'], row['filename'], row['size'], row['state'])
-                            for row in overview['objects']),
+                            for row in (overview['objects'] if inbound else overview['outbound_objects'])),
             'counts': {name: overview['counts'][name] for name in ('users', 'objects', 'bytes')},
             'sessions': sorted((row['username'], row['zone'], row['created_at'], row['expires_at'], row['last_seen_at'])
                                for row in sessions['sessions']),
@@ -304,7 +319,7 @@ def verify(root, project, compose, override, env):
                             for row in events['events']),
             'chain': overview['audit_chain'],
             'access': access,
-            'upload_sources': network['inbound_upload_cidrs'],
+            'upload_sources': network[direction['upload_key']],
             'mail_password_file': mail['password_file_present'],
             'names': {action: me['labels']['audit_actions'].get(action) for action in (UPGRADED, ROLLED_BACK)},
             'download': hashlib.sha256(payload).hexdigest(),
@@ -337,21 +352,39 @@ def verify(root, project, compose, override, env):
         return [(event[1], json.loads(event[4])['previous'], json.loads(event[4])['release'])
                 for event in snapshot['audit'] if event[1] in (UPGRADED, ROLLED_BACK)]
 
+    def approval():
+        """Outbound only: the one-level workflow whose approver is the local administrator, and the outbound policy
+        that uses it (the policy accepts the workflow provider only once a workflow can be used)."""
+        status, payload = call('PUT', '/v1/admin/approval-workflow', {
+            'enabled': True, 'name': '发布升级演练', 'remind_after_minutes': 60, 'remind_repeat_minutes': 0,
+            'level_names': ['一级'], 'levels': [{'name': '一级', 'approvers': ['admin']}],
+            'email': {'notify': False, 'host': '', 'port': 587, 'security': 'starttls', 'username': '', 'sender': '',
+                      'portal_url': ''}})
+        require(status == 200 and [level.get('approvers') for level in payload.get('workflow', {}).get('levels', [])] == [['admin']],
+                'the approval workflow could not be saved with the local administrator as its approver',
+                http=status, reply=payload)
+        status, payload = call('PUT', '/v1/admin/outbound-policy', {
+            'enabled': True, 'approval_provider': 'workflow', 'approval_timeout_hours': 72, 'download_ttl_hours': 168})
+        require(status == 200 and payload.get('enabled') in (1, True) and payload.get('approval_provider') == 'workflow',
+                'the outbound policy could not be enabled with the in-platform workflow', http=status, reply=payload)
+
     def provision():
         """A service identity with a token per zone. The host is admitted as an upload source when the SSO flow
         has not done it: without it nobody has provisioned the upload source networks."""
         settings = json.loads((root / 'qa.json').read_text())
+        key = direction['upload_key']
         status, policy = call('GET', '/v1/admin/network-policy')
         require(status == 200, 'the upload source networks could not be read', http=status)
-        missing = [network for network in settings['upload_cidrs'] if network not in policy['inbound_upload_cidrs']]
+        missing = [network for network in settings['upload_cidrs'] if network not in policy[key]]
         if missing:
-            status, payload = call('PUT', '/v1/admin/network-policy',
-                                   {'inbound_upload_cidrs': policy['inbound_upload_cidrs'] + missing})
+            status, payload = call('PUT', '/v1/admin/network-policy', {key: policy[key] + missing})
             require(status == 200, 'the host could not be admitted as an upload source', http=status, reply=payload)
+        if not inbound:
+            approval()
         status, payload = call('POST', '/v1/admin/service-identities', {'username': ACCOUNT})
         require(status == 201, 'the service identity was not created', http=status, reply=payload)
         tokens = {}
-        for zone, permission in (('green', 'inbound_upload'), ('red', 'inbound_download')):
+        for zone, permission in ((upload_zone, direction['upload_permission']), (download_zone, direction['download_permission'])):
             status, payload = call('POST', '/v1/admin/service-tokens',
                                    {'username': ACCOUNT, 'zone': zone, 'label': 'release upgrade smoke',
                                     'permissions': [permission], 'expires_hours': 2})
@@ -360,31 +393,41 @@ def verify(root, project, compose, override, env):
         return tokens
 
     def upload(tokens):
-        """A clean file of more than one part, uploaded at the green portal; waits until it is released."""
-        auth = {'Authorization': 'Bearer ' + tokens['green']}
+        """A clean file of more than one part, uploaded at the upload portal; waits until it is released (inbound) or,
+        outbound, until it waits for approval — which the administrator then gives through the management console."""
+        auth = {'Authorization': 'Bearer ' + tokens[upload_zone]}
         data = b'Synthetic QA file for the in-place release upgrade; it carries no marker of any kind.\n' * 14000
         digest = hashlib.sha256(data).hexdigest()
-        status, payload, _ = https('green', 'POST', '/v1/uploads', json.dumps({
-            'direction': 'inbound', 'filename': FILENAME, 'total_size': len(data), 'expected_sha256': digest}).encode(), auth)
+        status, payload, _ = https(upload_zone, 'POST', '/v1/uploads', json.dumps({
+            'direction': mode, 'filename': FILENAME, 'total_size': len(data), 'expected_sha256': digest}).encode(), auth)
         require(status == 201, 'the upload session was not accepted', http=status, reply=payload[:300])
         upload_id, chunk = json.loads(payload)['id'], json.loads(payload)['chunk_size']
         for part, offset in enumerate(range(0, len(data), chunk), 1):
             block = data[offset:offset + chunk]
-            status, payload, _ = https('green', 'PUT', f'/v1/uploads/{upload_id}/parts/{part}', block,
+            status, payload, _ = https(upload_zone, 'PUT', f'/v1/uploads/{upload_id}/parts/{part}', block,
                                        {**auth, 'X-Part-SHA256': hashlib.sha256(block).hexdigest()})
             require(status == 200, f'part {part} of the upload was not accepted', http=status, reply=payload[:300])
-        status, payload, _ = https('green', 'POST', f'/v1/uploads/{upload_id}/complete', headers=auth)
+        status, payload, _ = https(upload_zone, 'POST', f'/v1/uploads/{upload_id}/complete', headers=auth)
         require(status == 202, 'the upload was not queued for scanning', http=status, reply=payload[:300])
         identifier, deadline = json.loads(payload)['id'], time.monotonic() + 180
+        wanted, failed = (('released', ('rejected', 'quarantined')) if inbound else
+                          ('pending_approval', ('quarantined', 'approval_rejected', 'expired')))
         while True:
-            status, payload, _ = https('green', 'GET', f'/v1/objects/{identifier}', headers=auth)
+            status, payload, _ = https(upload_zone, 'GET', f'{route}/{identifier}', headers=auth)
             require(status == 200, 'the uploaded file has no metadata', http=status, reply=payload[:300])
-            verdict = json.loads(payload)['state']
-            if verdict == 'released':
-                return identifier, digest, len(data)
-            require(verdict not in ('rejected', 'quarantined') and time.monotonic() < deadline,
-                    'the clean file was not released', state=verdict)
+            current = json.loads(payload)['state']
+            if current == wanted:
+                break
+            require(current not in failed and time.monotonic() < deadline,
+                    'the clean file was not ' + ('released' if inbound else 'set to wait for approval'), state=current)
             time.sleep(2)
+        if not inbound:
+            status, payload, _ = https('admin', 'POST', f'/v1/outbound/{identifier}/decision',
+                                       json.dumps({'approved': True, 'comment': 'approved by the release upgrade smoke'}).encode(),
+                                       {**session, 'X-SFSS-CSRF': '1'})
+            require(status == 200 and json.loads(payload).get('state') == 'released_to_green',
+                    'the administrator did not approve the transfer through the management console', http=status, reply=payload[:300])
+        return identifier, digest, len(data)
 
     wait_ready()
     installed = lock()
@@ -395,15 +438,15 @@ def verify(root, project, compose, override, env):
     tokens = provision()
     probe, digest, size = upload(tokens)
     before = state(tokens)
-    require((probe, ACCOUNT, FILENAME, size, 'released') in before['files'] and before['download'] == digest,
+    require((probe, ACCOUNT, FILENAME, size, released) in before['files'] and before['download'] == digest,
             'the file uploaded before the upgrade is not listed as released and does not download with its SHA-256',
             files=before['files'], download=before['download'])
-    passed('a file uploaded by a service identity is released and downloads from the red portal with its SHA-256')
+    passed(f'a file uploaded by a service identity is released and downloads from the {download_zone} portal with its SHA-256')
 
     # 1. The build workstation makes two releases from this source.
     suffix = project.rsplit('-', 1)[-1]
-    working = build_release(root, answers, installed, 'qa-inplace-working-' + suffix, False, record)
-    broken = build_release(root, answers, installed, 'qa-inplace-broken-' + suffix, True, record)
+    working = build_release(root, answers, installed, 'qa-inplace-working-' + suffix, False, record, direction['image_prefix'])
+    broken = build_release(root, answers, installed, 'qa-inplace-broken-' + suffix, True, record, direction['image_prefix'])
     exported = [json.loads(Path(release['lock']).read_text()) for release in (working, broken)]
     cores = {installed['CORE_IMAGE'], *(item['CORE_IMAGE'] for item in exported)}
     require(len(cores) == 3 and all(item['UPDATER_IMAGE'] == installed['UPDATER_IMAGE'] for item in exported)
@@ -472,7 +515,7 @@ def verify(root, project, compose, override, env):
     core = core_container()
     require(running() == (working['id'], working['id']) and (core['image'], core['restarts']) == (working['core'], 0),
             'the new core image is not the one serving', core=core, ready=readiness()[1].get('configuration'))
-    for zone in PORTAL_HOSTS:
+    for zone in hosts:
         status, page, _ = https(zone, 'GET', '/')
         require(status == 200 and f'<meta name="sfss-portal" content="{zone}">'.encode() in page,
                 f'the {zone} portal does not serve its page at / after the upgrade', http=status)
