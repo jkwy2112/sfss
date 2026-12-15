@@ -18,7 +18,7 @@ SFSS 以 `production + inbound` 运行，保留配置指纹、精确运行时版
 | `answers.production.env.example` | 生产应答文件模板，**每个参数都有功能说明** |
 | `manage.sh` / `manage.py` | 底层受审操作（锁定镜像、prepare、build、初始化、预检、启停、备份），`stack.sh` 的每一步都调用它 |
 | `compose.yaml` | 容器编排定义 |
-| `smoke.sh` / `smoke-test/` | 隔离冒烟测试：用一次性的身份源验证整条链路 |
+| `smoke.sh` / `smoke-test/` | 隔离冒烟测试：用一次性的身份源验证整条链路，入站与出站各按自己的方向跑（`--direction`） |
 | `PRODUCTION-PARAMS.md` | 应答参数的补充约束 |
 
 ## 容器与入口
@@ -74,6 +74,21 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，宿�
 
 ```bash
 ./smoke.sh --offline-images --skip-identity --python-image python:3.12.12-slim-bookworm
+```
+
+出站部署用同一个冒烟、同一组阶段，加 `--direction outbound`：夹具的应答文件写 `SFSS_DEPLOYMENT_MODE=outbound`，
+门户、身份源与蓝区内部的主机名随之变成 `-out.` / `blue-out-sfss.internal`（都取自 `smoke-test/direction.py`，
+与 `manage.py` 的 `direction_profile` 一致）。身份流程那一段换成出站的链路：`qa-admin` 经单点登录进管理台配置
+上传来源、平台内审批流程（审批人 `qa-bob`）与外发策略；`qa-alice` 在红区带用途上传 → 真实 ClamAV/YARA 扫描 →
+分类 → `qa-bob` 在区域门户的待办里批准 → `qa-alice` 在绿区下载并核对 SHA-256；申请人不能自批；上传接口在绿区边缘、
+入站下载接口在红区边缘都是 404，“停止扫描”只在红区可达。其余阶段按方向取值（容器内数据目录、上传来源的键、
+服务令牌的权限、两个 QA 发布包的镜像标签），原地升级那一段里管理员在管理台批准自己用服务身份提交的文件。
+
+```bash
+./smoke.sh --direction outbound --offline-images \
+  --python-image python:3.12.12-slim-bookworm \
+  --nginx-image nginx:1.27-alpine \
+  --clamav-image docker.m.daocloud.io/clamav/clamav:1.5.4
 ```
 
 `--keep` 保留容器以便在浏览器里操作（脚本输出地址、测试 CA 与账号文件位置）。保留的实例里，浏览器经宿主机端口也能

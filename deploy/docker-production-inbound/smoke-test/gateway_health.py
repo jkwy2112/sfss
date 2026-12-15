@@ -15,11 +15,13 @@ import subprocess
 import sys
 import time
 
-from prepare import PORTAL_HOSTS, ZONES
+from direction import ZONES, fixture
 
 
 def verify(root, project, compose, override, env):
     root = Path(root)
+    direction = fixture(root)                       # the deployment's direction: its portal names and the core's data directory
+    hosts = direction['portal_hosts']
     values = dict(line.split('=', 1) for line in (root / 'answers.env').read_text().splitlines()
                   if line and not line.startswith('#'))
     dc = ['docker', 'compose', '--env-file', str(env), '-p', project, '-f', str(compose), '-f', str(override)]
@@ -48,7 +50,7 @@ def verify(root, project, compose, override, env):
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             try:
-                status, _, _ = https(PORTAL_HOSTS['admin'], int(values['ADMIN_PORT']), 'GET', '/ready')
+                status, _, _ = https(hosts['admin'], int(values['ADMIN_PORT']), 'GET', '/ready')
                 if status == 200:
                     return
             except (OSError, http.client.HTTPException):
@@ -65,7 +67,7 @@ def verify(root, project, compose, override, env):
         if answers[zone].get('status') != 'ok' or answers[zone].get('zone') != zone:
             raise RuntimeError(f'the {zone} gateway heartbeat did not reach the core: {output[:200]}')
         published = int(values[zone.upper() + '_PORT'])
-        status, _, _ = https(PORTAL_HOSTS[zone], published, 'GET', '/__heartbeat')
+        status, _, _ = https(hosts[zone], published, 'GET', '/__heartbeat')
         if status != 403:
             raise RuntimeError(f'the heartbeat path of the {zone} gateway is reachable from outside: HTTP {status}')
     print('PASS: every zone gateway heartbeat reaches the core with its own identity; the path is closed from outside', flush=True)
@@ -79,7 +81,7 @@ def verify(root, project, compose, override, env):
     run(dc + ['stop', 'core'])                       # sfss-admin needs exclusive use of the data directory
     try:
         run(dc + ['run', '--rm', '--no-deps', '--volume', f'{password_file}:/qa/password:ro', '--entrypoint', 'sfss-admin', 'core',
-                  'init-admin', '--data-dir', '/srv/sfss-inbound', '--password-file', '/qa/password'])
+                  'init-admin', '--data-dir', direction['data_dir'], '--password-file', '/qa/password'])
         # init-admin writes system_config (admin_initialized), which the configuration fingerprint covers:
         # in production the core refuses to start until the fingerprint is sealed again (as stack.sh admin-password does).
         run(manager + ['fingerprint'])
@@ -87,7 +89,7 @@ def verify(root, project, compose, override, env):
         run(dc + ['up', '-d', 'core'])
     password_file.chmod(0o600)                       # kept for the scripts that follow; synthetic QA only, removed with the fixture
     wait_core()
-    status, payload, cookies = https(PORTAL_HOSTS['admin'], int(values['ADMIN_PORT']), 'POST', '/v1/auth/login',
+    status, payload, cookies = https(hosts['admin'], int(values['ADMIN_PORT']), 'POST', '/v1/auth/login',
                                      {'username': 'admin', 'password': password})
     if status != 200 or not cookies:
         raise RuntimeError(f'the local administrator could not sign in at the management console: HTTP {status}')
@@ -96,7 +98,7 @@ def verify(root, project, compose, override, env):
     deadline = time.monotonic() + 120
     health = {}
     while time.monotonic() < deadline:
-        status, payload, _ = https(PORTAL_HOSTS['admin'], int(values['ADMIN_PORT']), 'GET', '/v1/me', headers={'Cookie': cookie})
+        status, payload, _ = https(hosts['admin'], int(values['ADMIN_PORT']), 'GET', '/v1/me', headers={'Cookie': cookie})
         health = {zone['id']: zone['health'] for zone in json.loads(payload)['zones']}
         if all(item.get('status') == 'healthy' for item in health.values()):
             break

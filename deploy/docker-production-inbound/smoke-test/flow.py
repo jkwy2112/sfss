@@ -1,5 +1,11 @@
 """Exercise production cookie/CSRF, gateway TLS, the strict landing entry, sign-in through an independently
-deployed identity provider (HTTPS) and the ClamAV flow."""
+deployed identity provider (HTTPS) and the ClamAV flow — for the deployment's direction (direction.py).
+
+inbound:  green multipart upload -> real ClamAV/YARA scan -> released -> the same user downloads it at red.
+outbound: red multipart upload with a purpose -> real ClamAV/YARA scan -> classification -> the in-platform
+          approval workflow, configured here through the console and decided by a different fixture account at
+          a zone portal -> released -> the same user downloads it at green.
+"""
 import base64
 import hashlib
 import html
@@ -11,7 +17,11 @@ import sys
 import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
-from prepare import KEYCLOAK_HOST, LANDING_HOST, PORTAL_HOSTS, ZONES
+from direction import LANDING_HOST, ZONES, fixture
+
+UPLOADER, APPROVER = "qa-alice", "qa-bob"        # fixture accounts: the applicant, and the approver of the outbound flow
+PURPOSE = "Synthetic QA handoff for the isolated outbound smoke; it carries no real data"
+LEVEL = "一级"                                    # the one level the outbound flow's workflow has
 
 
 def update_cookies(pairs, jar=None):
@@ -50,14 +60,25 @@ def login_form(document):
 class Smoke:
     def __init__(self, root, project, compose, override, env):
         self.root = Path(root)
+        self.direction = fixture(self.root)
+        self.hosts = self.direction["portal_hosts"]
+        self.inbound = self.direction["mode"] == "inbound"
+        # Uploads arrive at the upload zone and downloads leave from the download zone: green -> red inbound, red -> green outbound.
+        self.up, self.down = self.direction["upload_zone"], self.direction["download_zone"]
+        self.route = "/v1/objects" if self.inbound else "/v1/outbound"       # where a transfer is read and downloaded
+        self.word = "object" if self.inbound else "transfer"
+        self.rejected = "rejected" if self.inbound else "quarantined"       # what the scan pipeline calls a failed scan
+        self.verdicts = (("released", "rejected", "quarantined") if self.inbound else
+                         ("pending_approval", "released_to_green", "approval_rejected", "quarantined", "expired"))
         self.cmd = ["docker", "compose", "--env-file", env, "-p", project, "-f", compose, "-f", override]
         self.accounts = json.loads((self.root / "credentials.json").read_text())
         self.settings = json.loads((self.root / "qa.json").read_text())
-        self.keycloak = f"https://{KEYCLOAK_HOST}:8443/realms/sfss"
+        self.keycloak = f"https://{self.direction['keycloak_host']}:8443/realms/sfss"
         # 夹具容器在内部网络里直连各容器（容器端口 8443）；宿主机发布端口只供 operations.py 使用。
         self.landing = f"https://{LANDING_HOST}:8443"
         self.cookies = {}
         self.count = 0
+        self.digest = None                       # SHA-256 of the clean transfer, set when it is uploaded
 
     def check(self, condition, message):
         if not condition:
@@ -99,7 +120,7 @@ class Smoke:
         if isinstance(raw, tuple):
             raw, digest = raw
             headers["X-Part-SHA256"] = digest
-        return self.fetch(zone, f"https://{hostname or PORTAL_HOSTS[zone]}:8443{path}", method, raw, headers)
+        return self.fetch(zone, f"https://{hostname or self.hosts[zone]}:8443{path}", method, raw, headers)
 
     def wait_keycloak(self):
         """Keycloak must answer over HTTPS with a certificate issued by the deployment's trusted CA."""
@@ -135,12 +156,12 @@ class Smoke:
         back to the SFSS callback. Returns the session cookie, or None when Keycloak rejected the credentials.
         """
         password = self.accounts[user] if password is None else password
-        start = self.fetch(zone, f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/login")
+        start = self.fetch(zone, f"https://{self.hosts[zone]}:8443/v1/auth/sso/login")
         authorize = start["headers"].get("Location", "")
         self.check(start["status"] == 302 and authorize.startswith(self.keycloak + "/protocol/openid-connect/auth"),
                    f"{zone} SSO entry redirects to Keycloak's authorization endpoint (core verified Keycloak over HTTPS)")
         forwarded = (parse_qs(urlsplit(authorize).query).get("redirect_uri") or [""])[0]
-        self.check(forwarded == f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback",
+        self.check(forwarded == f"https://{self.hosts[zone]}:8443/v1/auth/sso/callback",
                    f"{zone} portal forwards the original host and port for the SSO callback")
         page = self.fetch(zone, authorize)
         action, fields = login_form(page["text"])
@@ -157,7 +178,7 @@ class Smoke:
             step = self.fetch(zone, location, headers={"Cookie": cookie})
             cookie, jar = update_cookies(step["pairs"], jar)
             location, hops = step["headers"].get("Location", ""), hops + 1
-        portal = f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback?"
+        portal = f"https://{self.hosts[zone]}:8443/v1/auth/sso/callback?"
         if not location.startswith(portal):
             return None
         done = self.fetch(zone, location)
@@ -171,30 +192,37 @@ class Smoke:
         self.cookies[(zone,user)] = value.split(";", 1)[0]
         return self.cookies[(zone,user)]
 
-    def upload(self, data, name, cookie):
-        response = self.request("green", "/v1/uploads", "POST", {
-            "direction": "inbound", "filename": name, "total_size": len(data),
-            "expected_sha256": hashlib.sha256(data).hexdigest()}, cookie=cookie)
-        self.check(response["status"] == 201, "multipart upload session accepted")
+    def upload(self, data, name, cookie, purpose=None):
+        """A multipart upload in the deployment's direction at the upload portal; returns the transfer's id."""
+        session = {"direction": self.direction["mode"], "filename": name, "total_size": len(data),
+                   "expected_sha256": hashlib.sha256(data).hexdigest()}
+        if purpose:
+            session["purpose"] = purpose                  # what the approver reads before deciding: outbound only
+        response = self.request(self.up, "/v1/uploads", "POST", session, cookie=cookie)
+        self.check(response["status"] == 201 and response["json"].get("purpose", "") == (purpose or ""),
+                   "multipart upload session accepted" + (" with its purpose" if purpose else ""))
         upload_id = response["json"]["id"]
         chunk = response["json"]["chunk_size"]
         for part, offset in enumerate(range(0, len(data), chunk), 1):
             block = data[offset:offset+chunk]
-            response = self.request("green", f"/v1/uploads/{upload_id}/parts/{part}", "PUT",
+            response = self.request(self.up, f"/v1/uploads/{upload_id}/parts/{part}", "PUT",
                                     raw=(block, hashlib.sha256(block).hexdigest()), cookie=cookie)
             self.check(response["status"] == 200, f"multipart part {part} SHA256 verified")
-        response = self.request("green", f"/v1/uploads/{upload_id}/complete", "POST", cookie=cookie)
+        response = self.request(self.up, f"/v1/uploads/{upload_id}/complete", "POST", cookie=cookie)
         self.check(response["status"] == 202, "multipart assembled and queued for scan")
         return response["json"]["id"]
 
-    def wait_state(self, object_id, cookie):
+    def wait_state(self, transfer_id, cookie):
+        """The transfer's record once the scan pipeline has decided (released, waiting for approval or failed)."""
+        status, state = None, None
         for _ in range(90):
-            result = self.request("green", f"/v1/objects/{object_id}", cookie=cookie)
-            state = result["json"].get("state")
-            if state in ("released", "rejected", "quarantined"):
-                return state
+            result = self.request(self.up, f"{self.route}/{transfer_id}", cookie=cookie)
+            status, state = result["status"], result["json"].get("state")
+            if state in self.verdicts:
+                return result["json"]
             time.sleep(1)
-        raise RuntimeError("scan verdict deadline exceeded")
+        raise RuntimeError(f"the {self.word} did not reach one of {self.verdicts} within 90 s: "
+                           f"last HTTP {status} state {state!r}")
 
     def landing_checks(self):
         """The entry routes strictly by source network and exposes nothing else."""
@@ -225,6 +253,90 @@ class Smoke:
             rejected = True
         self.check(rejected, "landing entry rejects a TLS handshake for a foreign server name")
 
+    def approval_configuration(self, admin):
+        """Through the console, as an administrator does before the first outbound request: the in-platform workflow is
+        defined with a different fixture account as its approver, and outbound approval is switched to it."""
+        definition = {"enabled": True, "name": "外发审批", "remind_after_minutes": 60, "remind_repeat_minutes": 0,
+                      "level_names": [LEVEL], "levels": [{"name": LEVEL, "approvers": [APPROVER]}],
+                      "email": {"notify": False, "host": "", "port": 587, "security": "starttls", "username": "", "sender": "",
+                                "portal_url": ""}}
+        response = self.request("admin", "/v1/admin/approval-workflow", "PUT", definition, cookie=admin)
+        saved = response["json"].get("workflow") or {}
+        self.check(response["status"] == 200 and saved.get("enabled") is True and
+                   [level.get("approvers") for level in saved.get("levels", [])] == [[APPROVER]],
+                   "the console saves a one-level approval workflow whose approver is not the applicant")
+        # The policy takes the workflow provider only once the workflow can be used: a request would otherwise wait for nobody.
+        policy = self.request("admin", "/v1/admin/outbound-policy", "PUT", {
+            "enabled": True, "approval_provider": "workflow", "approval_timeout_hours": 24, "download_ttl_hours": 24}, cookie=admin)
+        self.check(policy["status"] == 200 and policy["json"].get("approval_provider") == "workflow",
+                   "outbound policy enabled with the in-platform workflow as its approval provider")
+        directions = self.request("admin", "/v1/admin/effective-policy", cookie=admin)["json"].get("directions") or {}
+        outbound = directions.get("outbound") or {}
+        self.check((directions.get("inbound") or {}).get("deployed") is False and outbound.get("deployed") is True
+                   and outbound.get("enabled") is True
+                   and (outbound.get("source_zone"), outbound.get("destination_zone")) == (self.up, self.down)
+                   and (outbound.get("approval") or {}).get("workflow", {}).get("ready") is True
+                   and set(outbound.get("upload_source_cidrs") or []) == set(self.settings["upload_cidrs"]),
+                   "the effective policy shows the outbound direction alone: its zones, the ready workflow and the upload sources")
+
+    def inbound_transfer(self, obj, alice_up, alice_down, bob_up, bob_down):
+        """green upload -> scan -> released -> red download (the edge checks follow in run())."""
+        self.check(self.wait_state(obj, alice_up).get("state") == "released", "clean multipart object released after real ClamAV scan")
+        download = self.request(self.down, f"/v1/objects/{obj}/download", cookie=alice_down)
+        self.check(download["status"] == 200 and hashlib.sha256(download["payload"]).hexdigest() == self.digest,
+                    "same user downloads the released object with matching SHA256")
+        self.check(self.request(self.down, f"/v1/objects/{obj}/download", cookie=bob_down)["status"] == 404,
+                    "different user receives 404 for a private object")
+
+    def outbound_transfer(self, obj, alice_up, alice_down, bob_up, bob_down):
+        """red upload -> scan + classification -> pending approval -> approved by the designated approver at a zone
+        portal -> green download. The applicant can neither see nor decide their own request."""
+        waiting = self.wait_state(obj, alice_up)
+        self.check(waiting.get("state") == "pending_approval" and waiting.get("classification") == "GENERAL"
+                   and waiting.get("approval_provider") == "workflow" and waiting.get("purpose") == PURPOSE,
+                   "clean multipart transfer scanned, classified GENERAL and waiting for the in-platform approval")
+        todo = self.request(self.up, "/v1/approvals/pending", cookie=bob_up)
+        rows = todo["json"].get("requests") or []
+        first = rows[0] if rows else {}
+        self.check(todo["status"] == 200 and [row.get("id") for row in rows] == [obj] and first.get("uploader") == UPLOADER
+                   and first.get("approvers") == [APPROVER] and first.get("purpose") == PURPOSE and first.get("current_level") == 1,
+                   "the approver's to-do list at the upload portal holds the request with its purpose")
+        other = self.request(self.down, "/v1/approvals/pending", cookie=bob_down)
+        self.check(other["status"] == 200 and [row.get("id") for row in other["json"].get("requests") or []] == [obj],
+                   "the same to-do list is served through the download portal's gateway")
+        own = self.request(self.up, "/v1/approvals/pending", cookie=alice_up)
+        self.check(own["status"] == 200 and own["json"] == {"requests": []},
+                   "the applicant has no to-do entry: nobody is to approve their own request")
+        evidence = self.request(self.up, f"/v1/approvals/pending/{obj}/evidence", cookie=bob_up)
+        self.check(evidence["status"] == 200 and evidence["json"].get("id") == obj and "facts" in evidence["json"],
+                   "the approver's evidence of the request is served through the zone gateway")
+        decision = {"approved": True, "comment": "approved in the isolated outbound smoke"}
+        self.check(self.request(self.up, f"/v1/outbound/{obj}/decision", "POST", decision, cookie=alice_up)["status"] == 403,
+                   "the applicant cannot decide their own request")
+        self.check(self.request(self.down, f"/v1/outbound/{obj}/download", cookie=alice_down)["status"] == 409,
+                   "nothing downloads before the approval")
+        approved = self.request(self.up, f"/v1/outbound/{obj}/decision", "POST", decision, cookie=bob_up)
+        history = (approved["json"].get("approval") or {}).get("history") or []
+        self.check(approved["status"] == 200 and approved["json"].get("state") == "released_to_green"
+                   and [(step.get("username"), step.get("decision")) for step in history] == [(APPROVER, "approved")],
+                   "the designated approver approves at the upload portal; the transfer is released to the download zone")
+        listed = self.request(self.down, "/v1/outbound", cookie=alice_down)
+        self.check(listed["status"] == 200 and [row.get("id") for row in listed["json"].get("transfers") or []] == [obj],
+                   "the download portal lists the approved release to its submitter")
+        download = self.request(self.down, f"/v1/outbound/{obj}/download", cookie=alice_down)
+        self.check(download["status"] == 200 and hashlib.sha256(download["payload"]).hexdigest() == self.digest,
+                    "same user downloads the released transfer with matching SHA256")
+        self.check(self.request(self.down, f"/v1/outbound/{obj}/download", cookie=bob_down)["status"] == 404,
+                    "different user receives 404 for a private transfer")
+        done = self.request(self.up, "/v1/approvals/pending", cookie=bob_up)
+        self.check(done["status"] == 200 and done["json"] == {"requests": []},
+                   "the to-do list is empty once the request is approved")
+        # The uploader may stop a running scan at the upload edge only: there a finished transfer is refused by the core
+        # (409), which proves the route reached it; the download edge has no such route (404 from its gateway).
+        self.check(self.request(self.up, f"/v1/outbound/{obj}/cancel-scan", "POST", cookie=alice_up)["status"] == 409 and
+                   self.request(self.down, f"/v1/outbound/{obj}/cancel-scan", "POST", cookie=alice_down)["status"] == 404,
+                   "the stop-scan route reaches the core at the upload edge and is absent at the download edge")
+
     def run(self):
         self.wait_keycloak()
         self.wait_ready()
@@ -238,10 +350,11 @@ class Smoke:
             refused = self.request(zone, "/v1/auth/login", "POST", {"username":"qa-alice", "password": self.accounts["qa-alice"]})
             self.check(refused["status"] == 403 and refused["json"].get("code") == "sso_required",
                        f"no password sign-in path at the {zone} entrance: SSO accounts are told to use Keycloak (sso_required)")
-        alice_green = self.login("green", "qa-alice")
-        alice_red = self.login("red", "qa-alice")
-        bob_red = self.login("red", "qa-bob")
+        # 会话绑定入口：每个账号在每个用到的门户各登录一次。审批人在上传门户处理申请；出站时下载门户的待办也要看。
+        alice_up, alice_down = self.login(self.up, UPLOADER), self.login(self.down, UPLOADER)
+        bob_down = self.login(self.down, APPROVER)
         admin = self.login("admin", "qa-admin")
+        bob_up = None if self.inbound else self.login(self.up, APPROVER)
         # 夹具容器经容器端口 8443 登录；--keep 保留实例后，人在浏览器里经宿主机发布的端口访问。核心按浏览器带来的
         # Host（含端口）生成回调地址，所以身份服务的客户端两边的回调地址都要登记，否则经发布端口登录会被拒绝
         # （Invalid parameter: redirect_uri）。
@@ -249,14 +362,14 @@ class Smoke:
         values = dict(line.split("=", 1) for line in (self.root / "answers.env").read_text().splitlines()
                       if line and not line.startswith("#"))
         self.check(all(callback in client["redirectUris"] for zone in ZONES
-                       for callback in (f"https://{PORTAL_HOSTS[zone]}:8443/v1/auth/sso/callback",
-                                         f"https://{PORTAL_HOSTS[zone]}:{values[zone.upper() + '_PORT']}/v1/auth/sso/callback")),
+                       for callback in (f"https://{self.hosts[zone]}:8443/v1/auth/sso/callback",
+                                         f"https://{self.hosts[zone]}:{values[zone.upper() + '_PORT']}/v1/auth/sso/callback")),
                    "the identity provider admits the portal callbacks of the container port and of the host-published ports")
         self.check(self.request("admin", "/v1/admin/network-policy", cookie=admin)["status"] == 200,
-                   "bootstrap administrator signs in through Keycloak SSO and manages inbound policy")
+                   f"bootstrap administrator signs in through Keycloak SSO and manages {self.direction['mode']} policy")
         self.check(self.request("admin", "/v1/admin/network-policy", "PUT", {
-            "inbound_upload_cidrs": self.settings["upload_cidrs"]}, cookie=admin)["status"] == 200,
-            "synthetic isolated green source policy provisioned")
+            self.direction["upload_key"]: self.settings["upload_cidrs"]}, cookie=admin)["status"] == 200,
+            f"synthetic isolated {self.up} source policy provisioned")
         # 网络访问白名单（管理台与统一入口的来源网段）记录在数据库里：控制台只读，没有写入接口；只能在主机上用命令修改。
         policy = self.request("admin", "/v1/admin/access-policy", cookie=admin)
         shown = policy["json"]
@@ -268,53 +381,56 @@ class Smoke:
                    self.request("admin", "/v1/admin/access-policy", cookie=admin)["json"].get("management_source_cidrs")
                    == self.settings["management_cidrs"],
                    "console cannot write the access policy: no write route and the record is unchanged")
+        alice_green = self.cookies[("green", UPLOADER)]
         self.check(self.request("green", "/v1/admin/access-policy", cookie=alice_green)["status"] == 404,
                    "access policy route absent at the green edge")
         self.landing_checks()
-        args = {"direction":"inbound", "filename":"csrf.txt", "total_size":1}
-        self.check(self.request("green", "/v1/uploads", "POST", args, cookie=alice_green, csrf=False)["status"] == 403,
-                    "cookie mutation without CSRF header denied")
+        if not self.inbound:
+            self.approval_configuration(admin)
+        args = {"direction": self.direction["mode"], "filename": "csrf.txt", "total_size": 1}
+        self.check(self.request(self.up, "/v1/uploads", "POST", args, cookie=alice_up, csrf=False)["status"] == 403,
+                   "cookie mutation without CSRF header denied")
         data = b"Synthetic SFSS production mode multipart QA\n" * 75000
-        obj = self.upload(data, "clean.txt", alice_green)
-        self.check(self.wait_state(obj, alice_green) == "released", "clean multipart object released after real ClamAV scan")
-        download = self.request("red", f"/v1/objects/{obj}/download", cookie=alice_red)
-        self.check(download["status"] == 200 and hashlib.sha256(download["payload"]).digest() == hashlib.sha256(data).digest(),
-                    "same user downloads the released object with matching SHA256")
-        self.check(self.request("red", f"/v1/objects/{obj}/download", cookie=bob_red)["status"] == 404,
-                    "different user receives 404 for a private object")
-        self.check(self.request("red", "/v1/me", cookie=alice_green)["status"] == 401,
-                    "green session replay at the red entrance denied")
-        self.check(self.request("green", f"/v1/objects/{obj}/download", cookie=alice_green)["status"] == 404,
-                    "download route absent at the green edge")
-        self.check(self.request("red", "/v1/uploads", "POST", args, cookie=alice_red)["status"] == 404,
-                    "upload route absent at the red edge")
+        self.digest = hashlib.sha256(data).hexdigest()
+        obj = self.upload(data, "clean.txt", alice_up, purpose=None if self.inbound else PURPOSE)
+        (self.inbound_transfer if self.inbound else self.outbound_transfer)(obj, alice_up, alice_down, bob_up, bob_down)
+        self.check(self.request(self.down, "/v1/me", cookie=alice_up)["status"] == 401,
+                   f"{self.up} session replay at the {self.down} entrance denied")
+        self.check(self.request(self.up, f"/v1/objects/{obj}/download", cookie=alice_up)["status"] == 404,
+                   f"{'download' if self.inbound else 'inbound download'} route absent at the {self.up} edge")
+        self.check(self.request(self.down, "/v1/uploads", "POST", args, cookie=alice_down)["status"] == 404,
+                   f"upload route absent at the {self.down} edge")
         self.check(self.request("green", "/v1/admin/network-policy", cookie=alice_green)["status"] == 404,
-                    "admin metadata route absent at the green edge")
-        self.check(self.request("green", "/health", hostname=PORTAL_HOSTS["admin"])["status"] == 403,
-                    "admin gateway source CIDR rejects a green zone client")
-        corrupt = self.request("green", "/v1/uploads", "POST", args, cookie=alice_green)["json"]["id"]
-        self.check(self.request("green", f"/v1/uploads/{corrupt}/parts/1", "PUT", raw=(b"x", "0"*64), cookie=alice_green)["status"] == 422,
-                    "corrupted multipart SHA256 rejected")
-        session = self.request("green", f"/v1/uploads/{corrupt}", cookie=alice_green)
+                   "admin metadata route absent at the green edge")
+        self.check(self.request("green", "/health", hostname=self.hosts["admin"])["status"] == 403,
+                   "admin gateway source CIDR rejects a green zone client")
+        corrupt = self.request(self.up, "/v1/uploads", "POST", args, cookie=alice_up)["json"]["id"]
+        self.check(self.request(self.up, f"/v1/uploads/{corrupt}/parts/1", "PUT", raw=(b"x", "0"*64), cookie=alice_up)["status"] == 422,
+                   "corrupted multipart SHA256 rejected")
+        session = self.request(self.up, f"/v1/uploads/{corrupt}", cookie=alice_up)
         self.check(session["status"] == 200 and session["json"].get("received_bytes") == 0,
-                    "rejected part is not acknowledged or stored as received")
+                   "rejected part is not acknowledged or stored as received")
         eicar = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
-        infected = self.upload(eicar, "eicar.txt", alice_green)
-        self.check(self.wait_state(infected, alice_green) == "rejected", "EICAR rejected by real ClamAV")
-        self.check(self.request("red", f"/v1/objects/{infected}/download", cookie=alice_red)["status"] == 409,
-                    "EICAR has no red download")
-        yara_object = self.upload(b"SFSS-SYNTHETIC-YARA-PROBE", "yara.txt", alice_green)
-        self.check(self.wait_state(yara_object, alice_green) == "rejected", "reviewed QA YARA rule rejects its marker")
-        self.check(self.request("red", f"/v1/objects/{yara_object}/download", cookie=alice_red)["status"] == 409,
-                    "YARA match has no red download")
+        infected = self.upload(eicar, "eicar.txt", alice_up)
+        self.check(self.wait_state(infected, alice_up).get("state") == self.rejected, f"EICAR {self.rejected} by real ClamAV")
+        self.check(self.request(self.down, f"{self.route}/{infected}/download", cookie=alice_down)["status"] == 409,
+                   f"EICAR has no {self.down} download")
+        yara_object = self.upload(b"SFSS-SYNTHETIC-YARA-PROBE", "yara.txt", alice_up)
+        self.check(self.wait_state(yara_object, alice_up).get("state") == self.rejected, "reviewed QA YARA rule rejects its marker")
+        self.check(self.request(self.down, f"{self.route}/{yara_object}/download", cookie=alice_down)["status"] == 409,
+                   f"YARA match has no {self.down} download")
+        if not self.inbound:
+            # What the later stages expect to find: approval_workflow.py checks the console's request list against it.
+            (self.root / "flow-result.json").write_text(json.dumps({"transfer": obj, "sha256": self.digest, "uploader": UPLOADER,
+                                                                    "approver": APPROVER, "state": "released_to_green"}))
         subprocess.run(self.cmd + ["restart", "core"], check=True, stdout=subprocess.DEVNULL)
         self.wait_ready()
-        result = self.request("red", f"/v1/objects/{obj}/download", cookie=alice_red)
-        self.check(result["status"] == 200 and hashlib.sha256(result["payload"]).digest() == hashlib.sha256(data).digest(),
-                    "released object and SSO cookie survive a core restart")
-        print(f"ALL {self.count} CHECKS PASSED: Keycloak SSO over HTTPS + landing entry + production settings + real ClamAV; "
+        result = self.request(self.down, f"{self.route}/{obj}/download", cookie=alice_down)
+        self.check(result["status"] == 200 and hashlib.sha256(result["payload"]).hexdigest() == self.digest,
+                   f"released {self.word} and SSO cookie survive a core restart")
+        print(f"ALL {self.count} CHECKS PASSED: Keycloak SSO over HTTPS + landing entry + production settings + real ClamAV"
+              + ("" if self.inbound else " + in-platform approval workflow") + "; "
               "S3 storage and the target enterprise identity provider are not exercised.")
-
 
 if __name__ == "__main__":
     Smoke(*sys.argv[1:]).run()

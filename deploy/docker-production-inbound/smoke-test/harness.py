@@ -6,11 +6,15 @@ started by the harness as a fixture service, serving HTTPS with a certificate fr
 fixture's own CA (standing in for an enterprise CA; the core trusts it through its sealed
 trust bundle). The client secret is handed to the deployment as a private file. The strict
 landing entry routes visitors by source network. S3 storage is not part of this fixture.
+
+The same stages run for either deployment direction (``--direction inbound`` by default, or
+``outbound``): every name that differs lives in direction.py, and each stage takes it from the fixture.
 """
 import argparse
 import http.client
 import ipaddress
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -21,7 +25,8 @@ import sys
 import tempfile
 import time
 
-from prepare import KEYCLOAK_HOST, LANDING_HOST, PORTAL_HOSTS, ZONES, prepare
+from direction import LANDING_HOST, MODES, VARIABLE, ZONES, profile
+from prepare import prepare
 
 KEYCLOAK_SOURCE = "quay.io/keycloak/keycloak:26.0"
 
@@ -66,10 +71,9 @@ def ports(count):
     return chosen
 
 
-def wait_ready(fixture, admin_port):
+def wait_ready(fixture, admin_port, hostname):
     """等核心就绪：从宿主机经发布端口访问管理门户的 /ready。跳过身份服务时没有流程脚本替我们等。"""
     context = ssl.create_default_context(cafile=str(fixture / "tls/clients/edge-ca.pem"))
-    hostname = PORTAL_HOSTS["admin"]
     deadline = time.monotonic() + 480
     while time.monotonic() < deadline:
         try:
@@ -87,7 +91,7 @@ def wait_ready(fixture, admin_port):
     raise RuntimeError("the core did not report ready through the admin portal")
 
 
-def identity_provider(package, fixture, project, accounts, callbacks, offline):
+def identity_provider(package, fixture, project, accounts, callbacks, offline, hostname):
     """构建并配置一次性的 Keycloak（独立于部署）：固定上游镜像摘要、预构建、写入带 SFSS 客户端的 realm。"""
     image = f"sfss-smoke-keycloak:{project}"       # 与 main() 的 keycloak_image 一致；拆分部署包时丢了这一定义，冒烟曾因此起不来
     if not offline:
@@ -131,7 +135,13 @@ def main():
     parser.add_argument("--offline-images", action="store_true", help="use already cached digest-bearing images")
     parser.add_argument("--skip-identity", action="store_true",
                         help="skip the throwaway identity provider and the SSO flow; exercise deployment, offline operations and the access policy only")
+    parser.add_argument("--direction", choices=MODES, default="inbound",
+                        help="deployment direction of the fixture: inbound (green uploads, red downloads) or "
+                             "outbound (red uploads, in-platform approval, green downloads)")
     args = parser.parse_args()
+    direction = profile(args.direction)
+    hosts, keycloak_host = direction["portal_hosts"], direction["keycloak_host"]
+    os.environ[VARIABLE] = direction["mode"]          # the stage processes inherit it; the fixture records it in qa.json
     package = Path(__file__).resolve().parent.parent
     fixture = Path(tempfile.mkdtemp(prefix="sfss-production-qa-"))
     project = "sfss-prod-qa-" + secrets.token_hex(5)
@@ -144,7 +154,7 @@ def main():
     print(f"Synthetic production-mode QA project {project}; private temporary fixture {fixture}", flush=True)
     try:
         gateway, scanner, identity, green, red, mgmt, entry = available_subnets()
-        prepare(fixture)
+        prepare(fixture, direction)
         address = lambda subnet, offset: str(ipaddress.ip_network(subnet).network_address + offset)
         # 夹具客户端在入口网络上有固定地址：统一入口必须把它们分别认成各自网络的访客。
         landing_clients = {"green": address(entry, 21), "red": address(entry, 22), "admin": address(entry, 23)}
@@ -159,12 +169,12 @@ def main():
         host_ports = {"green": green_port, "red": red_port, "admin": admin_port}
         host_cidr = address(gateway, 1) + "/32"
         # 每个门户的页面在它自己域名加端口的根路径上。
-        portal = {zone: f"https://{PORTAL_HOSTS[zone]}:{host_ports[zone]}" for zone in ZONES}
+        portal = {zone: f"https://{hosts[zone]}:{host_ports[zone]}" for zone in ZONES}
         # 夹具容器在内部网络上直连容器的 8443 端口，冒烟的登录流程走这一边；--keep 保留实例后，人在浏览器里经
         # 宿主机发布的端口访问。核心按浏览器带来的 Host（含端口）生成回调地址，所以两边的回调地址都要登记：
         # 只登记 8443 时，经发布端口登录会被 Keycloak 以 “Invalid parameter: redirect_uri” 拒绝。
         published = {"green": green_port, "red": red_port, "admin": admin_port}
-        callbacks = [f"https://{PORTAL_HOSTS[zone]}:{port}/v1/auth/sso/callback"
+        callbacks = [f"https://{hosts[zone]}:{port}/v1/auth/sso/callback"
                      for zone in ZONES for port in (8443, published[zone])]
         if args.skip_identity:
             # --skip-identity：不构建、不启动一次性的身份服务，也不跑单点登录流程。对接设置仍按生产方式书写
@@ -174,7 +184,8 @@ def main():
             secret_file.chmod(0o600)
         else:
             print("QA identity provider: building the throwaway Keycloak", flush=True)
-            keycloak_image, client_secret = identity_provider(package, fixture, project, accounts, callbacks, args.offline_images)
+            keycloak_image, client_secret = identity_provider(package, fixture, project, accounts, callbacks, args.offline_images,
+                                                              keycloak_host)
         # 管理来源网段：管理网段、宿主机、回环地址，以及统一入口网络上的夹具管理客户端。
         management = [mgmt, host_cidr, "127.0.0.1/32", landing_clients["admin"] + "/32"]
         values = {}
@@ -189,9 +200,9 @@ def main():
             "SFSS_MIN_FREE_BYTES":"1073741824", "SFSS_MULTIPART_CHUNK_BYTES":"1048576",
             "SFSS_ADMIN_SOURCE_CIDRS":",".join(management),
             "BIND_ADDRESS":"127.0.0.1", "GREEN_PORT":str(green_port), "RED_PORT":str(red_port), "ADMIN_PORT":str(admin_port),
-            "GREEN_HOSTNAME":PORTAL_HOSTS["green"], "RED_HOSTNAME":PORTAL_HOSTS["red"], "ADMIN_HOSTNAME":PORTAL_HOSTS["admin"],
+            "GREEN_HOSTNAME":hosts["green"], "RED_HOSTNAME":hosts["red"], "ADMIN_HOSTNAME":hosts["admin"],
             # 与生产相同的对接方式：独立身份源的 issuer、精确回调、客户端密钥文件、企业 CA 信任包。
-            "SFSS_SSO_ISSUER_URL":f"https://{KEYCLOAK_HOST}:8443/realms/sfss",
+            "SFSS_SSO_ISSUER_URL":f"https://{keycloak_host}:8443/realms/sfss",
             "SFSS_SSO_CLIENT_SECRET_SOURCE":str(fixture / "sso-client-secret"),
             "SFSS_SSO_REDIRECT_URIS":",".join(callbacks),
             "TRUSTED_CA_FILE":str(fixture / "tls/clients/edge-ca.pem"),
@@ -199,13 +210,21 @@ def main():
             "LANDING_GREEN_CIDRS":landing_clients["green"] + "/32", "LANDING_RED_CIDRS":landing_clients["red"] + "/32",
             "LANDING_GREEN_URL":portal["green"], "LANDING_RED_URL":portal["red"], "LANDING_ADMIN_URL":portal["admin"],
             "GATEWAY_SUBNET":gateway, "SCANNER_SUBNET":scanner, "IDENTITY_SUBNET":identity, "LANDING_SUBNET":entry})
+        # The kit renders by the direction in the answers file. The inbound example carries no such line (inbound is its
+        # default, and an inbound fixture stays exactly as it was); an outbound fixture states it, as the operator does.
+        if direction["mode"] != "inbound":
+            values["SFSS_DEPLOYMENT_MODE"] = direction["mode"]
         for cli, key in ((args.python_image,"PYTHON_IMAGE_SOURCE"),(args.nginx_image,"NGINX_IMAGE_SOURCE"),
                          (args.clamav_image,"CLAMAV_IMAGE_SOURCE")):
             if cli:
                 values[key] = cli
         env.write_text("".join(f"{key}={value}\n" for key,value in values.items()))
         env.chmod(0o600)
-        (fixture / "qa.json").write_text(json.dumps({"upload_cidrs":[green,host_cidr,"127.0.0.1/32"],
+        subnets = {"green": green, "red": red, "admin": mgmt}
+        # Uploads arrive from the upload zone's network; the host and loopback are admitted as well (release_upgrade.py
+        # uploads through the published port when the SSO flow has not provisioned them).
+        (fixture / "qa.json").write_text(json.dumps({"direction":direction["mode"],
+                                                      "upload_cidrs":[subnets[direction["upload_zone"]],host_cidr,"127.0.0.1/32"],
                                                       "management_cidrs":management,
                                                       "landing_port":landing_port, "landing":portal}))
         manager = [str(package / "manage.sh"), "--env", str(env)]
@@ -216,13 +235,12 @@ def main():
         compose_env = fixture / "state/config/compose.env"
         run(manager + ["initialize"])
         services = {}
-        subnets = {"green": green, "red": red, "admin": mgmt}
         # 管理网关额外接入绿区网络：用于验证它按来源网段拒绝绿区客户端。
         admin_green_ip = address(green, 11)
         for zone in ZONES:
             network = "qa_mgmt" if zone == "admin" else "qa_" + zone
             services[zone] = {"networks": {"gateway": {},
-                                           network: {"aliases": [PORTAL_HOSTS[zone]],
+                                           network: {"aliases": [hosts[zone]],
                                                      "ipv4_address": address(subnets[zone], 10)}}}
             # 客户端容器同时接入隔离身份网络和入口网络：像浏览器一样访问身份源与统一入口。
             services["qa-" + zone] = {
@@ -230,9 +248,9 @@ def main():
                 "user": "10001:10001", "read_only": True, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
                 "volumes": [f"{package}/smoke-test/client.py:/qa/client.py:ro",
                             f"{fixture}/tls/clients/edge-ca.pem:/qa/edge-ca.pem:ro"],
-                "extra_hosts": [f"{PORTAL_HOSTS['admin']}:{admin_green_ip}"] if zone == "green" else [],
+                "extra_hosts": [f"{hosts['admin']}:{admin_green_ip}"] if zone == "green" else [],
                 "networks": {network: {}, "identity": {}, "landing": {"ipv4_address": landing_clients[zone]}}}
-        services["admin"]["networks"]["qa_green"] = {"aliases": [PORTAL_HOSTS["admin"]], "ipv4_address": admin_green_ip}
+        services["admin"]["networks"]["qa_green"] = {"aliases": [hosts["admin"]], "ipv4_address": admin_green_ip}
         services["landing"] = {"networks":{"landing":{"aliases":[LANDING_HOST],"ipv4_address":address(entry, 10)}}}
         if not args.skip_identity:
             # 一次性的身份源：独立于部署的服务，只接入身份网络；核心按 issuer 中的名称访问它。
@@ -241,13 +259,13 @@ def main():
                 "security_opt": ["no-new-privileges:true"], "pids_limit": 256, "mem_limit": "1g", "cpus": 1.0,
                 "tmpfs": ["/tmp:rw,noexec,nosuid,size=128m,uid=1000,gid=0,mode=1777"],
                 "environment": {"KC_BOOTSTRAP_ADMIN_USERNAME": "admin", "KC_BOOTSTRAP_ADMIN_PASSWORD": accounts["keycloak-admin"],
-                                "KC_HOSTNAME": f"https://{KEYCLOAK_HOST}:8443", "KC_HOSTNAME_STRICT": "true",
+                                "KC_HOSTNAME": f"https://{keycloak_host}:8443", "KC_HOSTNAME_STRICT": "true",
                                 "KC_HTTPS_CERTIFICATE_FILE": "/etc/sfss/tls/server.pem",
                                 "KC_HTTPS_CERTIFICATE_KEY_FILE": "/etc/sfss/tls/server-key.pem", "KC_HTTPS_PORT": "8443"},
                 "command": ["start", "--optimized", "--import-realm"],
                 "volumes": [f"{fixture}/keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro",
                             f"{fixture}/tls/fixture-keycloak:/etc/sfss/tls:ro", "qa-keycloak-data:/opt/keycloak/data"],
-                "networks": {"identity": {"aliases": [KEYCLOAK_HOST]}}}
+                "networks": {"identity": {"aliases": [keycloak_host]}}}
             if args.keep:
                 services["qa-keycloak"]["ports"] = ["127.0.0.1:8443:8443"]
         override.write_text(json.dumps({"services":services, "volumes":({} if args.skip_identity else {"qa-keycloak-data":{}}), "networks":{
@@ -260,7 +278,7 @@ def main():
         if not args.skip_identity:
             run([sys.executable, package / "smoke-test/flow.py",fixture,project,compose,override,compose_env])
         else:
-            wait_ready(fixture, admin_port)
+            wait_ready(fixture, admin_port, hosts["admin"])
             print("QA identity provider and SSO flow skipped (--skip-identity)", flush=True)
         run([sys.executable, package / "smoke-test/gateway_health.py",fixture,project,compose,override,compose_env])
         run([sys.executable, package / "smoke-test/operations.py",fixture,project,compose,override,compose_env])
@@ -285,10 +303,10 @@ def main():
                   f"Local administrator for the emergency sign-in at the management console: admin, password in {fixture}/qa-admin-password (that file holds admin's password, not qa-admin's)\n"
                   "Map each hostname below to 127.0.0.1 in your workstation hosts file and import the test CA:\n"
                   f"  landing entry   https://{LANDING_HOST}:{landing_port}/\n"
-                  f"  green portal    https://{PORTAL_HOSTS['green']}:{green_port}/\n"
-                  f"  red portal      https://{PORTAL_HOSTS['red']}:{red_port}/\n"
-                  f"  admin portal    https://{PORTAL_HOSTS['admin']}:{admin_port}/\n"
-                  f"  identity source https://{KEYCLOAK_HOST}:8443/console (admin / see credentials.json)\n"
+                  f"  green portal    https://{hosts['green']}:{green_port}/\n"
+                  f"  red portal      https://{hosts['red']}:{red_port}/\n"
+                  f"  admin portal    https://{hosts['admin']}:{admin_port}/\n"
+                  f"  identity source https://{keycloak_host}:8443/console (admin / see credentials.json)\n"
                   "Use the distinct hostnames so host-only cookies remain separate. S3 storage and the target enterprise "
                   f"identity provider are not part of this fixture.\n{release_note}"
                   f"Cleanup: docker compose --env-file {compose_env} -p {project} -f {compose} -f {override} down --volumes")

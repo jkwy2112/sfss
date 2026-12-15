@@ -286,4 +286,42 @@
   审批流程配置与病毒扫描开关 25 项，原地升级 11 项（267 秒；停服 3 秒、`upgrade-release` 25 秒、预检启动到就绪 43 秒）。
   这次冒烟跑的是按方向渲染之后的部署包在入站方向上的路径：产物与以前的入站部署一致。
 - 验证边界：企业微信、飞书的细节来自开放文档，**没有在真实租户上跑过**（连接器 README 列了上线前必须逐条确认的事项）。
-  出站部署路径在真实 Docker 上还没有跑过：冒烟的各阶段写的是入站流程，出站版本正在做。
+  出站部署路径在真实 Docker 上还没有跑过：按方向运行的冒烟已经写好（见下一节），还没有跑。
+
+## 2026-12-15：Docker 冒烟按方向运行
+
+- `smoke.sh --direction outbound`（缺省 `inbound`，不带参数时与以前完全一样）用同一组阶段、同一个夹具跑出站部署：
+  夹具的应答文件写 `SFSS_DEPLOYMENT_MODE=outbound`，门户、身份源的主机名是 `-out.sfss.example.internal`，蓝区内部证书的
+  CN 是 `blue-out-sfss.internal`，`qa.json` 记下方向，上传来源是红区网段加宿主机与回环（键是 `outbound_upload_cidrs`）。
+- 随方向变化的命名（模式、门户与身份源的主机名、蓝区名称、容器内数据目录、镜像前缀、上传区 / 下载区、上传来源的键、
+  服务令牌的权限）只在 `smoke-test/direction.py` 一处；各阶段从夹具的 `qa.json` 读它，不再出现写死的 `-in.` /
+  `blue-in` / `sfss-inbound`。`tests/test_docker_production.py` 里 `direction.py` 与 `manage.direction_profile`、
+  网关模板逐一比对，并用真的 OpenSSL 检查 `prepare.py` 两个方向签出的证书；另有静态检查禁止阶段脚本写死方向的命名，
+  以及阶段顺序（原地升级排在最后）。
+- 各阶段按方向取值：`gateway_health.py` 的 `init-admin --data-dir`、`operations.py` / `access_policy.py` /
+  `scanner_policy.py` 的门户主机名、`approval_workflow.py` 对区域网关的预期（出站的绿区、红区网关把待办与审批决定转给
+  核心，未登录是 401；管理路径仍是 404）和管理台里 flow.py 留下的那条已批准申请、`release_upgrade.py` 的上传 / 下载
+  门户、令牌权限、上传来源的键与两个 QA 发布包的镜像标签（`sfss-outbound-production` / `sfss-outbound-updater`）。
+- 身份流程（`flow.py`）在出站夹具上的链路：`qa-admin` 经单点登录进管理台，写入上传来源、平台内审批流程（一级，
+  审批人 `qa-bob`）与外发策略（`workflow`），并核对生效策略只部署了出站；`qa-alice` 在红区带用途上传
+  （3.2 MB，4 片）→ 真实 ClamAV/YARA → 分类为 GENERAL → `pending_approval`；`qa-bob` 在红区、绿区的待办里都看到这份
+  申请并取到证据；`qa-alice` 自批被拒（403），批准前绿区下载被拒（409）；`qa-bob` 在红区批准 → `released_to_green`；
+  `qa-alice` 在绿区下载并核对 SHA-256，`qa-bob` 下载是 404。路由隔离反过来：上传接口在绿区边缘、入站下载接口在红区
+  边缘都是 404，`cancel-scan` 在红区到达核心（已放行的文件是 409）、在绿区是 404。EICAR 与 YARA 标记在出站都落到
+  `quarantined`、没有绿区下载；核心重启后绿区仍能下载。不带身份服务（`--skip-identity`）时这些都不跑，后面的阶段按
+  “没有这条申请”预期。
+- 原地升级那一段在出站部署上多做一步：出站的文件要有人批准才能下载，而从宿主机能登录的只有本机管理员 `admin`，所以
+  这一段先经管理台保存一个一级审批人是 `admin` 的流程、把外发策略指向它，再用服务身份在红区上传，等它进入
+  `pending_approval` 后由 `admin` 在管理台批准，之后才核对绿区下载。夹具最后留着这个流程。
+- 验证边界：**出站冒烟写成之后还没有在真实 Docker 上跑过**，以上链路是按核心的处理器与网关模板推出来的，只有单元测试
+  （上面几项静态与一致性检查）覆盖。本机的命令：
+
+  ```sh
+  cd deploy/docker-production-inbound
+  ./smoke.sh --direction outbound --offline-images \
+    --python-image python:3.12.12-slim-bookworm \
+    --nginx-image nginx:1.27-alpine \
+    --clamav-image docker.1ms.run/clamav/clamav:1.5.4
+  ```
+
+  跑通之后把结果（各项检查数、全程秒数、发现并修正的问题）记在这一节里。

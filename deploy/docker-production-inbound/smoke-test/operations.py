@@ -9,17 +9,18 @@ import subprocess
 import sys
 import uuid
 
-from prepare import LANDING_HOST
+from direction import LANDING_HOST, fixture
 
 
 def verify(root, project, compose, override, env):
     root = Path(root)
+    hosts = fixture(root)['portal_hosts']           # the portal names follow the deployment's direction
     values = dict(line.split('=', 1) for line in (root / 'answers.env').read_text().splitlines() if line and not line.startswith('#'))
     context = ssl.create_default_context(cafile=str(root / 'tls/clients/edge-ca.pem'))
 
     def portal_page(zone, path):
         """(HTTP status, body) of one request to a zone portal through its published port."""
-        hostname = f'{zone}-in.sfss.example.internal'
+        hostname = hosts[zone]
         with socket.create_connection(('127.0.0.1', int(values[zone.upper() + '_PORT'])), timeout=15) as raw:
             with context.wrap_socket(raw, server_hostname=hostname) as conn:
                 conn.sendall(f'GET {path} HTTP/1.1\r\nHost: {hostname}\r\nConnection: close\r\n\r\n'.encode())
