@@ -17,7 +17,7 @@ from .config import Settings
 from .db import MutationConflictError, Store
 from . import access_policy
 from . import labels
-from . import approval_workflow, notify_email
+from . import approval_connector, approval_notify, approval_workflow, notify_email
 from .jobs import JobQueue
 from .payload_store import StorageError, StorageIntegrityError, build_payload_store
 from .scanners import Scanner
@@ -25,6 +25,7 @@ from .types import (custom_signatures, detect_content,
                      extension_conflicts, parse_custom_types)
 from .classifiers import OutboundClassifier
 from .approvals import LocalApprovalProvider, WeComApprovalProvider
+from .approval_connector import ApprovalConnector
 from . import structure
 
 
@@ -1103,8 +1104,12 @@ class SFSSService:
             return None, "审批流程里有一级除申请人外没有其他审批人，申请未进入审批"
         return approval_workflow.start(self.store, transfer, snap), None
 
-    def decide_workflow(self, transfer: Dict, approved: bool, comment: str, actor: str) -> Dict:
-        """当前级别的指定审批人批准或驳回。批准后进入下一级；最后一级批准后放行到绿区。"""
+    def decide_workflow(self, transfer: Dict, approved: bool, comment: str, actor: str, via: Dict = None) -> Dict:
+        """当前级别的指定审批人批准或驳回。批准后进入下一级；最后一级批准后放行到绿区。
+
+        via 说明决定从哪里来：审批连接器回传时带上渠道（企业微信 / 飞书 / 处理页）与连接器看到的操作者，
+        只用于审计——算不算数始终按 actor（令牌对应的审批人）与当前级别判定。
+        """
         transfer_id = transfer["id"]
         comment = str(comment)
         if len(comment) > 1000: raise ServiceError(400, "approval comment is too long")
@@ -1132,7 +1137,9 @@ class SFSSService:
         self.store.audit(request_id=f"approval-decision-{transfer_id}-{level}-{now}", actor=actor,
                          action="approval.decision", object_id=transfer_id,
                          outcome="approved" if approved else "rejected", source_zone="isolation", remote_addr="local",
-                         details={"level": level, "level_name": request["level_name"], "comment": comment})
+                         details={"level": level, "level_name": request["level_name"], "comment": comment,
+                                  **({"channel": via.get("channel"), "operator": str(via.get("actor", ""))[:128]}
+                                     if via else {})})
         if not approved:
             approval_workflow.finish(self.store, transfer_id, "rejected", now)
             self.outbound_transition(transfer_id, "approval_rejected", approval_actor=actor, approval_comment=comment)
@@ -1174,7 +1181,8 @@ class SFSSService:
                 approval_workflow.finish(self.store, row["id"], "expired", now)
                 approval_workflow.queue(self.store, row["id"], "expired",
                                         [self.store.one("SELECT uploader FROM outbound_transfers WHERE id=?", (row["id"],))["uploader"]])
-            result = notify_email.flush(self.store, self.settings.smtp_password_file, now, summarizer=self.structure_summary)
+            result = approval_notify.flush(self.store, self.settings, now, summarizer=self.structure_summary,
+                                           connector=ApprovalConnector(self.settings))
             stats["approval_emails_sent"] = result["sent"]
             stats["approval_emails_failed"] = result["failed"]
         except Exception as exc:  # 通知只是辅助：记录后继续下一次维护
@@ -1254,6 +1262,94 @@ class SFSSService:
             self.store.execute("UPDATE approval_callback_events SET outcome=? WHERE event_id=?",
                                ("error:" + type(exc).__name__, event_id))
             raise
+
+    # ---- 审批连接器：IM 卡片与处理页上的决定、IM 账号绑定 ----------------------------------------
+    def connector_status(self) -> Dict:
+        """审批连接器链路是否配齐了（地址、证书、两把密钥）；给管理台显示，不是健康检查。"""
+        errors = ApprovalConnector(self.settings).errors()
+        return {"configured": not errors, "errors": errors}
+
+    def process_connector_event(self, event: Dict, payload_hash: str) -> Dict:
+        """审批连接器回传的事件：审批人在 IM 卡片或处理页上做出的决定，或一个 IM 账号绑定码。
+
+        连接器只负责把“谁在哪个会话里操作”与它发出的令牌对上；决定算不算数全部在这里判定：
+        令牌对应一个审批人与一个级别，申请必须仍停在那一级，其余规则与门户里审批完全相同。
+        """
+        self.require_workflow("outbound")
+        event = event if isinstance(event, dict) else {}
+        kind = str(event.get("type", "")).strip()
+        event_id = str(event.get("event_id", "")).strip()
+        channel = str(event.get("channel", "")).strip()
+        safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+        if (event.get("version") != approval_connector.PROTOCOL_VERSION or kind not in {"decision", "bind"} or
+                not 1 <= len(event_id) <= 128 or any(ch not in safe for ch in event_id) or
+                channel not in approval_workflow.CHANNELS):
+            raise ServiceError(400, "invalid approval connector event")
+        existing = self.store.one("SELECT * FROM approval_callback_events WHERE event_id=?", (event_id,))
+        if existing and existing["payload_hash"] != payload_hash:
+            raise ServiceError(409, "connector event id was reused with a different payload")
+        if kind == "bind":
+            return self._bind_im_account(event, event_id, payload_hash, channel)
+        token = str(event.get("token", "")).strip()
+        decision = str(event.get("decision", "")).strip().lower()
+        comment = str(event.get("comment", ""))                  # 不截断：与门户里一样，超过 1000 个字符直接拒绝
+        operator = str(event.get("actor", ""))[:128]
+        if (not 16 <= len(token) <= 128 or any(ch not in safe for ch in token) or
+                decision not in {"approved", "rejected"} or len(comment) > 1000):
+            raise ServiceError(400, "invalid approval connector decision")
+        row = self.store.one("SELECT * FROM approval_notifications WHERE token=? AND token<>''", (token,))
+        if not row or row["kind"] not in approval_workflow.DECISION_KINDS:
+            raise ServiceError(404, "unknown decision token")
+        transfer = self.get_outbound(row["request_id"])
+        if existing and existing["outcome"] == "processed":
+            return {"status": "duplicate", "transfer": transfer}
+        request = approval_workflow.request(self.store, row["request_id"])
+        if not request or request["state"] != "pending" or request["current_level"] != row["level"] or not row["sent_at"]:
+            raise ServiceError(409, "this decision link is no longer valid")
+        if existing:
+            # 上一次回传在处理途中断了：这个人已经就这一级留下同样的决定，就当作已经处理
+            done = self.store.one("SELECT 1 AS ok FROM approval_steps WHERE request_id=? AND level_order=? AND username=? "
+                                  "AND decision=? AND created_at>=?", (row["request_id"], row["level"], row["recipient"],
+                                                                       decision, existing["received_at"]))
+            if done:
+                self.store.execute("UPDATE approval_callback_events SET outcome='processed' WHERE event_id=?", (event_id,))
+                return {"status": "duplicate", "transfer": transfer}
+        else:
+            self.store.execute(
+                "INSERT INTO approval_callback_events(event_id,approval_id,payload_hash,decision,actor,received_at,outcome) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (event_id, f"connector:{row['request_id']}", payload_hash, decision,
+                 f"{channel}:{operator}", int(time.time()), "processing"))
+        try:
+            result = self.decide_workflow(transfer, decision == "approved", comment, row["recipient"],
+                                          via={"channel": channel, "actor": operator, "event_id": event_id})
+        except Exception as exc:
+            self.store.execute("UPDATE approval_callback_events SET outcome=? WHERE event_id=?",
+                               ("error:" + type(exc).__name__, event_id))
+            raise
+        self.store.execute("UPDATE approval_callback_events SET outcome='processed' WHERE event_id=?", (event_id,))
+        return {"status": "processed", "transfer": result}
+
+    def _bind_im_account(self, event: Dict, event_id: str, payload_hash: str, channel: str) -> Dict:
+        """把一个 IM 账号记到发出绑定码的账号上。连接器只转述“谁发来了这个码”，码本身证明操作者拿到了它。"""
+        code = str(event.get("code", "")).strip().upper()
+        address = str(event.get("address", "")).strip()
+        if (channel not in ("wecom", "feishu") or not 4 <= len(code) <= 32 or
+                any(ch not in approval_workflow.BINDING_ALPHABET for ch in code) or
+                not approval_workflow.IM_ADDRESS.fullmatch(address)):
+            raise ServiceError(400, "invalid approval connector binding")
+        username = approval_workflow.use_binding(self.store, code, channel, event_id)
+        if not username:
+            raise ServiceError(404, "unknown or expired binding code")
+        column = "wecom_userid" if channel == "wecom" else "feishu_userid"
+        previous = (self.store.one(f"SELECT {column} AS address FROM users WHERE username=?", (username,)) or {}).get("address") or ""
+        self.store.execute_audited(f"UPDATE users SET {column}=? WHERE username=?", (address, username),
+                                   error="the IM account could not be recorded",
+                                   audit={"request_id": f"approval-bind-{event_id}", "actor": "approval-connector",
+                                          "action": "approval.im.bind", "object_id": username, "outcome": "success",
+                                          "source_zone": "isolation", "remote_addr": "local",
+                                          "details": {"channel": channel, "changed": bool(previous != address)}})
+        return {"status": "bound", "username": username, "channel": channel}
 
     def release_approved_outbound(self, transfer_id: str) -> Dict:
         self.require_runtime_acceptance()

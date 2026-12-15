@@ -114,6 +114,8 @@ class InboundSystemTest(DeploymentModeTestBase):
                                                   "X-Filename": "leak.txt", "Content-Length": "1"}),
             ("POST", "/v1/integrations/wecom/callback", {"Content-Type": "application/json",
                                                           "Content-Length": "2"}),
+            ("POST", "/v1/integrations/approval-connector/callback", {"Content-Type": "application/json",
+                                                                        "Content-Length": "2"}),
             ("POST", "/v1/admin/outbound/t1/rescan", {"Authorization": f"Bearer {self.admin_token()}",
                                                       "Content-Length": "0"}),
         )

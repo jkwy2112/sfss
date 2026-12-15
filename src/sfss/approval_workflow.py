@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -28,6 +29,17 @@ NEVER = 2147483647
 
 EMAIL_DEFAULTS = {"notify": False, "host": "", "port": 587, "security": "starttls",
                   "username": "", "sender": "", "portal_url": ""}
+# 审批通知的渠道。邮件由核心自己经企业邮件服务器发；企业微信与飞书经审批连接器转发（连接器只外连 IM 平台，
+# 不监听公网端口，见 docs/APPROVAL_CONNECTOR.md）。decision_url 是连接器“处理页”的公网地址：邮件里的处理链接
+# 指向它，审批人在浏览器里点开就能批准或驳回，不必进得了门户。
+CHANNELS = ("wecom", "feishu", "email")
+CHANNEL_DEFAULTS = {"wecom": False, "feishu": False, "decision_url": ""}
+AUTO_CHANNEL_ORDER = ("wecom", "feishu", "email")      # 账号没有指定方式时，按这个顺序挑第一个用得上的渠道
+BINDING_TTL_SECONDS = 600                              # IM 账号绑定码的有效期
+BINDING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 去掉了 0/O、1/I 这些容易看错的字符
+HTTPS_URL = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?")
+IM_ADDRESS = re.compile(r"[A-Za-z0-9_@.-]{1,128}")      # 企业微信 userid / 飞书 open_id 的字符集
+DECISION_KINDS = ("pending", "reminder")               # 这两类通知带一次性决定令牌，收到的人可以直接批准或驳回
 
 
 def reference_code(transfer_id: str, created_at: int = 0) -> str:
@@ -36,7 +48,9 @@ def reference_code(transfer_id: str, created_at: int = 0) -> str:
     不新增存储：每次上传的申请都有新的 UUID，所以编号也随之唯一；通知、审批意见和审计里用它指代一份申请，
     比完整的 UUID 好读、好引用。
     """
-    clean = re.sub(r"[^A-Fa-f0-9]", "", str(transfer_id or ""))[:12].upper() or "0" * 12
+    if not transfer_id:
+        return ""
+    clean = re.sub(r"[^A-Fa-f0-9]", "", str(transfer_id))[:12].upper() or "0" * 12
     stamp = time.strftime("%Y%m%d", time.gmtime(int(created_at))) if created_at else "00000000"
     return f"SFSS-{stamp}-{clean}"
 
@@ -56,7 +70,8 @@ def definition(store) -> Dict:
         levels.append({"order": level["level_order"], "name": level["name"], "approvers": approvers})
     result = {"enabled": False, "name": "", "remind_after_minutes": 0, "remind_repeat_minutes": 0,
               "levels": levels, "level_names": level_names(store),
-              "email": dict(EMAIL_DEFAULTS), "updated_at": 0, "updated_by": "system"}
+              "email": dict(EMAIL_DEFAULTS), "channels": dict(CHANNEL_DEFAULTS),
+              "updated_at": 0, "updated_by": "system"}
     if row:
         result.update({"enabled": bool(row["enabled"]), "name": row["name"],
                        "remind_after_minutes": row["remind_after_minutes"],
@@ -64,6 +79,8 @@ def definition(store) -> Dict:
                        "email": {"notify": bool(row["email_notify"]), "host": row["smtp_host"], "port": row["smtp_port"],
                                  "security": row["smtp_security"], "username": row["smtp_username"],
                                  "sender": row["smtp_sender"], "portal_url": row["portal_url"]},
+                       "channels": {"wecom": bool(row["wecom_notify"]), "feishu": bool(row["feishu_notify"]),
+                                    "decision_url": row["decision_url"]},
                        "updated_at": row["updated_at"], "updated_by": row["updated_by"]})
     return result
 
@@ -192,7 +209,7 @@ def validate(data: Dict) -> Dict:
     if sender and not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", sender):
         errors.append("发件人必须是一个邮件地址")
     portal_url = _text(email.get("portal_url"), "门户地址", 200, errors)
-    if portal_url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?", portal_url):
+    if portal_url and not HTTPS_URL.fullmatch(portal_url):
         errors.append("门户地址必须是以 https:// 开头的地址")
     notify = bool(email.get("notify"))
     if notify and enabled:
@@ -200,9 +217,18 @@ def validate(data: Dict) -> Dict:
             errors.append("启用邮件通知必须填写邮件服务器")
         if not sender:
             errors.append("启用邮件通知必须填写发件人")
+    # 通知渠道：企业微信、飞书经审批连接器转发；处理页地址写进邮件里的处理链接。没有给出这一项时保持关闭。
+    channels = data.get("channels") if isinstance(data.get("channels"), dict) else {}
+    for channel, label in (("wecom", "企业微信通知"), ("feishu", "飞书通知")):
+        if channel in channels and not isinstance(channels[channel], bool):
+            errors.append(f"{label}的开关必须是布尔值")
+    decision_url = _text(channels.get("decision_url"), "处理页地址", 200, errors)
+    if decision_url and not HTTPS_URL.fullmatch(decision_url):
+        errors.append("处理页地址必须是以 https:// 开头的地址")
     clean = {
         "enabled": enabled, "name": name, "remind_after_minutes": remind_after, "remind_repeat_minutes": remind_repeat,
         "levels": levels, "level_names": names,
+        "channels": {"wecom": bool(channels.get("wecom")), "feishu": bool(channels.get("feishu")), "decision_url": decision_url},
         "email": {"notify": notify, "host": host, "port": _integer(email.get("port"), "邮件端口", 1, 65535, errors,
                                                                 default=EMAIL_DEFAULTS["port"]),
                   "security": security, "username": _text(email.get("username"), "邮件账号", 128, errors),
@@ -218,15 +244,19 @@ def save(store, clean: Dict, actor: str, audit=None) -> Dict:
     now = int(time.time())
     statements: List[Tuple] = [(
         "INSERT INTO approval_workflows(id,enabled,name,remind_after_minutes,remind_repeat_minutes,email_notify,"
-        "smtp_host,smtp_port,smtp_security,smtp_username,smtp_sender,portal_url,updated_at,updated_by) "
-        "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,name=excluded.name,"
+        "smtp_host,smtp_port,smtp_security,smtp_username,smtp_sender,portal_url,updated_at,updated_by,"
+        "wecom_notify,feishu_notify,decision_url) "
+        "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,name=excluded.name,"
         "remind_after_minutes=excluded.remind_after_minutes,remind_repeat_minutes=excluded.remind_repeat_minutes,"
         "email_notify=excluded.email_notify,smtp_host=excluded.smtp_host,smtp_port=excluded.smtp_port,"
         "smtp_security=excluded.smtp_security,smtp_username=excluded.smtp_username,smtp_sender=excluded.smtp_sender,"
-        "portal_url=excluded.portal_url,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+        "portal_url=excluded.portal_url,updated_at=excluded.updated_at,updated_by=excluded.updated_by,"
+        "wecom_notify=excluded.wecom_notify,feishu_notify=excluded.feishu_notify,decision_url=excluded.decision_url",
         (int(clean["enabled"]), clean["name"], clean["remind_after_minutes"], clean["remind_repeat_minutes"],
          int(clean["email"]["notify"]), clean["email"]["host"], clean["email"]["port"], clean["email"]["security"],
-         clean["email"]["username"], clean["email"]["sender"], clean["email"]["portal_url"], now, actor)),
+         clean["email"]["username"], clean["email"]["sender"], clean["email"]["portal_url"], now, actor,
+         int(clean.get("channels", {}).get("wecom", False)), int(clean.get("channels", {}).get("feishu", False)),
+         clean.get("channels", {}).get("decision_url", ""))),
         ("DELETE FROM approval_levels WHERE workflow_id=1", ()),
         ("DELETE FROM approval_level_names", ()),          # 级别名称列表随流程整体替换
     ]
@@ -367,15 +397,18 @@ def finish(store, transfer_id: str, state: str, now: int = None) -> None:
 
 def queue(store, transfer_id: str, kind: str, recipients: List[str], *, level: int = 0, seq: int = 0,
           now: int = None) -> int:
-    """把一封通知排进发送队列。dedup_key 保证同一级别、同一种通知、同一个人只排一次；提醒按次数区分。"""
+    """把一封通知排进发送队列。dedup_key 保证同一级别、同一种通知、同一个人只排一次；提醒按次数区分。
+
+    level 记下这条通知对应哪一级：带决定令牌的通知只有在申请仍停在这一级时才能用来批准或驳回。
+    """
     now = int(time.time()) if now is None else now
     count = 0
     for username in recipients:
         user = store.one("SELECT email FROM users WHERE username=?", (username,))
         key = f"{kind}:{transfer_id}:{level}:{seq}:{username}"          # 提醒按第几次区分
         try:
-            store.execute("INSERT INTO approval_notifications(request_id,kind,dedup_key,recipient,email,queued_at,next_attempt_at) "
-                          "VALUES(?,?,?,?,?,?,?)", (transfer_id, kind, key, username, (user or {}).get("email", ""), now, now))
+            store.execute("INSERT INTO approval_notifications(request_id,kind,dedup_key,recipient,email,queued_at,next_attempt_at,level) "
+                          "VALUES(?,?,?,?,?,?,?,?)", (transfer_id, kind, key, username, (user or {}).get("email", ""), now, now, level))
             count += 1
         except Exception:
             # 重复排队（同一级别已通知过）直接忽略；其它错误照常抛出
@@ -434,10 +467,73 @@ def resubmittable(store, transfer_id: str, actor: str) -> Dict:
 
 
 def delivery_problems(store) -> List[Dict]:
-    """最近没送到、也不会再自己变好的邮件（给管理台显示）：还在重试的，和已经停止重试的（超过次数、
-    没有邮箱地址、邮件未启用）。附带申请的文件名，管理员看得出是哪一份申请的通知。"""
+    """最近没送到、也不会再自己变好的通知（给管理台显示）：还在重试的，和已经停止重试的（超过次数、
+    没有可用的通知地址、渠道未启用）。附带申请的文件名与下发用的渠道，管理员看得出是哪一份申请、哪条渠道。"""
     return [dict(row) for row in store.all(
-        "SELECT n.request_id, t.filename, n.kind, n.recipient, n.attempts, n.error, n.queued_at, "
+        "SELECT n.request_id, t.filename, n.kind, n.recipient, n.channel, n.attempts, n.error, n.queued_at, "
         "CASE WHEN n.next_attempt_at>=? THEN 'stopped' ELSE 'retrying' END AS delivery_state "
         "FROM approval_notifications n JOIN outbound_transfers t ON t.id=n.request_id "
         "WHERE n.error<>'' AND n.sent_at=0 ORDER BY n.id DESC LIMIT 50", (NEVER,))]
+
+
+# ---- 通知渠道与 IM 账号绑定 -----------------------------------------------------------------------
+
+def notify_profile(store, username: str) -> Dict:
+    """账号的审批通知资料：企业微信 / 飞书的账号标识、邮箱、偏好的通知方式（空串表示自动）。"""
+    row = store.one("SELECT email, wecom_userid, feishu_userid, notify_channel FROM users WHERE username=?", (username,))
+    row = dict(row) if row else {}
+    return {"email": row.get("email") or "", "wecom_userid": row.get("wecom_userid") or "",
+            "feishu_userid": row.get("feishu_userid") or "", "notify_channel": row.get("notify_channel") or ""}
+
+
+def validate_notify_profile(store, username: str, changes: Dict) -> Dict:
+    """校验管理员对账号通知资料的修改；返回要写入的字段。不认识的字段一律拒绝。"""
+    if not store.one("SELECT 1 AS ok FROM users WHERE username=?", (username,)):
+        raise WorkflowError(["账号不存在"])
+    allowed = {"wecom_userid", "feishu_userid", "notify_channel"}
+    unknown = sorted(set(changes) - allowed)
+    if unknown:
+        raise WorkflowError([f"不支持的通知设置：{'、'.join(unknown)}"])
+    clean = {}
+    for field in ("wecom_userid", "feishu_userid"):
+        if field in changes:
+            value = str(changes[field] if changes[field] is not None else "").strip()
+            if value and not IM_ADDRESS.fullmatch(value):
+                raise WorkflowError([f"{field} 只能包含字母、数字和 _ @ . -，最长 128 个字符"])
+            clean[field] = value
+    if "notify_channel" in changes:
+        channel = str(changes["notify_channel"] if changes["notify_channel"] is not None else "").strip()
+        if channel and channel not in CHANNELS:
+            raise WorkflowError([f"通知方式必须是 {'、'.join(CHANNELS)} 之一，留空表示自动"])
+        clean["notify_channel"] = channel
+    return clean
+
+
+def create_binding(store, username: str, channel: str, now: int = None) -> Dict:
+    """为一个账号生成 IM 账号绑定码；同一账号同一渠道的旧码随之作废。"""
+    if channel not in ("wecom", "feishu"):
+        raise WorkflowError([f"{channel} 不支持账号绑定"])
+    now = int(time.time()) if now is None else now
+    code = "".join(secrets.choice(BINDING_ALPHABET) for _ in range(8))
+    store.transaction((("DELETE FROM approval_im_bindings WHERE username=? AND channel=? AND used_at=0", (username, channel)),
+                       ("INSERT INTO approval_im_bindings(code,username,channel,created_at,expires_at) VALUES(?,?,?,?,?)",
+                        (code, username, channel, now, now + BINDING_TTL_SECONDS))))
+    return {"code": code, "channel": channel, "expires_at": now + BINDING_TTL_SECONDS}
+
+
+def use_binding(store, code: str, channel: str, event_id: str, now: int = None) -> Optional[str]:
+    """消费一个绑定码，返回它属于的账号。码不存在、渠道不符、被别的事件用过或已过期都返回 None，不区分原因。
+
+    连接器重试同一个事件（event_id 相同）时返回同样的结果，所以回传丢失后的重试不会把一次成功的绑定变成失败。
+    """
+    now = int(time.time()) if now is None else now
+    row = store.one("SELECT username, channel, expires_at, used_at, event_id FROM approval_im_bindings WHERE code=?", (code,))
+    if not row or row["channel"] != channel:
+        return None
+    if row["used_at"]:
+        return row["username"] if row["event_id"] == event_id else None
+    if row["expires_at"] < now:
+        return None
+    claimed = store.execute("UPDATE approval_im_bindings SET used_at=?, event_id=? WHERE code=? AND used_at=0",
+                            (now, event_id, code))
+    return row["username"] if claimed else None

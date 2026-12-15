@@ -19,6 +19,18 @@ def relay_signature(key: str, timestamp: str, nonce: str, body: bytes) -> str:
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
 
 
+def relay_post(settings, body: bytes, headers: dict) -> bytes:
+    """经 mTLS 把一段字节 POST 到审批中继 / 连接器：校验服务端证书、出示客户端证书，不使用环境里的代理设置。"""
+    context = ssl.create_default_context(cafile=settings.approval_relay_ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(settings.approval_relay_client_cert, settings.approval_relay_client_key)
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+    request = Request(settings.approval_relay_url, data=body, headers=headers, method="POST")
+    with opener.open(request, timeout=settings.approval_relay_timeout_seconds) as response:
+        if response.status not in {200, 201}: raise RuntimeError("approval relay rejected request")
+        return response.read(64 * 1024 + 1)
+
+
 class ApprovalProvider:
     name = "approval"
 
@@ -69,12 +81,4 @@ class WeComApprovalProvider(ApprovalProvider):
         return approval_id
 
     def _post(self, body: bytes, headers: dict) -> bytes:
-        context = ssl.create_default_context(cafile=self.settings.approval_relay_ca_file)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(self.settings.approval_relay_client_cert,
-                                self.settings.approval_relay_client_key)
-        opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
-        request = Request(self.settings.approval_relay_url, data=body, headers=headers, method="POST")
-        with opener.open(request, timeout=self.settings.approval_relay_timeout_seconds) as response:
-            if response.status not in {200, 201}: raise RuntimeError("approval relay rejected request")
-            return response.read(64 * 1024 + 1)
+        return relay_post(self.settings, body, headers)

@@ -58,7 +58,8 @@ class ApprovalWorkflowTests(unittest.TestCase):
 
     def use_workflow(self, **policy):
         """启用平台内审批流程并把外发策略切到它。policy 以外的关键字（如 email）原样传给流程配置。"""
-        workflow = {key: policy.pop(key) for key in list(policy) if key in ("email", "remind_after_minutes", "remind_repeat_minutes", "levels")}
+        workflow = {key: policy.pop(key) for key in list(policy)
+                    if key in ("email", "channels", "remind_after_minutes", "remind_repeat_minutes", "levels")}
         self.configure(**workflow)
         settings = {"enabled": True, "approval_provider": "workflow", "allowed_classifications": ["GENERAL"],
                     "approval_timeout_hours": 24, "download_ttl_hours": 24}
@@ -123,7 +124,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
                                            reopened.one("SELECT COUNT(*) AS n FROM approval_levels")["n"],
                                            reopened.one("SELECT COUNT(*) AS n FROM approval_level_approvers")["n"]))
         event = self.service.store.one("SELECT details FROM audit_events WHERE action='admin.approval_workflow.update' ORDER BY id DESC LIMIT 1")
-        self.assertEqual({"enabled": True, "levels": 2, "email_notify": False}, json.loads(event["details"]))
+        self.assertEqual({"enabled": True, "levels": 2, "email_notify": False, "wecom_notify": False, "feishu_notify": False}, json.loads(event["details"]))
         # 整体替换：改成一级后，原来的级别与审批人不再残留
         self.configure(levels=[{"name": "只此一级", "approvers": ["approver3"]}], enabled=False)
         saved = approval_workflow.definition(self.service.store)

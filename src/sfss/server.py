@@ -150,6 +150,12 @@ def public_outbound(obj):
     return {key: obj.get(key) for key in keys}
 
 
+# 审批回传的入口：都只经管理面网关到达核心。第一条是旧的企业微信中继协议（wecom 提供者）；带 version=2 的
+# 事件走审批连接器协议（企业微信 / 飞书卡片与处理页上的决定、IM 账号绑定），两条路径共用同一套签名校验。
+APPROVAL_CALLBACK_PATHS = (["v1", "integrations", "wecom", "callback"],
+                           ["v1", "integrations", "approval-connector", "callback"])
+
+
 def outbound_view(service, obj):
     """外发申请的对外视图。平台内审批的申请附带审批进度、完整历史和重新提交的关联（文件路径不外露）。"""
     view = public_outbound(obj)
@@ -552,8 +558,7 @@ def make_handler(service: SFSSService, authenticator):
 
         def enforce_cookie_csrf(self, method, path):
             if (method in {"POST", "PUT", "PATCH", "DELETE"} and
-                    path not in (["v1", "auth", "login"],
-                                 ["v1", "integrations", "wecom", "callback"]) and
+                    path not in (["v1", "auth", "login"], *APPROVAL_CALLBACK_PATHS) and
                     self.session_cookie_token() and
                     self.headers.get("X-SFSS-CSRF") != "1"):
                 raise ServiceError(403, "cookie-authenticated mutation requires CSRF header")
@@ -615,7 +620,7 @@ def make_handler(service: SFSSService, authenticator):
                     (not path and registry.is_management(role)) or
                     path in ([f"{zone_id}"] for zone_id in registry.management_ids) or
                     path == ["v1", "admin"] or path[:2] == ["v1", "admin"] or
-                    path in (["ready"], ["metrics"], ["v1", "integrations", "wecom", "callback"]) or
+                    path in (["ready"], ["metrics"]) or path in APPROVAL_CALLBACK_PATHS or
                     (method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"] and
                      registry.is_management(self.gateway_role()))
                 )
@@ -625,7 +630,7 @@ def make_handler(service: SFSSService, authenticator):
                          and service.settings.zone_registry.is_management(self.gateway_role())) or
                         path in ([f"{zone_id}"] for zone_id in service.settings.zone_registry.management_ids) or
                         path in (["ready"], ["metrics"]) or path[:2] == ["v1", "admin"] or
-                        path == ["v1", "integrations", "wecom", "callback"] or
+                        path in APPROVAL_CALLBACK_PATHS or
                         (method == "GET" and len(path) == 3 and path[:2] == ["v1", "outbound"] and
                          service.settings.zone_registry.is_management(self.gateway_role())))
             if is_admin and not ip_in_cidrs(self.client_ip(), service.management_source_cidrs):
@@ -777,6 +782,16 @@ def make_handler(service: SFSSService, authenticator):
                         raise ServiceError(409, "approval callback nonce replay conflict")
             try: event = json.loads(body)
             except Exception as exc: raise ServiceError(400, "invalid approval callback JSON") from exc
+            # 同一条签名通道承接两代协议：带 version=2 的是审批连接器（企业微信 / 飞书卡片、邮件处理页的决定、
+            # IM 账号绑定码），其余沿用旧的企业微信中继协议（wecom 提供者）。
+            if isinstance(event, dict) and event.get("version") == 2:
+                result = service.process_connector_event(event, payload_hash)
+                if "transfer" in result:
+                    transfer = result.pop("transfer")
+                    self.audit("approval-connector", "approval.connector.decision", result["status"], transfer["id"],
+                               {"event_id": event.get("event_id"), "channel": event.get("channel")})
+                    return self.respond(200, {**result, "transfer": outbound_view(service, transfer)})
+                return self.respond(200, result)
             result = service.process_approval_callback(event, payload_hash)
             transfer = result.pop("transfer")
             self.audit("approval-relay", "outbound.approval.callback", result["status"],
@@ -926,7 +941,7 @@ def make_handler(service: SFSSService, authenticator):
 
         def dispatch(self, method):
             path = [unquote(piece) for piece in urlparse(self.path).path.split("/") if piece]
-            if (path == ["v1", "integrations", "wecom", "callback"] or
+            if (path in APPROVAL_CALLBACK_PATHS or
                     (len(path) >= 3 and path[:3] == ["v1", "admin", "outbound"]) or
                     path[:2] == ["v1", "outbound"] or
                     (len(path) == 3 and path[:2] == ["v1", "admin"] and
@@ -1032,7 +1047,7 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond_text(200, self.metrics(), "text/plain; version=0.0.4; charset=utf-8")
             self.enforce_runtime_acceptance(method, path)
             self.enforce_cookie_csrf(method, path)
-            if method == "POST" and path == ["v1", "integrations", "wecom", "callback"]:
+            if method == "POST" and path in APPROVAL_CALLBACK_PATHS:
                 return self.handle_approval_callback()
 
             if method == "POST" and path == ["v1", "auth", "login"]:
@@ -1301,7 +1316,7 @@ def make_handler(service: SFSSService, authenticator):
                     "SELECT state,COUNT(*) AS count FROM outbound_transfers GROUP BY state"
                 )} if outbound_enabled else {}
                 users = service.store.all("""
-                    SELECT u.username,u.global_admin,u.approver,u.principal_type,u.role,u.allowed_zones,u.email,
+                    SELECT u.username,u.global_admin,u.approver,u.principal_type,u.role,u.allowed_zones,u.email,u.wecom_userid,u.feishu_userid,u.notify_channel,
                            (u.enabled AND COALESCE(a.enabled,1)) AS enabled,
                            (a.username IS NOT NULL) AS local_account,
                            (SELECT COUNT(*) FROM objects o WHERE o.uploader=u.username) +
@@ -1713,6 +1728,19 @@ def make_handler(service: SFSSService, authenticator):
                                                  details={"username": username, "changed": ["email"]}))
                     data = {key: value for key, value in data.items() if key != "email"}
                     if not data: return self.respond(200, {"status": "updated"})
+                notify_keys = {key: data[key] for key in ("wecom_userid", "feishu_userid", "notify_channel") if key in data}
+                if notify_keys:
+                    try:
+                        clean = approval_workflow.validate_notify_profile(service.store, username, notify_keys)
+                    except approval_workflow.WorkflowError as exc:
+                        raise ServiceError(400, "; ".join(exc.errors)) from exc
+                    assignments = ", ".join(f"{column}=?" for column in clean)
+                    service.store.transaction_audited(
+                        ((f"UPDATE users SET {assignments} WHERE username=?", (*clean.values(), username)),),
+                        audit=self.audit_payload(actor, "admin.user.update", "success", object_id=username,
+                                                 details={"username": username, "changed": sorted(clean)}))
+                    data = {key: value for key, value in data.items() if key not in notify_keys}
+                    if not data: return self.respond(200, {"status": "updated"})
                 allowed = {"password", "enabled", "global_admin"}
                 if not data or not set(data).issubset(allowed):
                     raise ServiceError(400, "local account update contains unsupported fields")
@@ -1740,6 +1768,21 @@ def make_handler(service: SFSSService, authenticator):
                 return self._handle_admin_roles(method, path)
             if method == "DELETE" and len(path) == 4 and path[:3] == ["v1", "admin", "users"]:
                 return self._handle_user_delete(path[3])
+            if method == "POST" and len(path) == 5 and path[:3] == ["v1", "admin", "users"] and path[4] == "im-binding":
+                # 为一个账号生成 IM 账号绑定码：发给本人后，他用自己的企业微信 / 飞书给审批机器人发“绑定 <码>”即完成绑定。
+                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
+                username = path[3]
+                if not service.store.one("SELECT 1 AS ok FROM users WHERE username=?", (username,)):
+                    raise ServiceError(404, "user not found")
+                channel = str((self.read_json() or {}).get("channel", "")).strip()
+                try:
+                    binding = approval_workflow.create_binding(service.store, username, channel)
+                except approval_workflow.WorkflowError as exc:
+                    raise ServiceError(400, "; ".join(exc.errors)) from exc
+                self.audit(actor, "approval.im.binding_created", "success", object_id=username,
+                           details={"channel": channel, "expires_at": binding["expires_at"]})
+                return self.respond(201, binding)
+
             if method == "PUT" and len(path) == 5 and path[:3] == ["v1", "admin", "users"] and path[4] == "approver":
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 username = path[3]; data = self.read_json()
@@ -2127,15 +2170,25 @@ def make_handler(service: SFSSService, authenticator):
                     self.audit(actor, "admin.approval_workflow.read", "success")
                     return self.respond(200, {"workflow": approval_workflow.definition(service.store),
                                               "delivery_problems": approval_workflow.delivery_problems(service.store),
-                                              "password_file_present": service.smtp_password_present()})
+                                              "password_file_present": service.smtp_password_present(),
+                                              "connector": service.connector_status()})
                 try:
                     clean = approval_workflow.validate(self.read_json())
                     approval_workflow.check_approvers(service.store, clean)
+                    before, after = approval_workflow.definition(service.store)["channels"], clean["channels"]
+                    if ((after["wecom"] and not before["wecom"]) or (after["feishu"] and not before["feishu"]) or
+                            (after["decision_url"] and not before["decision_url"])):
+                        # 新启用即时通讯通知或处理页：连接器链路必须先配好（地址、证书、密钥），否则通知一条也发不出去。
+                        # 已经启用的渠道不挡住其它修改——链路后来配坏时管理员仍要能改流程。
+                        problems = service.connector_status()["errors"]
+                        if problems:
+                            raise ServiceError(400, "审批连接器没有配置好，不能启用即时通讯通知或处理页地址：" + "；".join(problems))
                 except approval_workflow.WorkflowError as exc:
                     raise ServiceError(400, "; ".join(exc.errors)) from exc
                 workflow = approval_workflow.save(service.store, clean, actor, audit=self.audit_payload(
                     actor, "admin.approval_workflow.update", "success",
-                    details={"enabled": clean["enabled"], "levels": len(clean["levels"]), "email_notify": clean["email"]["notify"]}))
+                    details={"enabled": clean["enabled"], "levels": len(clean["levels"]), "email_notify": clean["email"]["notify"],
+                             "wecom_notify": clean["channels"]["wecom"], "feishu_notify": clean["channels"]["feishu"]}))
                 return self.respond(200, {"workflow": workflow})
 
             if method == "GET" and path == ["v1", "admin", "approval-requests"]:

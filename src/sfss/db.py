@@ -345,6 +345,18 @@ class Store:
               created_at INTEGER NOT NULL,
               created_by TEXT NOT NULL DEFAULT 'system'
             );
+            -- 即时通讯账号绑定码（v16）：管理员为某个账号生成一次性绑定码，本人用自己的企业微信 / 飞书向审批
+            -- 连接器的机器人发“绑定 <码>”，连接器把码与来源账号回传，核心据此把 IM 账号记到这个用户上。
+            -- 码只能用一次、十分钟内有效；这样不需要管理员事先知道每个人的 IM 账号标识。
+            CREATE TABLE IF NOT EXISTS approval_im_bindings (
+              code TEXT PRIMARY KEY,
+              username TEXT NOT NULL,
+              channel TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              expires_at INTEGER NOT NULL,
+              used_at INTEGER NOT NULL DEFAULT 0,
+              event_id TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS approval_requests (
               id TEXT PRIMARY KEY REFERENCES outbound_transfers(id) ON DELETE CASCADE,
               snapshot TEXT NOT NULL,
@@ -630,6 +642,23 @@ class Store:
             db.execute("INSERT OR IGNORE INTO approval_level_names(name,created_at,created_by) "
                        "SELECT DISTINCT name,?,'system' FROM approval_levels WHERE workflow_id=1 AND name<>''",
                        (int(time.time()),))
+            # v15 → v16（同一次升级）：审批通知的渠道。账号上记企业微信 / 飞书的账号标识与偏好的通知方式；
+            # 流程上记启用了哪些 IM 渠道与处理页地址；每条通知记下发用的渠道、级别与一次性决定令牌。
+            for table, column, definition in (
+                    ("users", "wecom_userid", "TEXT NOT NULL DEFAULT ''"),
+                    ("users", "feishu_userid", "TEXT NOT NULL DEFAULT ''"),
+                    ("users", "notify_channel", "TEXT NOT NULL DEFAULT ''"),
+                    ("approval_workflows", "wecom_notify", "INTEGER NOT NULL DEFAULT 0"),
+                    ("approval_workflows", "feishu_notify", "INTEGER NOT NULL DEFAULT 0"),
+                    ("approval_workflows", "decision_url", "TEXT NOT NULL DEFAULT ''"),
+                    ("approval_notifications", "channel", "TEXT NOT NULL DEFAULT ''"),
+                    ("approval_notifications", "level", "INTEGER NOT NULL DEFAULT 0"),
+                    ("approval_notifications", "token", "TEXT NOT NULL DEFAULT ''"),
+                    ("approval_im_bindings", "event_id", "TEXT NOT NULL DEFAULT ''")):
+                if not self._column_exists(db, table, column):
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            db.execute("CREATE INDEX IF NOT EXISTS approval_notifications_token_idx ON approval_notifications(token)")
+            db.execute("DELETE FROM approval_im_bindings WHERE expires_at<? AND used_at=0", (int(time.time()) - 86400,))
 
             # v8 → v9：修复 v8 迁移中途被打断导致的默认角色缺失（幂等补齐）
             _now2 = int(time.time())
