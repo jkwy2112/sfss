@@ -431,6 +431,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     'approval-level-add', 'approval-level-name-list', 'approval-level-name-new', 'approval-level-name-add', 'approval-levels',
                     'approval-email-notify', 'approval-smtp-host', 'approval-smtp-port',
                     'approval-smtp-security', 'approval-smtp-username', 'approval-smtp-sender', 'approval-portal-url', 'approval-password-status',
+                    'approval-wecom-notify', 'approval-feishu-notify', 'approval-decision-url', 'approval-connector-status',
                     'approval-flow-status', 'approval-delivery-rows', 'approval-request-rows'])
     assert.ok(flowSection.includes(`id="${id}"`), id);
   for (const id of ['outbound-supersedes', 'outbound-resubmit-note', 'outbound-resubmit-cancel'])
@@ -516,6 +517,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
     approvalDecisions: {approved: '批准', rejected: '拒绝'}, approvalNotices: {pending: '待审批通知', reminder: '超时提醒'},
     approvalDelivery: {retrying: '等待重试', stopped: '已停止重试'},
     smtpSecurity: {starttls: 'STARTTLS（587 等端口）', ssl: 'SSL/TLS（465 等端口）'},
+    notifyChannels: {'': '自动（优先企业微信 → 飞书 → 邮件）', wecom: '企业微信', feishu: '飞书', email: '邮件'},
     scanDetailsCell: () => ctx.cell('扫描'), multipartUpload: async (...args) => { calls.push({multipart: args}); },
     uploadProgress: () => () => {}, loadAdmin: async () => { calls.push({refreshed: 'admin'}); },
     showApprovalEvidence: transfer => evidence.push(['evidence', transfer.id]),
@@ -669,20 +671,25 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   const definition = {enabled: true, name: '外发审批', remind_after_minutes: 60, remind_repeat_minutes: 0,
     levels: [{order: 1, name: '部门主管', approvers: ['alice', 'bob']}, {order: 2, name: '安全负责人', approvers: ['sso-first-login']}],
     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss', sender: 'sfss@example.internal',
-            portal_url: 'https://red.example.internal'}};
-  const problems = [{request_id: 'w-1', filename: 'a.txt', kind: 'reminder', recipient: 'bob', attempts: 3, error: '该账号没有邮箱地址', delivery_state: 'stopped'},
-                    {request_id: 'w-2', filename: 'b.txt', kind: 'pending', recipient: 'alice@example.internal', attempts: 1, error: 'ConnectionRefusedError', delivery_state: 'retrying'}];
+            portal_url: 'https://red.example.internal'},
+    channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'}};
+  const connector = {configured: false, errors: ['approval relay URL must be HTTPS', 'approval relay CA file is unavailable']};
+  const problems = [{request_id: 'w-1', filename: 'a.txt', kind: 'reminder', recipient: 'bob', channel: 'email', attempts: 3, error: '该账号没有邮箱地址', delivery_state: 'stopped'},
+                    {request_id: 'w-2', filename: 'b.txt', kind: 'pending', recipient: 'zs', channel: 'wecom', attempts: 1, error: 'ConnectionRefusedError', delivery_state: 'retrying'}];
   const requests = [
     {id: 'w-1', filename: 'a.txt', uploader: 'alice', created_at: 1700000000, approval_expires_at: 1700864000, request_state: 'pending', current_level: 1,
      approval: {state: 'pending', current_level: 1, level_count: 2, level_name: '部门主管', approvers: ['alice', 'bob'], history: []}},
     {id: 'w-3', filename: 'c.txt', uploader: 'carol', created_at: 1700000000, approval_expires_at: null, request_state: 'rejected',
      approval: {state: 'rejected', level_count: 2, history: [{level_order: 1, username: 'bob', decision: 'rejected', comment: '缺少审批单号', created_at: 5}]}},
     {id: 'w-4', filename: 'd.txt', uploader: 'dan', created_at: 1700000000, approval_expires_at: 1700864000, request_state: 'expired', approval: {state: 'expired', history: []}}];
-  const flow = present => ({workflow: JSON.parse(JSON.stringify(definition)), delivery_problems: present ? [] : problems, password_file_present: present});
-  replies['/v1/admin/approval-workflow'] = {workflow: definition, delivery_problems: problems, password_file_present: false};
+  const flow = present => ({workflow: JSON.parse(JSON.stringify(definition)), delivery_problems: present ? [] : problems, password_file_present: present,
+                            connector: present ? {configured: true, errors: []} : connector});
+  replies['/v1/admin/approval-workflow'] = {workflow: definition, delivery_problems: problems, password_file_present: false, connector};
   replies['/v1/admin/approval-requests'] = {requests};
   await ctx.loadApprovalFlow();
-  assert.deepEqual(['#approval-flow-enabled', '#approval-email-notify'].map(id => get(id).checked), [true, true]);
+  assert.deepEqual(['#approval-flow-enabled', '#approval-email-notify', '#approval-wecom-notify', '#approval-feishu-notify'].map(id => get(id).checked), [true, true, true, false]);
+  assert.equal(get('#approval-decision-url').value, 'https://approve.example.com');
+  assert.match(get('#approval-connector-status').textContent, /尚未配置[\s\S]*approval relay URL must be HTTPS；approval relay CA file is unavailable/);   // 缺什么如实列出
   assert.deepEqual(['#approval-flow-name', '#approval-remind-after', '#approval-remind-repeat', '#approval-smtp-host', '#approval-smtp-port',
                     '#approval-smtp-security', '#approval-smtp-username', '#approval-smtp-sender', '#approval-portal-url'].map(id => get(id).value),
                    ['外发审批', 60, 0, 'smtp.example.internal', 465, 'ssl', 'sfss', 'sfss@example.internal', 'https://red.example.internal']);   // 假 DOM 的输入框不会转成字符串
@@ -699,8 +706,8 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                    [['alice', true, 'alice（alice@example.internal）'], ['bob', true, 'bob · 未设邮箱'], ['carol', false, 'carol · 已停用，未设邮箱']]);
   assert.deepEqual(levels()[1].children[2].children[0].children.slice(0, 2).map(option => [option.value, option.selected]),
                    [['sso-first-login', true], ['alice', false]]);                        // 还没登录过 SSO 的审批人不会被静默丢掉
-  assert.deepEqual(texts(get('#approval-delivery-rows').children[0]), ['a.txt', '超时提醒', 'bob', '已停止重试', '3', '该账号没有邮箱地址']);
-  assert.deepEqual(texts(get('#approval-delivery-rows').children[1]).slice(0, 4), ['b.txt', '待审批通知', 'alice@example.internal', '等待重试']);
+  assert.deepEqual(texts(get('#approval-delivery-rows').children[0]), ['a.txt', '超时提醒', 'bob', '邮件', '已停止重试', '3', '该账号没有邮箱地址']);
+  assert.deepEqual(texts(get('#approval-delivery-rows').children[1]).slice(0, 5), ['b.txt', '待审批通知', 'zs', '企业微信', '等待重试']);   // 渠道名来自 labels
   assert.deepEqual(texts(get('#approval-request-rows').children[0]), ['a.txt', 'alice', '审批中', '第 1/2 级（部门主管） · 待 alice、bob 处理',
     new Date(1700000000 * 1000).toLocaleString(), new Date(1700864000 * 1000).toLocaleString()]);
   assert.deepEqual(texts(get('#approval-request-rows').children[1]).slice(2, 4), ['已驳回', '第 1/2 级 · bob · 拒绝：缺少审批单号']);
@@ -725,6 +732,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     levels: [{name: '部门主管', approvers: ['alice', 'bob']}, {name: '安全负责人', approvers: ['sso-first-login']},
                              {name: '第三级', approvers: ['carol']}],
                     level_names: ['部门主管', '安全负责人', '第三级'],
+                    channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'},
                     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss',
                             sender: 'sfss@example.internal', portal_url: 'https://red.example.internal'}});
   assert.deepEqual([save.disabled, get('#approval-flow-status').textContent.slice(0, 7)], [false, '审批流程已保存']);
@@ -747,7 +755,8 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   replies['/v1/admin/approval-workflow'] = flow(true);
   await ctx.loadApprovalFlow();
   assert.match(get('#approval-password-status').textContent, /^邮件口令文件已就绪/);
-  assert.match(textOf(get('#approval-delivery-rows').children[0]), /没有未送到的邮件/);
+  assert.match(textOf(get('#approval-delivery-rows').children[0]), /没有未送到的通知/);
+  assert.match(get('#approval-connector-status').textContent, /^审批连接器链路已配置/);
 
   // ---- 审批方式的下拉框与说明：选项、名称、顺序、置灰都来自实际生效的策略 ----
   const effective = {approval_providers: {local: '本地审批', wecom: '企业微信', workflow: '审批流程（平台内逐级审批）'},
@@ -769,15 +778,32 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   ctx.renderApprovalProviders(null);                                                     // 外发未部署：不留任何写死的选项
   assert.equal(get('#outbound-provider').children.length, 0);
 
-  // ---- 账号邮箱：经管理接口保存，随后刷新用户列表 ----
-  ctx.window.prompt = () => '  alice@example.internal ';
+  // ---- 账号的审批通知设置：邮箱与通知方式经管理接口保存；IM 账号靠一次性绑定码 ----
   replies['/v1/admin/users/alice'] = {status: 'updated'};
-  await ctx.setUserEmail({username: 'alice'});
-  assert.deepEqual(calls.filter(call => call.path === '/v1/admin/users/alice').pop(), {path: '/v1/admin/users/alice', method: 'PUT', json: {email: 'alice@example.internal'}});
-  ctx.window.prompt = () => null;                                                        // 取消：不发请求
-  const prompts = calls.length;
-  await ctx.setUserEmail({username: 'alice'});
-  assert.equal(calls.length, prompts);
+  replies['/v1/admin/users/alice/im-binding'] = {code: 'ABCD2345', channel: 'wecom', expires_at: 1700000600};
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  ctx.openUserNotifyDialog({username: 'alice', email: '  alice@example.internal ', notify_channel: 'email'});
+  const notifyDialog = () => body.children.filter(child => child.tagName === 'DIALOG').pop();
+  const opened = notifyDialog();
+  assert.equal((await Promise.resolve([textOf(opened.children[0]), opened.open])).join('|'), '审批通知设置 · alice|true');
+  const notifyForm = opened.children[1];
+  const channelSelect = notifyForm.children[3].children[0];
+  assert.deepEqual([notifyForm.children[0].children[0].value.trim(), channelSelect.selectedOptions[0].value, channelSelect.selectedOptions[0].textContent],
+                   ['alice@example.internal', 'email', '邮件']);                                  // 通知方式的选项与名称都来自 labels
+  channelSelect.value = 'email';                                                               // 假 DOM 不会自己算 select.value
+  assert.match(textOf(notifyForm.children[1]), /^企业微信账号：未绑定/);
+  notifyForm.children[1].children[2].onclick();                                                 // 生成企业微信绑定码
+  await settle();
+  assert.deepEqual(calls.filter(call => call.path && call.path.endsWith('/im-binding')).pop(), {path: '/v1/admin/users/alice/im-binding', method: 'POST', json: {channel: 'wecom'}});
+  assert.match(textOf(notifyForm.children[1].children[1]), /绑定码 ABCD2345（.+ 前有效）。请 alice 在企业微信里向审批机器人发送：绑定 ABCD2345/);
+  notifyForm.children[2].children[3].onclick();                                                 // 清除飞书绑定
+  await settle();
+  assert.deepEqual(calls.filter(call => call.json && call.json.feishu_userid === '').pop(), {path: '/v1/admin/users/alice', method: 'PUT', json: {feishu_userid: ''}});
+  assert.match(textOf(notifyForm.children[2]), /^飞书账号：未绑定/);
+  await notifyForm.listeners.submit({preventDefault() {}, target: notifyForm, submitter: null});
+  assert.deepEqual(calls.filter(call => call.path === '/v1/admin/users/alice' && call.method === 'PUT').pop(), {path: '/v1/admin/users/alice', method: 'PUT', json: {email: 'alice@example.internal', notify_channel: 'email'}});
+  assert.equal(toasts.pop(), '通知设置已保存');
+  assert.equal(calls.some(call => call.refreshed === 'admin'), true);                            // 保存后刷新用户列表
   console.log('Approval UI: to-do list, decision dialog, history, resubmission, workflow configuration and provider options come from backend APIs OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 

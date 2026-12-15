@@ -546,6 +546,15 @@ dialog::backdrop { background: var(--xt-backdrop) }
 .level-name-chip { display: inline-flex; align-items: center; gap: 6px; padding-left: 10px; font-size: 13px;
   border: 1px solid var(--xt-border); border-radius: var(--xt-radius-tag); background: var(--xt-surface); color: var(--xt-text) }
 .level-name-chip .small-action { margin: 4px; min-height: 32px; padding: 4px 8px }
+/* 账号的审批通知设置（对话框）：邮箱、IM 绑定码、通知方式 */
+.notify-form { display: grid; gap: 12px; margin: 12px 0 }
+.notify-form label { display: grid; gap: 6px; font-size: 13px; font-weight: 700 }
+.notify-form input, .notify-form select { border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard);
+  padding: 8px 10px; font-size: 13px; background: var(--xt-surface); color: var(--xt-text); min-height: var(--xt-touch) }
+.notify-form input:focus, .notify-form select:focus { outline: none; border-color: var(--xt-accent-strong) }
+.binding-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; font-size: 13px;
+  border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard) }
+.binding-row .binding-code { flex-basis: 100%; overflow-wrap: anywhere }
 .decision-comment { display: block; font-size: 13px; font-weight: 700; margin: 14px 0 16px }
 .decision-comment textarea { display: block; width: 100%; margin-top: 6px; border: 1px solid var(--xt-border);
   border-radius: var(--xt-radius-standard); padding: 10px 12px; font: inherit; font-size: 14px; font-weight: 400;

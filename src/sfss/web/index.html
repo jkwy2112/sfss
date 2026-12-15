@@ -456,6 +456,14 @@
             </div>
             <p class="table-note">各级别从这里选名称，不用手写。名称可以先定义、留到以后用；同一个名称在一份流程里只用一次。增减名称不影响进行中的申请（它们用的是发起时的流程）。</p>
             <div id="approval-levels" class="approval-levels"></div>
+            <div class="table-heading"><h3>通知渠道</h3></div>
+            <!-- 企业微信与飞书经审批连接器投递（连接器只出网、不监听公网端口）；处理页地址写进邮件里的处理链接。 -->
+            <div class="config-fields">
+              <label class="check-label"><input id="approval-wecom-notify" type="checkbox"> 经企业微信通知（需要审批连接器）</label>
+              <label class="check-label"><input id="approval-feishu-notify" type="checkbox"> 经飞书通知（需要审批连接器）</label>
+              <label>处理页地址（邮件里的处理链接指向它，审批人不必进门户）<input id="approval-decision-url" maxlength="200" placeholder="https://approve.example.com" autocomplete="off"></label>
+            </div>
+            <p class="table-note" id="approval-connector-status"></p>
             <div class="table-heading"><h3>邮件通知</h3></div>
             <div class="config-fields">
               <label class="check-label"><input id="approval-email-notify" type="checkbox"> 向审批人和申请人发送邮件</label>
@@ -469,8 +477,8 @@
             <p class="table-note" id="approval-password-status"></p>
           </form>
           <p id="approval-flow-status" class="table-note" role="status" aria-live="polite"></p>
-          <div class="table-card card"><div class="table-heading"><h3>未送到的邮件</h3><span>发送失败或没有邮箱地址的通知</span></div>
-            <div class="table-wrap"><table><thead><tr><th>文件</th><th>通知</th><th>收件人</th><th>投递状态</th><th>尝试次数</th><th>原因</th></tr></thead><tbody id="approval-delivery-rows"></tbody></table></div></div>
+          <div class="table-card card"><div class="table-heading"><h3>未送到的通知</h3><span>发送失败、没有可用地址或渠道没有配置的通知</span></div>
+            <div class="table-wrap"><table><thead><tr><th>文件</th><th>通知</th><th>收件人</th><th>渠道</th><th>投递状态</th><th>尝试次数</th><th>原因</th></tr></thead><tbody id="approval-delivery-rows"></tbody></table></div></div>
           <div class="table-card card"><div class="table-heading"><h3>审批申请</h3><span>最近 200 条，含审批进度与处理结果</span></div>
             <div class="table-wrap"><table><thead><tr><th>文件</th><th>申请人</th><th>审批状态</th><th>当前级别 / 处理结果</th><th>提交时间</th><th>审批时限</th></tr></thead><tbody id="approval-request-rows"></tbody></table></div></div>
         </section>

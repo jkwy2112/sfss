@@ -17,7 +17,7 @@ let statusNames = {}, outboundStatusNames = {}, actionNames = {};
 let zoneNames = {}, capabilityNames = {}, kindNames = {}, zoneSourceNames = {}, zoneHealthNames = {};
 let pageNames = {}, modeNames = {}, directionNames = {}, scannerNames = {}, scannerDetailNames = {};
 let auditOutcomes = {}, auditPlaces = {}, objectStateOrder = [], outboundStateOrder = [];
-let approvalStates = {}, approvalDecisions = {}, approvalNotices = {}, approvalDelivery = {}, smtpSecurity = {};
+let approvalStates = {}, approvalDecisions = {}, approvalNotices = {}, approvalDelivery = {}, smtpSecurity = {}, notifyChannels = {};
 let approvalUsersCache = [];   // 审批流程页的审批人候选：用户管理列表里的普通账号（loadAdmin 填充）
 let approvalLevelNames = [];   // 审批流程页可自定义的级别名称：各级别从这里选，不再手写（loadApprovalFlow 填充）
 
@@ -40,7 +40,8 @@ function applyLabels(labels){
     directions:directionNames, scanners:scannerNames, scanner_details:scannerDetailNames, pages:pageNames,
     audit_outcomes:auditOutcomes, audit_places:auditPlaces, object_state_order:objectStateOrder,
     outbound_state_order:outboundStateOrder, approval_states:approvalStates, approval_decisions:approvalDecisions,
-    approval_notices:approvalNotices, approval_delivery:approvalDelivery, smtp_security:smtpSecurity} = labels);
+    approval_notices:approvalNotices, approval_delivery:approvalDelivery, smtp_security:smtpSecurity,
+    notify_channels:notifyChannels} = labels);
 }
 function applyVirusScanning(me){
   // 病毒扫描（ClamAV）是否在扫描链里由后端按实际生效的扫描器回答（/v1/me 的 virus_scanning）。
@@ -633,7 +634,7 @@ data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
     }));
     // SSO 部署：口令只能在主机上用命令设置；持有本地口令的本机应急管理员不能在网页上停用或删除
     const emergency=state.authBackend==="oidc"&&(user.local_account===1||user.local_account===true);
-    actions.append(actionButton("邮箱",()=>setUserEmail(user)));
+    actions.append(actionButton("通知",()=>openUserNotifyDialog(user)));
     if(state.authBackend!=="oidc") actions.append(actionButton("重置密码",()=>resetUserPassword(user.username)));
     if(user.username!==state.user&&!emergency){
       actions.append(actionButton(user.enabled?"停用":"启用",()=>updateUser(user.username,{enabled:!user.enabled}),user.enabled));
@@ -1746,10 +1747,11 @@ function renderApprovalLevels(levels){
 function renderApprovalDeliveryProblems(problems){
   const rows = $("#approval-delivery-rows"); if(!rows) return;
   rows.replaceChildren();
-  if(!problems.length){ rows.append(emptyRow(6, "没有未送到的邮件。")); return; }
+  if(!problems.length){ rows.append(emptyRow(7, "没有未送到的通知。")); return; }
   problems.forEach(problem=>{
     const tr = document.createElement("tr");
     tr.append(cell(problem.filename || "—"), cell(approvalNotices[problem.kind] || problem.kind), cell(problem.recipient),
+              cell(problem.channel ? (notifyChannels[problem.channel] || problem.channel) : "—"),
               cell(approvalDelivery[problem.delivery_state] || problem.delivery_state || "—"),
               cell(String(problem.attempts)), cell(problem.error || "—"));
     rows.append(tr);
@@ -1798,6 +1800,14 @@ async function loadApprovalFlow(){
   $("#approval-smtp-username").value = email.username || "";
   $("#approval-smtp-sender").value = email.sender || "";
   $("#approval-portal-url").value = email.portal_url || "";
+  // 通知渠道：企业微信、飞书（经审批连接器）与处理页地址。连接器链路配没配齐由后端如实报告。
+  const channels = workflow.channels || {}, connector = data.connector || {};
+  $("#approval-wecom-notify").checked = Boolean(channels.wecom);
+  $("#approval-feishu-notify").checked = Boolean(channels.feishu);
+  $("#approval-decision-url").value = channels.decision_url || "";
+  $("#approval-connector-status").textContent = connector.configured
+    ? "审批连接器链路已配置（地址、证书与两把密钥齐全）。审批人的企业微信 / 飞书账号在「用户管理」的“通知”里绑定。"
+    : `审批连接器链路尚未配置，不能启用即时通讯通知或处理页：${(connector.errors || []).join("；") || "原因未知"}`;
   // 口令文件在不在由后端如实报告；这里只说明该做什么，不替它下结论。
   $("#approval-password-status").textContent = data.password_file_present
     ? "邮件口令文件已就绪。口令只在服务器的私有文件里，不进数据库。"
@@ -1810,14 +1820,57 @@ async function loadApprovalFlow(){
   renderApprovalDeliveryProblems(data.delivery_problems || []);
   await loadApprovalRequests();
 }
-async function setUserEmail(user){
-  const email = window.prompt(`设置 ${user.username} 的邮箱（用于审批等通知；留空清除）`, user.email || "");
-  if(email === null) return;
-  try{
-    await api(`/v1/admin/users/${encodeURIComponent(user.username)}`, {method:"PUT", json:{email:email.trim()}});
-    toast("邮箱已保存");
-    await loadAdmin();
-  }catch(err){ toast(err.message); }
+/* 账号的审批通知设置：邮箱、企业微信 / 飞书账号、偏好的通知方式。
+   IM 账号靠一次性绑定码对上人：管理员在这里生成绑定码发给本人，本人在自己的企业微信 / 飞书里向审批机器人发
+   “绑定 <码>”，连接器回传后核心把账号记到这个用户上——管理员不必事先知道每个人的账号标识。
+   数据来自用户列表（/v1/admin/overview 的 users），保存经 PUT /v1/admin/users/<name>，绑定码经 POST …/im-binding。 */
+function openUserNotifyDialog(user){
+  document.querySelectorAll("dialog.report-dialog").forEach(existing=>existing.remove());
+  const dialog=document.createElement("dialog");dialog.className="report-dialog";
+  const heading=document.createElement("h3");heading.textContent=`审批通知设置 · ${user.username}`;
+  const form=document.createElement("form");form.className="notify-form";
+  const field=(labelText,input)=>{const label=document.createElement("label");label.textContent=labelText;label.append(input);return label;};
+  const email=document.createElement("input");email.type="email";email.maxLength=254;email.value=user.email||"";email.placeholder="name@example.internal";
+  const channel=document.createElement("select");
+  Object.entries(notifyChannels).forEach(([value,text])=>{
+    const option=document.createElement("option");option.value=value;option.textContent=text;option.selected=(user.notify_channel||"")===value;channel.append(option);
+  });
+  const bindingRow=(name,userField,labelText)=>{
+    const box=document.createElement("div");box.className="binding-row";
+    const status=document.createElement("span");status.textContent=`${labelText}账号：${user[userField]?`已绑定 ${user[userField]}`:"未绑定"}`;
+    const code=document.createElement("code");code.className="binding-code";
+    const generate=actionButton("生成绑定码",async()=>{
+      try{
+        const binding=await api(`/v1/admin/users/${encodeURIComponent(user.username)}/im-binding`,{method:"POST",json:{channel:name}});
+        code.textContent=`绑定码 ${binding.code}（${clockText(binding.expires_at)} 前有效）。请 ${user.username} 在${labelText}里向审批机器人发送：绑定 ${binding.code}`;
+        toast(`绑定码已生成：${binding.code}`);
+      }catch(err){ toast(err.message); }
+    });
+    const clear=actionButton("清除绑定",async()=>{
+      try{
+        await api(`/v1/admin/users/${encodeURIComponent(user.username)}`,{method:"PUT",json:{[userField]:""}});
+        user[userField]="";status.textContent=`${labelText}账号：未绑定`;toast("已清除绑定");
+      }catch(err){ toast(err.message); }
+    });
+    box.append(status,code,generate,clear);
+    return box;
+  };
+  form.append(field("邮箱（邮件通知；飞书没绑定时按邮箱定位）",email),bindingRow("wecom","wecom_userid","企业微信"),
+              bindingRow("feishu","feishu_userid","飞书"),field("审批通知方式",channel));
+  const actions=document.createElement("div");actions.className="report-actions";
+  const cancel=document.createElement("button");cancel.type="button";cancel.className="secondary";cancel.textContent="取消";cancel.onclick=()=>dialog.close();
+  const save=document.createElement("button");save.type="submit";save.className="primary";save.textContent="保存";
+  actions.append(cancel,save);
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();save.disabled=true;
+    try{
+      await api(`/v1/admin/users/${encodeURIComponent(user.username)}`,{method:"PUT",json:{email:email.value.trim(),notify_channel:channel.value}});
+      toast("通知设置已保存");dialog.close();await loadAdmin();
+    }catch(err){ toast(err.message);save.disabled=false; }
+  });
+  dialog.append(heading,form,actions);
+  dialog.addEventListener("close",()=>dialog.remove());
+  document.body.append(dialog);dialog.showModal();
 }
 /* 审批方式的下拉框与说明：选项、名称、顺序都来自 /v1/admin/effective-policy，页面里不写死。 */
 function renderApprovalProviders(policy){
@@ -1867,6 +1920,8 @@ $("#approval-flow-form")?.addEventListener("submit", async event=>{
     remind_after_minutes: Number(field("#approval-remind-after").value || 0),
     remind_repeat_minutes: Number(field("#approval-remind-repeat").value || 0),
     levels, level_names: approvalLevelNames.slice(),
+    channels: {wecom: field("#approval-wecom-notify").checked, feishu: field("#approval-feishu-notify").checked,
+               decision_url: field("#approval-decision-url").value.trim()},
     email: {notify: field("#approval-email-notify").checked, host: field("#approval-smtp-host").value,
             port: Number(field("#approval-smtp-port").value || 587), security: field("#approval-smtp-security").value,
             username: field("#approval-smtp-username").value, sender: field("#approval-smtp-sender").value,
