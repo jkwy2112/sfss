@@ -906,6 +906,40 @@ class ProductionDeploymentTests(unittest.TestCase):
             self.assertIn("config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro", block, role)
         self.assertNotIn("gateway-entrypoint", compose[:compose.index("\n  green:\n")])   # 蓝区入口不带心跳
 
+    def test_compose_file_keeps_interpolation_out_of_bare_flow_scalars(self):
+        """compose.yaml 是静态文件，变量只能写在块上下文的裸标量或引号里。YAML 的行内序列 [ ... ] 里裸标量不能含 {，
+        `aliases: [${VAR:-x}]` 会让 docker compose 解析失败。单元测试用假数据比对挂载，不用真解析器读这个文件，
+        所以这个错误直到 Docker 冒烟的 initialize 才暴露：这里用一条不依赖第三方的静态检查守住，装了 PyYAML 时再真解析一遍。"""
+        compose = (ROOT / "deploy/docker-production-inbound/compose.yaml").read_text(encoding="utf-8")
+        for number, line in enumerate(compose.splitlines(), 1):
+            for flow in re.findall(r"\[([^\[\]]*)\]", line):
+                bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', flow)          # 去掉双引号字符串，剩下的是裸标量
+                self.assertNotIn("${", bare, f"compose.yaml line {number}: quote the interpolated value inside [ ... ]")
+        try:
+            import yaml                                                   # 可选：装了 PyYAML 就真的解析一遍
+        except ImportError:
+            return
+        loaded = yaml.safe_load(compose)
+        self.assertEqual(["${BLUE_COMMON_NAME:-blue-in-sfss.internal}"], loaded["services"]["blue"]["networks"]["gateway"]["aliases"])
+
+    def test_compose_variables_default_to_the_inbound_profile(self):
+        """compose.yaml 里每个 ${变量:-缺省值} 的缺省值必须就是入站 profile 的值（已有的入站部署不设这些变量），
+        出站部署由 compose.env 覆盖。这个文件曾被写错两处，单元测试都用假数据比对挂载、不用真解析器，所以都没拦住，
+        直到 Docker 冒烟才暴露：行内序列里的变量没加引号（YAML 解析失败）、套接字目录的缺省值写成了数据目录
+        （入站部署里数据目录会被套接字目录盖住）。这里逐条钉死。"""
+        profile = DEPLOY.direction_profile("inbound")
+        compose = (ROOT / "deploy/docker-production-inbound/compose.yaml").read_text(encoding="utf-8")
+        # 变量名 → 它在 compose.yaml 里的值（入站 profile）、出现的次数
+        for variable, value, count in (("CONTAINER_DATA_DIR", profile["data_dir"], 1), ("CONTAINER_RUN_DIR", profile["run_dir"], 3),
+                                       ("CONTAINER_SECRETS_DIR", profile["secrets_dir"], 4),
+                                       ("BLUE_COMMON_NAME", profile["blue_common_name"], 1),
+                                       ("PROXY_INC_PREFIX", profile["proxy_prefix"], 6)):
+            self.assertEqual(count, compose.count("${" + variable + ":-"), variable)               # 每次出现都带缺省值
+            self.assertEqual(count, compose.count("${%s:-%s}" % (variable, value)), variable)     # 缺省值就是入站的值
+            self.assertEqual(0, compose.count("${%s}" % variable), variable)                      # 不带缺省值：入站部署会缺这个变量
+        self.assertEqual(1, compose.count('${CONTAINER_RUN_DIR:-%s}/core.sock' % profile["run_dir"]))
+        self.assertEqual(1, compose.count('"${BLUE_COMMON_NAME:-%s}"' % profile["blue_common_name"]))     # 行内序列里必须加引号
+
     def reviewed_compose(self, deployment, lock):
         """一份恰好符合评审基线的 compose config 输出。"""
         state, secrets, config = deployment.state, deployment.secrets, deployment.config

@@ -33,7 +33,7 @@ services:
         bind: {create_host_path: false}
       - type: bind
         source: ${HOST_STATE_DIR}/socket
-        target: ${CONTAINER_RUN_DIR:-/srv/sfss-inbound}
+        target: ${CONTAINER_RUN_DIR:-/run/sfss-inbound}
         bind: {create_host_path: false}
       - type: bind
         source: ${HOST_SECRETS_DIR}
@@ -78,12 +78,12 @@ services:
       - ${HOST_STATE_DIR}/tls/blue:/etc/sfss/tls:ro
       - type: bind
         source: ${HOST_STATE_DIR}/socket
-        target: ${CONTAINER_RUN_DIR:-/srv/sfss-inbound}
+        target: ${CONTAINER_RUN_DIR:-/run/sfss-inbound}
         read_only: true
         bind: {create_host_path: false}
     networks:
       gateway:
-        aliases: [${BLUE_COMMON_NAME:-blue-in-sfss.internal}]
+        aliases: ["${BLUE_COMMON_NAME:-blue-in-sfss.internal}"]      # 行内序列里的裸标量不能含 {：变量必须加引号
         ipv4_address: ${BLUE_ADDRESS:-172.29.10.10}
     depends_on:
       core: {condition: service_healthy}
