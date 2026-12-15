@@ -1312,6 +1312,120 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertEqual(archive.read_bytes(), b"irrelevant archive")
 
 
+SMOKE = ROOT / "deploy/docker-production-inbound/smoke-test"
+SMOKE_DIRECTION = importlib.util.module_from_spec(
+    importlib.util.spec_from_file_location("smoke_direction", SMOKE / "direction.py"))
+SMOKE_DIRECTION.__loader__.exec_module(SMOKE_DIRECTION)
+
+
+class SmokeDirectionTests(unittest.TestCase):
+    """冒烟按部署方向运行（``smoke.sh --direction``）。direction.py 是各阶段取方向相关命名的唯一来源：它说的必须与
+    部署包的 ``direction_profile``、网关模板一致（改了部署包这里先失败），各阶段脚本里不得再出现写死的某一方向的命名。"""
+
+    @staticmethod
+    def smoke_module(name):
+        """加载一个冒烟脚本（它们互相以顶层模块 import，所以目录要在 sys.path 上）。"""
+        sys.path.insert(0, str(SMOKE))
+        try:
+            spec = importlib.util.spec_from_file_location("smoke_" + name, SMOKE / (name + ".py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        finally:
+            sys.path.remove(str(SMOKE))
+            sys.modules.pop("direction", None)
+
+    def test_the_smoke_profile_names_what_the_kit_renders_for_either_direction(self):
+        for mode, short, upload, download in (("inbound", "in", "green", "red"), ("outbound", "out", "red", "green")):
+            with self.subTest(mode=mode):
+                smoke, kit = SMOKE_DIRECTION.profile(mode), DEPLOY.direction_profile(mode)
+                self.assertEqual((kit["data_dir"], kit["blue_common_name"], kit["image_prefix"], short),
+                                 (smoke["data_dir"], smoke["blue_common_name"], smoke["image_prefix"], smoke["short"]))
+                self.assertEqual((upload, download, mode + "_upload_cidrs", mode + "_upload", mode + "_download"),
+                                 (smoke["upload_zone"], smoke["download_zone"], smoke["upload_key"],
+                                  smoke["upload_permission"], smoke["download_permission"]))
+                self.assertIn("server_name " + smoke["blue_common_name"] + ";",
+                              (ROOT / f"deploy/nginx/blue-core-{mode}.conf").read_text())
+                for zone in SMOKE_DIRECTION.ZONES:
+                    gateway = (ROOT / f"deploy/nginx/{zone}-{mode}.conf").read_text()
+                    self.assertEqual(1, gateway.count("server_name " + smoke["portal_hosts"][zone] + ";"))
+                    self.assertIn(f"include /etc/nginx/sfss-{short}-{zone}-proxy.inc;", gateway)
+                    self.assertIn("proxy_ssl_name " + smoke["blue_common_name"] + ";",
+                                  (ROOT / f"deploy/nginx/sfss-{short}-{zone}-proxy.inc").read_text())
+
+    def test_the_direction_is_read_from_the_variable_or_the_fixture(self):
+        variable = SMOKE_DIRECTION.VARIABLE
+        with patch.dict(os.environ, {variable: " Outbound "}):
+            self.assertEqual("outbound", SMOKE_DIRECTION.profile()["mode"])
+            self.assertEqual("inbound", SMOKE_DIRECTION.profile("inbound")["mode"])
+        with patch.dict(os.environ):
+            os.environ.pop(variable, None)
+            self.assertEqual("inbound", SMOKE_DIRECTION.profile()["mode"])
+        with self.assertRaisesRegex(ValueError, "inbound or outbound"):
+            SMOKE_DIRECTION.profile("sideways")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "qa.json").write_text(json.dumps({"direction": "outbound"}))
+            with patch.dict(os.environ, {variable: "outbound"}):
+                smoke = SMOKE_DIRECTION.fixture(root)
+                self.assertEqual(("outbound", "red", "green"), (smoke["mode"], smoke["upload_zone"], smoke["download_zone"]))
+            with patch.dict(os.environ, {variable: "inbound"}):
+                with self.assertRaisesRegex(ValueError, "built for 'outbound'.*says 'inbound'"):
+                    SMOKE_DIRECTION.fixture(root)
+
+    def test_prepare_issues_the_fixture_pki_under_the_directions_names(self):
+        """夹具的 PKI 按方向起名：蓝区内部证书的 CN 必须就是部署包在该方向下核对的主机名，门户与身份源的证书按各自的
+        主机名（真正的 OpenSSL，不需要 Docker）。"""
+        prepare = self.smoke_module("prepare")
+        for mode in ("inbound", "outbound"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                smoke = SMOKE_DIRECTION.profile(mode)
+                prepare.prepare(root, smoke)
+
+                def issued(path):
+                    return subprocess.run(["openssl", "x509", "-in", str(root / "tls" / path), "-noout", "-subject",
+                                           "-ext", "subjectAltName", "-nameopt", "RFC2253"],
+                                          check=True, capture_output=True, text=True).stdout
+                blue = issued("blue/server.pem")
+                self.assertIn("subject=CN=" + smoke["blue_common_name"], blue)
+                self.assertIn("DNS:" + smoke["blue_common_name"], blue)
+                self.assertIn("subject=CN=" + smoke["keycloak_host"], issued("fixture-keycloak/server.pem"))
+                self.assertIn("subject=CN=" + SMOKE_DIRECTION.LANDING_HOST, issued("landing/server.pem"))
+                for zone, hostname in smoke["portal_hosts"].items():
+                    self.assertIn("subject=CN=" + hostname, issued(zone + "/server.pem"))
+                    self.assertIn("subject=CN=sfss-" + zone + "-gateway", issued(zone + "/client.pem"))
+                # Every role directory the kit's prepare() reads (TLS_FILES, plus the landing entry the fixture enables)
+                # and the fixture's own two: the tree is the same for either direction.
+                self.assertEqual(sorted([*DEPLOY.TLS_FILES, "landing", "clients", "fixture-keycloak"]),
+                                 sorted(path.name for path in (root / "tls").iterdir()))
+
+    def test_stage_scripts_take_every_direction_specific_name_from_the_profile(self):
+        forbidden = ("-in.sfss", "-out.sfss", "blue-in", "blue-out", "sfss-inbound", "sfss-outbound", "inbound_upload",
+                     "outbound_upload", "inbound_download", "outbound_download")
+        stages = {"harness.py", "flow.py", "gateway_health.py", "operations.py", "access_policy.py", "approval_workflow.py",
+                  "scanner_policy.py", "release_upgrade.py"}
+        self.assertTrue(stages <= {path.name for path in SMOKE.glob("*.py")})
+        for path in sorted(SMOKE.glob("*.py")):
+            text = path.read_text()
+            if path.name != "direction.py":
+                for token in forbidden:
+                    self.assertNotIn(token, text, f"{path.name} hard-codes {token}: take it from direction.py")
+            if path.name in stages - {"harness.py", "prepare.py"}:
+                self.assertRegex(text, r"fixture\((self\.)?root\)", f"{path.name} does not take the direction from the fixture")
+        self.assertIn("prepare(root, direction)", (SMOKE / "prepare.py").read_text())
+        harness = (SMOKE / "harness.py").read_text()
+        self.assertIn('"--direction", choices=MODES, default="inbound"', harness)
+        self.assertIn('values["SFSS_DEPLOYMENT_MODE"] = direction["mode"]', harness)     # the kit renders by this line
+        self.assertIn('"direction":direction["mode"]', harness)                          # the stages read it from qa.json
+
+    def test_the_release_upgrade_stage_runs_last(self):
+        """阶段顺序固定，原地升级排在最后：它换掉运行中的核心，之后的操作都得用新发布包自己的工具目录。"""
+        order = re.findall(r'run\(\[sys\.executable, package / "smoke-test/([a-z_]+\.py)"', (SMOKE / "harness.py").read_text())
+        self.assertEqual(["flow.py", "gateway_health.py", "operations.py", "access_policy.py", "approval_workflow.py",
+                          "scanner_policy.py", "release_upgrade.py"], order)
+
+
 if __name__ == "__main__":
     unittest.main()
 
