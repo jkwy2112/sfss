@@ -590,6 +590,7 @@ cd /opt/sfss-release/sfss/deploy/docker-production-inbound
 **验证状态**：这条路径的单元测试覆盖了按方向渲染的全部产物（核心配置、网关与代理片段、compose 变量、连接器材料的准备与校验），
 出站的网关模板与入站对齐了心跳、Host 透传、病毒库离线上传与“停止扫描”。Docker 冒烟（`smoke.sh`）可以按方向运行：
 `./smoke.sh --direction outbound` 用同一组阶段跑出站部署（红区上传 → 平台内审批 → 绿区下载，以及按方向的策略、
-原地升级），随方向变化的命名只在 `smoke-test/direction.py` 一处。**出站冒烟写成之后还没有在真实 Docker 上跑过**：
-第一次出站部署前先把它跑通（本机缺镜像时用 `--python-image` / `--nginx-image` / `--clamav-image` 指定已有的同款镜像），
-再按 `docs/DOCKER_INBOUND_ACCEPTANCE.md` 的验收项人工走一遍门户上的操作。
+原地升级），随方向变化的命名只在 `smoke-test/direction.py` 一处。出站冒烟 2026-12-15 在真实 Docker 上跑通
+（123 项，约 11 分钟；本机缺镜像时用 `--python-image` / `--nginx-image` / `--clamav-image` 指定已有的同款镜像）。
+冒烟不覆盖对象存储、目标企业自己的身份服务和真实的企业微信 / 飞书：第一次出站部署之后，仍要按
+`docs/DOCKER_INBOUND_ACCEPTANCE.md` 的验收项把门户上的操作人工走一遍。
