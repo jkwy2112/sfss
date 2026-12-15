@@ -29,15 +29,15 @@ services:
     volumes:
       - type: bind
         source: ${HOST_STATE_DIR}/data
-        target: /srv/sfss-inbound
+        target: ${CONTAINER_DATA_DIR:-/srv/sfss-inbound}
         bind: {create_host_path: false}
       - type: bind
         source: ${HOST_STATE_DIR}/socket
-        target: /run/sfss-inbound
+        target: ${CONTAINER_RUN_DIR:-/srv/sfss-inbound}
         bind: {create_host_path: false}
       - type: bind
         source: ${HOST_SECRETS_DIR}
-        target: /run/credentials/sfss-inbound
+        target: ${CONTAINER_SECRETS_DIR:-/run/credentials/sfss-inbound}
         read_only: true
         bind: {create_host_path: false}
       - type: bind
@@ -67,7 +67,7 @@ services:
       clamav: {condition: service_healthy}
       updater: {condition: service_healthy}
     healthcheck:
-      test: [CMD, python, -c, "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('/run/sfss-inbound/core.sock'); s.close()"]
+      test: [CMD, python, -c, "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('${CONTAINER_RUN_DIR:-/run/sfss-inbound}/core.sock'); s.close()"]
       interval: 15s
       timeout: 5s
       retries: 4
@@ -78,12 +78,12 @@ services:
       - ${HOST_STATE_DIR}/tls/blue:/etc/sfss/tls:ro
       - type: bind
         source: ${HOST_STATE_DIR}/socket
-        target: /run/sfss-inbound
+        target: ${CONTAINER_RUN_DIR:-/srv/sfss-inbound}
         read_only: true
         bind: {create_host_path: false}
     networks:
       gateway:
-        aliases: [blue-in-sfss.internal]
+        aliases: [${BLUE_COMMON_NAME:-blue-in-sfss.internal}]
         ipv4_address: ${BLUE_ADDRESS:-172.29.10.10}
     depends_on:
       core: {condition: service_healthy}
@@ -94,7 +94,7 @@ services:
     command: []
     volumes:
       - ${HOST_STATE_DIR}/config/green.conf:/etc/nginx/nginx.conf:ro
-      - ${HOST_STATE_DIR}/config/sfss-in-green-proxy.inc:/etc/nginx/sfss-in-green-proxy.inc:ro
+      - ${HOST_STATE_DIR}/config/${PROXY_INC_PREFIX:-sfss-in}-green-proxy.inc:/etc/nginx/${PROXY_INC_PREFIX:-sfss-in}-green-proxy.inc:ro
       - ${HOST_STATE_DIR}/config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro
       - ${HOST_STATE_DIR}/tls/green:/etc/sfss/tls:ro
     networks: [gateway]
@@ -107,7 +107,7 @@ services:
     command: []
     volumes:
       - ${HOST_STATE_DIR}/config/red.conf:/etc/nginx/nginx.conf:ro
-      - ${HOST_STATE_DIR}/config/sfss-in-red-proxy.inc:/etc/nginx/sfss-in-red-proxy.inc:ro
+      - ${HOST_STATE_DIR}/config/${PROXY_INC_PREFIX:-sfss-in}-red-proxy.inc:/etc/nginx/${PROXY_INC_PREFIX:-sfss-in}-red-proxy.inc:ro
       - ${HOST_STATE_DIR}/config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro
       - ${HOST_STATE_DIR}/tls/red:/etc/sfss/tls:ro
     networks: [gateway]
@@ -120,7 +120,7 @@ services:
     command: []
     volumes:
       - ${HOST_STATE_DIR}/config/admin.conf:/etc/nginx/nginx.conf:ro
-      - ${HOST_STATE_DIR}/config/sfss-in-admin-proxy.inc:/etc/nginx/sfss-in-admin-proxy.inc:ro
+      - ${HOST_STATE_DIR}/config/${PROXY_INC_PREFIX:-sfss-in}-admin-proxy.inc:/etc/nginx/${PROXY_INC_PREFIX:-sfss-in}-admin-proxy.inc:ro
       - ${HOST_STATE_DIR}/config/gateway-entrypoint.sh:/opt/sfss/gateway-entrypoint.sh:ro
       - ${HOST_STATE_DIR}/tls/admin:/etc/sfss/tls:ro
     networks: [gateway]
@@ -217,8 +217,8 @@ services:
       options: {max-size: "10m", max-file: "5"}
     command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
     environment:
-      MINIO_ROOT_USER_FILE: /run/credentials/sfss-inbound/s3-access-key
-      MINIO_ROOT_PASSWORD_FILE: /run/credentials/sfss-inbound/s3-secret
+      MINIO_ROOT_USER_FILE: ${CONTAINER_SECRETS_DIR:-/run/credentials/sfss-inbound}/s3-access-key
+      MINIO_ROOT_PASSWORD_FILE: ${CONTAINER_SECRETS_DIR:-/run/credentials/sfss-inbound}/s3-secret
     volumes:
       - type: bind
         source: ${HOST_STATE_DIR}/s3-data
@@ -226,7 +226,7 @@ services:
         bind: {create_host_path: false}
       - type: bind
         source: ${HOST_SECRETS_DIR}
-        target: /run/credentials/sfss-inbound
+        target: ${CONTAINER_SECRETS_DIR:-/run/credentials/sfss-inbound}
         read_only: true
         bind: {create_host_path: false}
     networks: [s3]

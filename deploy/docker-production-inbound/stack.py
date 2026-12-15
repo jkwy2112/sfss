@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SFSS V1 入站生产部署总入口：从裸机到部署完成，每个阶段一条命令。
+"""SFSS V1 生产部署总入口（入站或出站，由应答文件里的 SFSS_DEPLOYMENT_MODE 决定，缺省为入站）：从裸机到部署完成，每个阶段一条命令。
 
     stack.sh --env <answers.env> <command> [options]
 
@@ -58,7 +58,7 @@ DeployError, log, step, require, sh = COMMON.DeployError, COMMON.log, COMMON.ste
 PUBLIC_ROLES = ("green", "red", "admin", "landing")       # 企业 CA 签发、由浏览器访问的证书
 ZONE_ROLES = ("green", "red", "admin")
 GATEWAY_COMMON_NAMES = {zone: f"sfss-{zone}-gateway" for zone in ZONE_ROLES}
-BLUE_COMMON_NAME = "blue-in-sfss.internal"
+BLUE_COMMON_NAME = "blue-in-sfss.internal"       # 入站部署的蓝区内部主机名；出站部署是 blue-out-sfss.internal（见 manage.direction_profile）
 INTERNAL_FILES = {"blue": ("server.pem", "server-key.pem", "client-ca.pem", "client-ca.crl.pem"),
                   **{zone: ("client.pem", "client-key.pem", "blue-ca.pem", "blue-ca.crl.pem") for zone in ZONE_ROLES}}
 SERVICES = ("core", "blue", "green", "red", "admin", "landing", "updater", "clamav")
@@ -303,9 +303,10 @@ class Stack:
         step("签发内部服务端与网关客户端证书")
         blue_key = output / "blue-server.key"
         COMMON.generate_key(blue_key, "rsa-2048")
-        self.internal_issue(cas["blue"], BLUE_COMMON_NAME, blue_key, output / "blue-server.pem", leaf_days,
+        blue_common_name = self.deployment.profile["blue_common_name"]      # 蓝区内部主机名随部署方向变化
+        self.internal_issue(cas["blue"], blue_common_name, blue_key, output / "blue-server.pem", leaf_days,
                             "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-                            "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:" + BLUE_COMMON_NAME + "\n")
+                            "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:" + blue_common_name + "\n")
         for zone, common_name in GATEWAY_COMMON_NAMES.items():
             key = output / f"{zone}-client.key"
             COMMON.generate_key(key, "rsa-2048")
@@ -482,9 +483,12 @@ class Stack:
         record("set-cookie" not in root[1] and "set-cookie" not in admin[1], "landing entry sets no cookie")
         step("路由隔离（未登录探测）")
         record(self.get("green", "/v1/admin/audit")[0] == 404, "admin API is absent at the green edge")
-        record(self.get("red", "/v1/uploads")[0] in (404, 405), "upload API is absent at the red edge")
-        record(self.get("green", "/v1/objects/00000000-0000-0000-0000-000000000000/download")[0] == 404,
-               "download API is absent at the green edge")
+        # 上传只发生在上传区（入站是绿区、出站是红区），下载只发生在下载区（相反）：另一侧的边缘必须没有这个接口
+        inbound = self.deployment.direction == "inbound"
+        upload_zone, download_zone = ("green", "red") if inbound else ("red", "green")
+        record(self.get(download_zone, "/v1/uploads")[0] in (404, 405), f"upload API is absent at the {download_zone} edge")
+        record(self.get(upload_zone, "/v1/objects/00000000-0000-0000-0000-000000000000/download")[0] == 404,
+               f"download API is absent at the {upload_zone} edge")
         step("结果")
         require(all(results), f"verify failed: {results.count(False)} of {len(results)} checks did not pass")
         log(f"verify passed: {len(results)} checks")
@@ -579,7 +583,7 @@ class Stack:
         self.stop()
         # 交互式：口令由 sfss-admin 在终端里提示输入，不经过命令行参数或文件。
         completed = subprocess.run([str(item) for item in self.compose_command(
-            "run", "--rm", "--no-deps", "--entrypoint", "sfss-admin", "core", "init-admin", "--data-dir", "/srv/sfss-inbound")])
+            "run", "--rm", "--no-deps", "--entrypoint", "sfss-admin", "core", "init-admin", "--data-dir", self.deployment.data_dir)])
         require(completed.returncode == 0,
                 "init-admin did not complete (the password needs at least 8 characters, and an existing account "
                 "named admin must already be a platform administrator).")
@@ -699,7 +703,7 @@ class Stack:
         except (OSError, ValueError):
             release = None
         log(f"发布包：{installed} → {release}（原地升级：数据、账号、证书与秘密都保留）")
-        log(f"升级前先做停机备份：{backup_output or '/var/backups/sfss-inbound/ 下的默认文件名'}")
+        log(f"升级前先做停机备份：{backup_output or self.deployment.profile['backup_dir'] + '/ 下的默认文件名'}")
         if not confirmed:
             require(sys.stdin.isatty(), "refusing to change the release without confirmation; rerun with --yes")
             answer = input("停机备份并升级（服务中断约 2 到 3 分钟）？输入 yes 继续: ").strip().lower()
@@ -783,7 +787,7 @@ COMMANDS = {
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="SFSS V1 inbound production deployment",
+    parser = argparse.ArgumentParser(description="SFSS V1 production deployment (inbound or outbound)",
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--env", required=True, help="literal answers file (see answers.production.env.example)")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")

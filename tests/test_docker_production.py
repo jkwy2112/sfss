@@ -156,8 +156,8 @@ class ProductionDeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "compose.env differs"):
                 deployment.lock()
 
-    def prepare_fixture(self):
-        self.sso_answers()
+    def prepare_fixture(self, **extra):
+        self.sso_answers(**extra)
         tls = self.tls_tree()
         enterprise = self.root / "enterprise-ca.pem"
         enterprise.write_text("-----BEGIN CERTIFICATE-----\nMIIB-enterprise\n-----END CERTIFICATE-----\n")
@@ -228,6 +228,132 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertIn("core-ca-bundle.pem", inventory)
         self.assertEqual(0o600, (config / "deployment.lock.json").stat().st_mode & 0o777)
         self.assertTrue(all("cat" in call.args[0] for call in prepare_run.call_args_list if "ca-certificates.crt" in call.args[0]))
+
+    def test_the_same_kit_renders_an_outbound_deployment_from_the_answers_file(self):
+        """同一个部署包按应答文件里的方向渲染。缺省仍是入站（已有部署的答案文件不必改动）；写成 outbound 时容器内的
+        路径、蓝区主机名、网关模板与代理片段、项目名、镜像前缀、备份目录全部换成出站的；写错方向直接拒绝。"""
+        deployment, lock, fake, _base, _tls = self.prepare_fixture(SFSS_DEPLOYMENT_MODE="outbound")
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            self.assertEqual("ok", deployment.prepare()["status"])
+        config = deployment.config
+        core_env = dict(line.split("=", 1) for line in (config / "core.env").read_text().splitlines())
+        self.assertEqual(("outbound", "/srv/sfss-outbound", "/run/credentials/sfss-outbound/manifest-hmac",
+                          "/run/credentials/sfss-outbound/smtp-password", "local"),
+                         (core_env["SFSS_DEPLOYMENT_MODE"], core_env["SFSS_DATA_DIR"], core_env["SFSS_MANIFEST_HMAC_KEY_FILE"],
+                          core_env["SFSS_SMTP_PASSWORD_FILE"], core_env["SFSS_STORAGE_BACKEND"]))
+        for role in ("green", "red", "admin"):
+            rendered = (config / f"{role}.conf").read_text()
+            self.assertEqual(1, rendered.count(f"server_name {role}.test.internal;"))
+            self.assertIn(f"location = / {{ limit_except GET {{ deny all; }} include /etc/nginx/sfss-out-{role}-proxy.inc; }}", rendered)
+            self.assertIn("location = /__heartbeat {", rendered)                      # 区域网关心跳：出站网关同样要有
+            forwarded = (config / f"sfss-out-{role}-proxy.inc").read_text()
+            self.assertIn("proxy_pass https://172.29.10.10:8443;", forwarded)
+            self.assertIn("proxy_set_header X-Forwarded-Host $http_host;", forwarded)  # 发布端口不丢，SSO 回调才对得上
+            self.assertFalse((config / f"sfss-in-{role}-proxy.inc").exists())
+        blue = (config / "blue.conf").read_text()
+        self.assertIn("server unix:/run/sfss-outbound/core.sock;", blue)
+        self.assertIn("location = /v1/admin/clamav/database {", blue)                 # 离线病毒库上传与入站一致
+        red = (config / "red.conf").read_text()
+        self.assertIn("location ~ ^/v1/outbound/[^/]+/cancel-scan$", red)            # 上传者可以“停止扫描”
+        self.assertNotIn("^/v1/objects/", red)
+        self.assertIn("location = /v1/integrations/approval-connector/callback", (config / "admin.conf").read_text())
+        self.assertIn("location ~ ^/v1/outbound/[^/]+/download$", (config / "green.conf").read_text())   # 绿区下载已放行的外发文件
+        self.assertNotIn("^/v1/uploads", (config / "green.conf").read_text())                             # 绿区不上传
+        items = deployment.compose_items(lock)
+        self.assertEqual(("/srv/sfss-outbound", "/run/sfss-outbound", "/run/credentials/sfss-outbound",
+                          "blue-out-sfss.internal", "sfss-out"),
+                         tuple(items[name] for name in ("CONTAINER_DATA_DIR", "CONTAINER_RUN_DIR", "CONTAINER_SECRETS_DIR",
+                                                        "BLUE_COMMON_NAME", "PROXY_INC_PREFIX")))
+        self.assertEqual(("sfss-outbound-production:rel-2026.11.25-01", "/var/backups/sfss-outbound",
+                          "sfss-production-test"), (deployment.profile["project"] + ":rel-2026.11.25-01",
+                                                    deployment.profile["backup_dir"], deployment.values["COMPOSE_PROJECT_NAME"]))
+        # compose.yaml 与入口脚本按这些变量取容器内的路径（缺省值是入站的）
+        compose = (ROOT / "deploy/docker-production-inbound/compose.yaml").read_text()
+        for variable in ("CONTAINER_DATA_DIR", "CONTAINER_RUN_DIR", "CONTAINER_SECRETS_DIR", "BLUE_COMMON_NAME", "PROXY_INC_PREFIX"):
+            self.assertIn("${" + variable + ":-", compose)
+        self.assertNotRegex(compose, r"target: /srv/sfss-inbound\n")
+        entrypoint = (ROOT / "deploy/docker-production-inbound/core-entrypoint.py").read_text()
+        self.assertIn('os.environ.get("SFSS_DEPLOYMENT_MODE", "inbound")', entrypoint)
+        self.assertIn('f"/run/sfss-{MODE}/core.sock"', entrypoint)
+        # 方向写错直接拒绝；缺省是入站；默认项目名随方向
+        self.values.pop("COMPOSE_PROJECT_NAME")
+        self.values["SFSS_DEPLOYMENT_MODE"] = "sideways"
+        self.write_answers()
+        with self.assertRaisesRegex(ValueError, "SFSS_DEPLOYMENT_MODE must be inbound or outbound"):
+            DEPLOY.Deployment(self.answers)
+        self.values["SFSS_DEPLOYMENT_MODE"] = "outbound"
+        self.write_answers()
+        self.assertEqual(("sfss-outbound-production", "/run/sfss-outbound"),
+                         (DEPLOY.Deployment(self.answers).values["COMPOSE_PROJECT_NAME"], DEPLOY.Deployment(self.answers).run_dir))
+        self.values.pop("SFSS_DEPLOYMENT_MODE")
+        self.write_answers()
+        self.assertEqual(("sfss-inbound-production", "inbound"),
+                         (DEPLOY.Deployment(self.answers).values["COMPOSE_PROJECT_NAME"], DEPLOY.Deployment(self.answers).direction))
+
+    def test_an_outbound_deployment_provisions_the_approval_connector_link_from_the_answers(self):
+        """接了审批连接器的出站部署：三个 PEM 取自应答文件、放进秘密目录（核心本来就只读挂载它，不新增挂载），
+        两把 HMAC 密钥由 prepare 生成，容器内的路径与证书摘要写进核心配置。不接连接器时配置里没有任何连接器设置；
+        入站部署不允许接；给了一半直接拒绝。"""
+        relay = {}
+        for key, name in (("APPROVAL_RELAY_CA_FILE", "relay-ca.pem"), ("APPROVAL_RELAY_CLIENT_CERT", "relay-client.pem"),
+                          ("APPROVAL_RELAY_CLIENT_KEY", "relay-client-key.pem")):
+            file = self.root / name
+            file.write_text(f"-----BEGIN CERTIFICATE-----\n{name}\n-----END CERTIFICATE-----\n")
+            relay[key] = str(file)
+        relay["SFSS_APPROVAL_RELAY_URL"] = "https://connector.test.internal:8443/v1/notifications"
+        deployment, lock, fake, _base, _tls = self.prepare_fixture(SFSS_DEPLOYMENT_MODE="outbound", **relay)
+        self.assertTrue(deployment.relay_enabled())
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake) as run:
+            self.assertEqual("ok", deployment.prepare()["status"])
+        helper = next(call.args[0] for call in run.call_args_list if any("approval-relay-ca.pem" in str(item) for item in call.args[0]))
+        script_text = helper[helper.index("-c") + 1]
+        self.assertIn("if True:\n # 审批连接器链路", script_text)                  # 占位符已替换；脚本本身由夹具编译过
+        self.assertNotIn("RELAY", script_text)
+        for key, name in DEPLOY.RELAY_FILES.items():
+            self.assertIn(f"type=bind,src={relay[key]},dst=/approval-relay/{name},readonly", helper)      # 只读挂进一次性容器
+        core_env = dict(line.split("=", 1) for line in (deployment.config / "core.env").read_text().splitlines())
+        secrets = "/run/credentials/sfss-outbound/"
+        self.assertEqual(("https://connector.test.internal:8443/v1/notifications", secrets + "approval-relay-ca.pem",
+                          secrets + "approval-relay-client.pem", secrets + "approval-relay-client-key.pem",
+                          secrets + "approval-submit-hmac", secrets + "approval-callback-hmac", "10", "300"),
+                         (core_env["SFSS_APPROVAL_RELAY_URL"], core_env["SFSS_APPROVAL_RELAY_CA_FILE"],
+                          core_env["SFSS_APPROVAL_RELAY_CLIENT_CERT"], core_env["SFSS_APPROVAL_RELAY_CLIENT_KEY"],
+                          core_env["SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY_FILE"], core_env["SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY_FILE"],
+                          core_env["SFSS_APPROVAL_RELAY_TIMEOUT_SECONDS"], core_env["SFSS_APPROVAL_CALLBACK_MAX_SKEW_SECONDS"]))
+        self.assertEqual(DEPLOY.sha(Path(relay["APPROVAL_RELAY_CA_FILE"])), core_env["SFSS_APPROVAL_RELAY_CA_SHA256"])
+        self.assertEqual(DEPLOY.sha(Path(relay["APPROVAL_RELAY_CLIENT_CERT"])), core_env["SFSS_APPROVAL_RELAY_CLIENT_CERT_SHA256"])
+        self.assertNotIn("SFSS_APPROVAL_RELAY_CLIENT_KEY_SHA256", core_env)                      # 私钥不留摘要
+        self.assertNotIn("BEGIN CERTIFICATE", "\n".join(core_env.values()))                         # 应答里的路径不进配置
+        self.assertNotRegex("\n".join(core_env), r"/home/|/tmp/")
+        # 不接连接器的出站部署：配置里没有任何连接器设置（样例里的占位不会漏进来）
+        for key in relay:
+            self.values.pop(key, None)
+        deployment, lock, fake, _base, _tls = self.prepare_fixture(SFSS_DEPLOYMENT_MODE="outbound")
+        self.assertFalse(deployment.relay_enabled())
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake) as run:
+            deployment.render(lock)
+        self.assertNotIn("SFSS_APPROVAL_RELAY_", (deployment.config / "core.env").read_text())
+        self.assertFalse(any("dst=/approval-relay/" in str(item) for call in run.call_args_list for item in call.args[0]))   # 不挂 PEM
+        # 入站不允许接；三个 PEM 与地址必须一起给；应答里自带的路径不能覆盖部署包的决定
+        self.sso_answers(SFSS_DEPLOYMENT_MODE="inbound", **relay)
+        with self.assertRaisesRegex(ValueError, "outbound deployment setting"):
+            DEPLOY.Deployment(self.answers).relay_enabled()
+        self.values.pop("APPROVAL_RELAY_CLIENT_KEY")                                  # 夹具的应答值是累积的：这里去掉一个再写
+        self.sso_answers(SFSS_DEPLOYMENT_MODE="outbound")
+        with self.assertRaisesRegex(ValueError, "APPROVAL_RELAY_CLIENT_KEY and SFSS_APPROVAL_RELAY_URL together"):
+            DEPLOY.Deployment(self.answers).relay_enabled()
+        self.values["APPROVAL_RELAY_CLIENT_KEY"] = relay["APPROVAL_RELAY_CLIENT_KEY"]
+        for extra, message in ((dict(relay, SFSS_APPROVAL_RELAY_CA_FILE="/etc/sfss/pki/elsewhere.pem"),
+                                "deployment invariant cannot be overridden: SFSS_APPROVAL_RELAY_CA_FILE"),
+                               (dict(relay, SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY="s" * 32),
+                                "unsupported outbound setting: SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY")):
+            with self.subTest(extra=extra):
+                for key in ("SFSS_APPROVAL_RELAY_CA_FILE", "SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY"):
+                    self.values.pop(key, None)                                     # 夹具的应答值是累积的：每个子用例从干净的状态开始
+                deployment, lock, fake, _base, _tls = self.prepare_fixture(SFSS_DEPLOYMENT_MODE="outbound", **extra)
+                with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+                    with self.assertRaisesRegex(ValueError, message):
+                        deployment.render(lock)                                                  # 原始密钥值与自带路径永远不行
 
     def test_render_refuses_plaintext_identity_provider_and_unrelated_portal_hostname(self):
         deployment, lock, fake, base, tls = self.prepare_fixture()

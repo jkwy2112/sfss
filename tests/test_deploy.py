@@ -250,11 +250,17 @@ class DeploymentTemplateTest(unittest.TestCase):
     def test_split_outbound_env_keeps_approval_relay_and_inbound_drops_it(self):
         outbound = (ROOT / "deploy/sfss-outbound.env.example").read_text(encoding="utf-8")
         inbound = (ROOT / "deploy/sfss-inbound.env.example").read_text(encoding="utf-8")
-        for name in ("SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY_FILE",
-                     "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY_FILE",
-                     "SFSS_APPROVAL_RELAY_CA_SHA256", "SFSS_ALLOW_LOCAL_APPROVAL=false"):
+        # 出站样例只保留可以写在应答文件里的连接器设置（地址、超时）；密钥文件的路径与证书摘要由部署包决定
+        # （deploy/docker-production-inbound/manage.py 的 RELAY_SETTINGS），样例里不再出现。
+        for name in ("SFSS_APPROVAL_RELAY_URL", "SFSS_ALLOW_LOCAL_APPROVAL=false"):
             self.assertIn(name, outbound)
             self.assertNotIn(name, inbound)
+        kit = (ROOT / "deploy/docker-production-inbound/manage.py").read_text(encoding="utf-8")
+        for name in ("SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY_FILE", "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY_FILE",
+                     "SFSS_APPROVAL_RELAY_CA_SHA256"):
+            self.assertNotIn(name, outbound)
+            self.assertNotIn(name, inbound)
+            self.assertIn(name, kit)
         for name in ("SFSS_YARA_RULES_SHA256", "SFSS_SCANNERS=clamav,yara",
                      "SFSS_REQUIRE_TRUSTED_PROXY=true"):
             for env in (inbound, outbound):

@@ -28,7 +28,19 @@ TLS_FILES = {
 HOST_ONLY_CONFIG = {"core.env", "compose.env", "deployment.lock.json"}
 
 
-LANDING_TEMPLATE = REPO / "deploy" / "nginx" / "landing-inbound.conf"
+LANDING_TEMPLATE = REPO / "deploy" / "nginx" / "landing-inbound.conf"      # 内容与方向无关：入站、出站共用
+# 审批连接器链路（只有出站部署用）：应答文件给出三个 PEM 的主机路径与连接器地址；prepare 把 PEM 放进秘密目录、
+# 生成两把不同的 HMAC 密钥，render 把容器内的路径与证书摘要写进核心配置。原始密钥值永远不进应答文件。
+RELAY_FILES = {"APPROVAL_RELAY_CA_FILE": "approval-relay-ca.pem",
+               "APPROVAL_RELAY_CLIENT_CERT": "approval-relay-client.pem",
+               "APPROVAL_RELAY_CLIENT_KEY": "approval-relay-client-key.pem"}
+RELAY_HMAC_FILES = ("approval-submit-hmac", "approval-callback-hmac")
+# 核心认识的连接器设置：容器内的文件路径由部署包决定，只有地址、超时与时间窗可以写在应答文件里
+RELAY_ANSWER_KEYS = ("SFSS_APPROVAL_RELAY_URL", "SFSS_APPROVAL_RELAY_TIMEOUT_SECONDS", "SFSS_APPROVAL_CALLBACK_MAX_SKEW_SECONDS")
+RELAY_SETTINGS = frozenset({*RELAY_ANSWER_KEYS, "SFSS_APPROVAL_RELAY_CA_FILE", "SFSS_APPROVAL_RELAY_CA_SHA256",
+                            "SFSS_APPROVAL_RELAY_CLIENT_CERT", "SFSS_APPROVAL_RELAY_CLIENT_CERT_SHA256",
+                            "SFSS_APPROVAL_RELAY_CLIENT_KEY", "SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY_FILE",
+                            "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY_FILE"})
 NGINX_HTTP_HEADER = """worker_processes 2;
 pid /tmp/nginx.pid;
 error_log /dev/stderr warn;
@@ -232,6 +244,28 @@ def outside(path, root):
     return path != root and root not in path.parents
 
 
+DIRECTIONS = {"inbound": "in", "outbound": "out"}
+
+
+def direction_profile(mode):
+    """部署方向（应答文件里的 SFSS_DEPLOYMENT_MODE，缺省为 inbound）决定的一切命名。
+
+    同一个部署包按方向渲染：容器内的数据、套接字与秘密目录，蓝区内部主机名，网关模板与代理片段的
+    前缀，默认的项目名、镜像前缀与备份目录。核心在生产模式下要求套接字目录是 /run/sfss-<方向>，
+    所以这些不能沿用另一个方向的名字。
+    """
+    mode = str(mode or "inbound").strip().lower()
+    if mode not in DIRECTIONS:
+        raise ValueError("SFSS_DEPLOYMENT_MODE must be inbound or outbound")
+    short = DIRECTIONS[mode]
+    return {"mode": mode, "short": short,
+            "data_dir": f"/srv/sfss-{mode}", "run_dir": f"/run/sfss-{mode}", "secrets_dir": f"/run/credentials/sfss-{mode}",
+            "blue_common_name": f"blue-{short}-sfss.internal", "proxy_prefix": f"sfss-{short}",
+            "blue_template": f"blue-core-{mode}.conf", "template_suffix": f"-{mode}.conf",
+            "portal_suffix": f"-{short}.sfss.example.internal", "env_example": f"sfss-{mode}.env.example",
+            "project": f"sfss-{mode}-production", "image_prefix": f"sfss-{mode}", "backup_dir": f"/var/backups/sfss-{mode}"}
+
+
 def configuration(values):
     for key in ("HOST_STATE_DIR", "HOST_SECRETS_DIR", "HOST_TLS_DIR"):
         if key not in values or not Path(values[key]).is_absolute():
@@ -245,7 +279,8 @@ def configuration(values):
             raise ValueError("runtime state and secrets must be outside the source repository")
     if not outside(secrets, state) or not outside(state, secrets):
         raise ValueError("secret directory and state directory must be separate trees")
-    project = values.get("COMPOSE_PROJECT_NAME", "sfss-inbound-production")
+    values["SFSS_DEPLOYMENT_MODE"] = direction_profile(values.get("SFSS_DEPLOYMENT_MODE"))["mode"]
+    project = values.get("COMPOSE_PROJECT_NAME", direction_profile(values["SFSS_DEPLOYMENT_MODE"])["project"])
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project):
         raise ValueError("invalid compose project name")
     values["COMPOSE_PROJECT_NAME"] = project
@@ -293,12 +328,47 @@ class Deployment:
         self.answers_path = Path(answers)      # 原地升级时要改写其中的发布编号
         self.values = parse_env(answers)
         self.state, self.secrets = configuration(self.values)
+        self.profile = direction_profile(self.values["SFSS_DEPLOYMENT_MODE"])
+        self.direction = self.profile["mode"]
+        # 容器内的路径与命名随部署方向变化（见 direction_profile）
+        self.data_dir, self.run_dir, self.secrets_dir = self.profile["data_dir"], self.profile["run_dir"], self.profile["secrets_dir"]
+        self.blue_common_name, self.proxy_prefix = self.profile["blue_common_name"], self.profile["proxy_prefix"]
         self.config = self.state / "config"
         self.lock_path = self.config / "images.lock.json"
         self.compose_env = self.config / "compose.env"
 
     def landing_enabled(self):
         return bool(self.values.get("LANDING_DOMAIN", "").strip())
+
+    def relay_enabled(self):
+        """是否接了审批连接器：三个 PEM 的主机路径与连接器地址要么都给，要么都不给；只给出站部署。"""
+        given = [key for key in RELAY_FILES if self.values.get(key, "").strip()]
+        url = self.values.get("SFSS_APPROVAL_RELAY_URL", "").strip()
+        if not given and not url:
+            return False
+        if self.direction != "outbound":
+            raise ValueError("the approval connector is an outbound deployment setting (SFSS_DEPLOYMENT_MODE=outbound)")
+        if len(given) != len(RELAY_FILES) or not url:
+            raise ValueError("the approval connector needs APPROVAL_RELAY_CA_FILE, APPROVAL_RELAY_CLIENT_CERT, "
+                             "APPROVAL_RELAY_CLIENT_KEY and SFSS_APPROVAL_RELAY_URL together")
+        return True
+
+    def relay_settings(self):
+        """核心容器里连接器链路的设置。PEM 在秘密目录里（核心本来就只读挂载它，不新增挂载），两把 HMAC 密钥由
+        prepare 生成；证书与 CA 的摘要按应答文件给的文件计算，写进配置后核心启动时逐字节核对。"""
+        result = {"SFSS_APPROVAL_RELAY_URL": self.values["SFSS_APPROVAL_RELAY_URL"].strip(),
+                  "SFSS_APPROVAL_RELAY_SUBMIT_HMAC_KEY_FILE": self.secrets_dir + "/" + RELAY_HMAC_FILES[0],
+                  "SFSS_APPROVAL_RELAY_CALLBACK_HMAC_KEY_FILE": self.secrets_dir + "/" + RELAY_HMAC_FILES[1],
+                  # 超时与时间窗可以用应答文件调整（核心自己校验取值范围）；没写时与核心的缺省值相同
+                  "SFSS_APPROVAL_RELAY_TIMEOUT_SECONDS": self.values.get("SFSS_APPROVAL_RELAY_TIMEOUT_SECONDS", "").strip() or "10",
+                  "SFSS_APPROVAL_CALLBACK_MAX_SKEW_SECONDS": self.values.get("SFSS_APPROVAL_CALLBACK_MAX_SKEW_SECONDS", "").strip() or "300"}
+        for key, name in RELAY_FILES.items():
+            result["SFSS_" + key] = self.secrets_dir + "/" + name
+        # 核心启动时核对证书与 CA 的摘要（生产模式的强制要求）；私钥不留摘要
+        for key, pin in (("APPROVAL_RELAY_CA_FILE", "SFSS_APPROVAL_RELAY_CA_SHA256"),
+                         ("APPROVAL_RELAY_CLIENT_CERT", "SFSS_APPROVAL_RELAY_CLIENT_CERT_SHA256")):
+            result[pin] = sha(regular(self.values[key]))
+        return result
 
     def admin_source_cidrs(self):
         cidrs = []
@@ -356,16 +426,16 @@ class Deployment:
                     if not (path == self.secrets or path == self.state or self.state in path.parents):
                         raise ValueError("effective volume is outside the deployment's reviewed paths")
             expected_mounts = {
-                "core": {(str(self.state / "data"), "/srv/sfss-inbound", False),
-                         (str(self.state / "socket"), "/run/sfss-inbound", False),
+                "core": {(str(self.state / "data"), self.data_dir, False),
+                         (str(self.state / "socket"), self.run_dir, False),
                          (str(self.state / "updater-socket"), "/run/sfss-updater", True),
                          (str(self.config / "clamd.conf"), "/etc/sfss/clamd.conf", True),
-                         (str(self.secrets), "/run/credentials/sfss-inbound", True),
+                         (str(self.secrets), self.secrets_dir, True),
                          (str(self.config / "production.yar"), "/etc/sfss/rules/production.yar", True),
                          (str(self.config / "core-ca-bundle.pem"), "/etc/sfss/core-ca-bundle.pem", True)},
                 "blue": {(str(self.config / "blue.conf"), "/etc/nginx/nginx.conf", True),
                          (str(self.state / "tls/blue"), "/etc/sfss/tls", True),
-                         (str(self.state / "socket"), "/run/sfss-inbound", True)},
+                         (str(self.state / "socket"), self.run_dir, True)},
                 "updater": {(str(self.config / "updater-freshclam.conf"), "/etc/sfss/freshclam.conf", True),
                             (str(self.state / "clamdb"), "/var/lib/clamav", False),
                             (str(self.state / "updater-socket"), "/run/sfss-updater", False)},
@@ -373,11 +443,11 @@ class Deployment:
                            (str(self.state / "clamdb"), "/var/lib/clamav", True),
                            (str(self.state / "scanner-tmp"), "/tmp", False)},
                 "minio": {(str(self.state / "s3-data"), "/data", False),
-                          (str(self.secrets), "/run/credentials/sfss-inbound", True)},
+                          (str(self.secrets), self.secrets_dir, True)},
                 "landing": {(str(self.config / "landing.conf"), "/etc/nginx/nginx.conf", True),
                             (str(self.state / "tls" / "landing"), "/etc/sfss/tls", True)},
                 **{role: {(str(self.config / f"{role}.conf"), "/etc/nginx/nginx.conf", True),
-                          (str(self.config / f"sfss-in-{role}-proxy.inc"), f"/etc/nginx/sfss-in-{role}-proxy.inc", True),
+                          (str(self.config / f"{self.proxy_prefix}-{role}-proxy.inc"), f"/etc/nginx/{self.proxy_prefix}-{role}-proxy.inc", True),
                           (str(self.config / "gateway-entrypoint.sh"), "/opt/sfss/gateway-entrypoint.sh", True),
                           (str(self.state / "tls" / role), "/etc/sfss/tls", True)} for role in ("green", "red", "admin")},
             }
@@ -442,6 +512,10 @@ class Deployment:
         if "S3_IMAGE" in lock: profiles.append("s3")
         if self.landing_enabled(): profiles.append("landing")
         if profiles: items["COMPOSE_PROFILES"] = ",".join(profiles)
+        # 容器内的路径与命名随部署方向变化：compose.yaml 用 ${变量:-入站默认值} 引用它们
+        items.update({"CONTAINER_DATA_DIR": self.data_dir, "CONTAINER_RUN_DIR": self.run_dir,
+                      "CONTAINER_SECRETS_DIR": self.secrets_dir, "BLUE_COMMON_NAME": self.blue_common_name,
+                      "PROXY_INC_PREFIX": self.proxy_prefix})
         return items
 
     def write_compose_env(self, lock):
@@ -612,7 +686,7 @@ for name in ('server.pem','server-key.pem'):
     def validate_state(self, initialize=False):
         script = ("import runpy; from pathlib import Path; "
                   "runpy.run_path('/opt/sfss/core-entrypoint.py',run_name='sfss_guard')['validate_tree']"
-                  f"(Path('/srv/sfss-inbound'), require_database={not initialize!r})")
+                  f"(Path('{self.data_dir}'), require_database={not initialize!r})")
         self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script)
 
     def admin(self, *args):
@@ -631,7 +705,7 @@ for name in ('server.pem','server-key.pem'):
         部署完成后如果读不到记录，就让错误如实暴露，不悄悄回落到应答文件里的旧值。
         """
         if not (self.state / "data").is_dir(): return None
-        return self.admin("show-access-policy", "--data-dir", "/srv/sfss-inbound")
+        return self.admin("show-access-policy", "--data-dir", self.data_dir)
 
     @staticmethod
     def _apply_access_policy(values, policy):
@@ -649,7 +723,7 @@ for name in ('server.pem','server-key.pem'):
     def seed_access_policy(self):
         """全新部署：把应答文件里的来源网段记入数据库。只在还没有记录时写入，绝不覆盖已有记录。"""
         landing = self.landing_enabled()
-        return self.admin("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--initial",
+        return self.admin("set-access-policy", "--data-dir", self.data_dir, "--initial",
                           "--management-cidrs", ",".join(self.admin_source_cidrs()),
                           "--landing-green-cidrs", self.values.get("LANDING_GREEN_CIDRS", "").strip() if landing else "",
                           "--landing-red-cidrs", self.values.get("LANDING_RED_CIDRS", "").strip() if landing else "")
@@ -672,7 +746,7 @@ for name in ('server.pem','server-key.pem'):
             raise ValueError("the landing source networks change together: pass both --landing-green-cidrs and --landing-red-cidrs")
         lock = self.lock(core=True)
         self.offline()
-        current = self.admin("show-access-policy", "--data-dir", "/srv/sfss-inbound")
+        current = self.admin("show-access-policy", "--data-dir", self.data_dir)
         if not current.get("recorded"):
             raise ValueError("no access policy is recorded in the database; deploy first (initialize records the deployment values)")
         fields = ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")
@@ -689,7 +763,7 @@ for name in ('server.pem','server-key.pem'):
         snapshot = self.state / "changes" / ("access-" + uuid.uuid4().hex)
         snapshot.mkdir(parents=True, mode=0o700)
         shutil.copytree(self.config, snapshot / "config")
-        arguments = ["set-access-policy", "--data-dir", "/srv/sfss-inbound"]
+        arguments = ["set-access-policy", "--data-dir", self.data_dir]
         for flag, value in changes.items():
             if value is not None: arguments += [flag, ",".join(value)]
         written = False
@@ -706,7 +780,7 @@ for name in ('server.pem','server-key.pem'):
         problems = []
         if written:
             try:
-                self.admin("set-access-policy", "--data-dir", "/srv/sfss-inbound",
+                self.admin("set-access-policy", "--data-dir", self.data_dir,
                            "--management-cidrs", ",".join(before["management_source_cidrs"]),
                            "--landing-green-cidrs", ",".join(before["landing_green_cidrs"]),
                            "--landing-red-cidrs", ",".join(before["landing_red_cidrs"]))
@@ -805,19 +879,25 @@ for name in ('server.pem','server-key.pem'):
         allowed_cidrs = [str(ipaddress.ip_network(value.strip())) for value in self.values["SFSS_ADMIN_SOURCE_CIDRS"].split(",")]
         if any(ipaddress.ip_network(value).prefixlen == 0 for value in allowed_cidrs):
             raise ValueError("management source allowlist must not include all IPv4 or IPv6 sources")
-        source = parse_env(REPO / "deploy" / "sfss-inbound.env.example")
+        source = parse_env(REPO / "deploy" / self.profile["env_example"])
+        # 样例里的连接器设置只是占位：接没接连接器由应答文件决定（relay_enabled），这里先全部去掉
+        source = {key: value for key, value in source.items() if not key.startswith("SFSS_APPROVAL_RELAY_")}
         backend = self.values.get("SFSS_AUTH_BACKEND", "")
         if backend != "oidc":
             # LDAP 认证已移除：生产登录统一经 Keycloak SSO
             raise ValueError("SFSS_AUTH_BACKEND must be oidc (Keycloak SSO); LDAP authentication was removed")
-        fixed = {"SFSS_ENVIRONMENT":"production", "SFSS_DEPLOYMENT_MODE":"inbound",
+        relay = self.relay_enabled()
+        fixed = {"SFSS_ENVIRONMENT":"production", "SFSS_DEPLOYMENT_MODE":self.direction,
                  "SFSS_AUTH_BACKEND":backend,
                  "SFSS_DEV_TOKENS_ENABLED":"false", "SFSS_LOCAL_CREDENTIALS":"", "SFSS_ALLOW_LOCAL_APPROVAL":"false",
                  "SFSS_ALLOW_BASIC_AUTH":"false", "SFSS_REQUIRE_TRUSTED_PROXY":"true", "SFSS_REQUIRE_FORWARDED_HTTPS":"true",
                  "SFSS_TRUSTED_ZONE_PROXY_CIDRS":"127.0.0.1/32,::1/128", "SFSS_SCANNERS":"clamav,yara",
                  "SFSS_CLAMAV_CONFIG_FILE":"/etc/sfss/clamd.conf",
-                 "SFSS_DATA_DIR":"/srv/sfss-inbound", "SFSS_CLAMAV_HOST":self.values["CLAMAV_ADDRESS"],
-                 "SFSS_MANIFEST_HMAC_KEY_FILE":"/run/credentials/sfss-inbound/manifest-hmac",
+                 "SFSS_DATA_DIR":self.data_dir, "SFSS_CLAMAV_HOST":self.values["CLAMAV_ADDRESS"],
+                 "SFSS_MANIFEST_HMAC_KEY_FILE":self.secrets_dir + "/manifest-hmac",
+                 # 审批邮件口令文件的路径随方向变化（核心的缺省值是入站路径）；入站时与缺省值相同，指纹不变。
+                 "SFSS_SMTP_PASSWORD_FILE":self.secrets_dir + "/smtp-password",
+                 **(self.relay_settings() if relay else {}),
                  # 核心只信任这一份信任包：锁定镜像的系统根证书 + 运维批准的企业 CA。
                  "SSL_CERT_FILE":"/etc/sfss/core-ca-bundle.pem"}
         for key, value in fixed.items():
@@ -841,10 +921,11 @@ for name in ('server.pem','server-key.pem'):
         source.update({"SFSS_EXPECTED_PYTHON_VERSION":lock["python"], "SFSS_EXPECTED_CONFIG_SHA256":"0"*64,
                        "SFSS_YARA_RULES":"/etc/sfss/rules/production.yar", "SFSS_YARA_RULES_SHA256":sha(yara),
                        "SFSS_ADMIN_SOURCE_CIDRS":",".join(allowed_cidrs)})
-        # Raw secret values and approval-relay settings have no place in inbound deployment answers.
+        # 原始密钥值永远不进应答文件。连接器设置只有出站部署、且接了连接器时才认：地址、超时、时间窗来自应答，
+        # 文件路径与摘要由部署包决定；应答里自带的路径或摘要与部署包的不一致时按“不可覆盖”拒绝。
         for key in source:
-            if key.startswith("SFSS_APPROVAL_RELAY_") or key == "SFSS_MANIFEST_HMAC_KEY":
-                raise ValueError(f"unsupported inbound setting: {key}")
+            if key == "SFSS_MANIFEST_HMAC_KEY" or (key.startswith("SFSS_APPROVAL_RELAY_") and not (relay and key in RELAY_SETTINGS)):
+                raise ValueError(f"unsupported {self.direction} setting: {key}")
         self.write_core(source)
         # 门户的对外域名（可选）：只改写 nginx 的 server_name；证书与 SSO 回调仍以 answers 为准。
         callback_hosts = {urlparse(uri).hostname.lower() for uri in sso["redirect_uris"]}
@@ -860,12 +941,12 @@ for name in ('server.pem','server-key.pem'):
             raise ValueError("the identity provider hostname must differ from every portal and landing hostname")
         header = NGINX_HTTP_HEADER
         for role in ("blue", "green", "red", "admin"):
-            original = "blue-core-inbound.conf" if role == "blue" else f"{role}-inbound.conf"
+            original = self.profile["blue_template"] if role == "blue" else role + self.profile["template_suffix"]
             content = (REPO / "deploy" / "nginx" / original).read_text()
             content = content.replace("listen 443 ssl http2;", "listen 8443 ssl http2;")
-            content = content.replace("/run/sfss-inbound/sfss.sock", "/run/sfss-inbound/core.sock")
+            content = content.replace(self.run_dir + "/sfss.sock", self.run_dir + "/core.sock")
             if hostnames.get(role):
-                content = content.replace(f"server_name {role}-in.sfss.example.internal;",
+                content = content.replace(f"server_name {role}{self.profile['portal_suffix']};",
                                           f"server_name {hostnames[role]};")
                 if f"server_name {hostnames[role]};" not in content:
                     raise ValueError(f"gateway template no longer has a single expected server_name: {role}")
@@ -878,8 +959,8 @@ for name in ('server.pem','server-key.pem'):
                 content = content.replace("allow 10.20.10.0/24;", "\n".join(f"allow {cidr};" for cidr in allowed_cidrs))
             (self.config / f"{role}.conf").write_text(header + content + "\n}\n")
             if role != "blue":
-                inc = (REPO / "deploy" / "nginx" / f"sfss-in-{role}-proxy.inc").read_text()
-                inc = inc.replace("proxy_pass https://blue-in-sfss.internal:8443;",
+                inc = (REPO / "deploy" / "nginx" / f"{self.proxy_prefix}-{role}-proxy.inc").read_text()
+                inc = inc.replace(f"proxy_pass https://{self.blue_common_name}:8443;",
                                   "proxy_pass https://" + self.values["BLUE_ADDRESS"] + ":8443;")
                 inc = inc.replace(f"{role}-gateway-client.pem", "client.pem").replace(f"{role}-gateway-client-key.pem", "client-key.pem")
                 # 门户可发布在任意宿主机端口：必须把浏览器的原始 Host（含端口）交给核心，
@@ -887,7 +968,7 @@ for name in ('server.pem','server-key.pem'):
                 if inc.count("proxy_set_header X-Forwarded-Host $host;") != 1:
                     raise ValueError(f"gateway template must forward the original Host exactly once: {role}")
                 inc = inc.replace("proxy_set_header X-Forwarded-Host $host;", "proxy_set_header X-Forwarded-Host $http_host;")
-                (self.config / f"sfss-in-{role}-proxy.inc").write_text(inc)
+                (self.config / f"{self.proxy_prefix}-{role}-proxy.inc").write_text(inc)
         self.render_landing()
         clamd = (REPO / "deploy" / "clamav" / "clamd.conf.example").read_text()
         clamd = clamd.replace("User clamav", "# Already runs as UID10001").replace("TCPAddr 127.0.0.1", "TCPAddr 0.0.0.0")
@@ -953,14 +1034,33 @@ except FileExistsError:
   if existing.read().strip()!=secret: raise SystemExit("sso-client-secret differs from the reviewed answers; rotate it through change control")
 else:
  os.write(fd,secret+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
+if RELAY:
+ # 审批连接器链路：两把不同的 HMAC 密钥各生成一次；三个 PEM 取自应答文件（已校验是普通文件），已存在时必须一致。
+ for name in ("approval-submit-hmac","approval-callback-hmac"):
+  f=p/name
+  try: fd=os.open(f,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
+  except FileExistsError: continue
+  os.write(fd,secrets.token_hex(64).encode()+b"\\n"); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
+ for name in ("approval-relay-ca.pem","approval-relay-client.pem","approval-relay-client-key.pem"):
+  data=(Path("/approval-relay")/name).read_bytes()
+  f=p/name
+  try: fd=os.open(f,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
+  except FileExistsError:
+   with open(f,"rb") as existing:
+    if existing.read()!=data: raise SystemExit(name+" differs from the reviewed answers; rotate it through change control")
+  else:
+   os.write(fd,data); os.fchown(fd,10001,10001); os.fsync(fd); os.close(fd)
 '''
         secret_source = self.sso_settings()["secret_source"]
-        script = script.replace("SECRETS_EXISTED", repr(secrets_existed))
+        relay = self.relay_enabled()
+        script = script.replace("SECRETS_EXISTED", repr(secrets_existed)).replace("RELAY", repr(relay))
+        relay_mounts = [item for key, name in RELAY_FILES.items() for item in
+                        ("--mount", f"type=bind,src={regular(self.values[key])},dst=/approval-relay/{name},readonly")] if relay else []
         run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
              "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
              "--security-opt", "no-new-privileges:true", "--mount", f"type=bind,src={self.state},dst=/state",
              "--mount", f"type=bind,src={self.secrets},dst=/secrets",
-             "--mount", f"type=bind,src={secret_source},dst=/sso-client-secret-source,readonly",
+             "--mount", f"type=bind,src={secret_source},dst=/sso-client-secret-source,readonly", *relay_mounts,
              lock["PYTHON_IMAGE"], "python", "-c", script])
         # Copy the reviewed image's bundled signatures once into the fresh persistent tree.
         run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
@@ -1009,12 +1109,12 @@ else:
             raise ValueError("valid release ID required before build")
         if (self.state / "data" / "sfss.db").exists():
             raise ValueError("build requires a fresh release state tree; existing deployment must retain its immutable image")
-        tag = "sfss-inbound-production:" + release.lower()
+        tag = self.profile["project"] + ":" + release.lower()
         run(["docker", "build", "--build-arg", f"PYTHON_IMAGE={lock['PYTHON_IMAGE']}", "-t", tag,
              "-f", HERE / "Dockerfile.core", REPO])
         lock["CORE_IMAGE"] = run(["docker", "image", "inspect", tag, "--format", "{{.Id}}"], capture=True)
         lock["CORE_IMAGE_ID"] = lock["CORE_IMAGE"]
-        updater_tag = "sfss-inbound-updater:" + release.lower()
+        updater_tag = self.profile["image_prefix"] + "-updater:" + release.lower()
         updater_iid = self.config / (".updater-iid-" + uuid.uuid4().hex)
         try:
             run(["docker", "build", "--build-arg", f"CLAMAV_IMAGE={lock['CLAMAV_IMAGE']}",
@@ -1214,7 +1314,7 @@ else:
         # 停机备份先于任何改动：核心已停止，导出的是一致的状态。
         if not backup_output:
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            backup_output = f"/var/backups/sfss-inbound/upgrade-{current['release_id']}-{new_id}-{stamp}.tar"
+            backup_output = f"{self.profile['backup_dir']}/upgrade-{current['release_id']}-{new_id}-{stamp}.tar"
         backup = self.export("backup", backup_output)
         snapshot = self.state / "changes" / ("upgrade-" + uuid.uuid4().hex)
         snapshot.mkdir(parents=True, mode=0o700)
@@ -1234,7 +1334,7 @@ else:
             self.save_lock(updated)
             self.render(updated)
             self.fingerprint()
-            self.admin("record-release-change", "--data-dir", "/srv/sfss-inbound", "--action", "upgraded",
+            self.admin("record-release-change", "--data-dir", self.data_dir, "--action", "upgraded",
                        "--previous", current["release_id"], "--release", new_id, "--backup-sha256", backup["sha256"])
             preflight = self.preflight()
             if preflight.get("status") != "ok" or not preflight.get("production_candidate"):
@@ -1303,7 +1403,7 @@ else:
         self.offline()
         problems = []
         try:
-            self.admin("record-release-change", "--data-dir", "/srv/sfss-inbound", "--action", "rolled_back",
+            self.admin("record-release-change", "--data-dir", self.data_dir, "--action", "rolled_back",
                        "--previous", str(installed), "--release", str(previous))
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             problems.append(f"the rollback is not in the audit log: {exc}")
@@ -1318,7 +1418,7 @@ else:
             raise ValueError("--username must be a single account name")
         self.lock(core=True)
         self.offline()
-        return self.admin("revoke-local-password", "--data-dir", "/srv/sfss-inbound", "--username", username)
+        return self.admin("revoke-local-password", "--data-dir", self.data_dir, "--username", username)
 
     def smtp_password(self):
         """把审批邮件的 SMTP 口令写进私有文件 secrets/smtp-password（属主 10001、权限 0400）。
@@ -1366,7 +1466,9 @@ print("ok")
                 "stored": output.stdout.strip() == b"ok"}
 
     def apply_pending_scanner_policy(self):
-        script = "import sqlite3,json; c=sqlite3.connect('file:/srv/sfss-inbound/sfss.db?mode=ro',uri=True); r=c.execute(\"SELECT value FROM system_config WHERE key='clamav_max_files'\").fetchone(); print(json.dumps({'max_files':int(r[0]) if r else None}))"
+        script = (f"import sqlite3,json; c=sqlite3.connect('file:{self.data_dir}/sfss.db?mode=ro',uri=True); "
+                  "r=c.execute(\"SELECT value FROM system_config WHERE key='clamav_max_files'\").fetchone(); "
+                  "print(json.dumps({'max_files':int(r[0]) if r else None}))")
         result = json.loads(self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script, capture=True))
         value = result.get("max_files")
         if value is None:
@@ -1502,7 +1604,7 @@ print("ok")
             raise ValueError("base images must be locked first (lock-images/build)")
         script_s3_creds = (
             "import os,stat\n"
-            "p='/run/credentials/sfss-inbound'\n"
+            f"p='{self.secrets_dir}'\n"
             "for name in ('s3-access-key','s3-secret','sso-client-secret'):\n"
             "    info=os.lstat(os.path.join(p,name))\n"
             "    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode)!=0o400:\n"
@@ -1511,7 +1613,7 @@ print("ok")
         run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
              "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE",
              "--security-opt", "no-new-privileges:true",
-             "--mount", f"type=bind,src={self.secrets},dst=/run/credentials/sfss-inbound,ro",
+             "--mount", f"type=bind,src={self.secrets},dst={self.secrets_dir},ro",
              python_image, "python", "-c", script_s3_creds])
         lock = self.lock(core=True)
         if "S3_IMAGE" not in lock:
@@ -1613,7 +1715,7 @@ print("ok")
 
     def configuration_inventory(self):
         paths = [self.config / name for name in ("core.env", "production.yar", "blue.conf", "green.conf", "red.conf", "admin.conf",
-                 "sfss-in-green-proxy.inc", "sfss-in-red-proxy.inc", "sfss-in-admin-proxy.inc", "clamd.conf", "updater-freshclam.conf",
+                 *(f"{self.proxy_prefix}-{role}-proxy.inc" for role in ("green", "red", "admin")), "clamd.conf", "updater-freshclam.conf",
                  "core-ca-bundle.pem")]
         if self.landing_enabled():
             paths.append(self.config / "landing.conf")
@@ -1702,10 +1804,10 @@ print(json.dumps(result,sort_keys=True))
                      "--mount", f"type=bind,src={self.config / (role + '.conf')},dst=/etc/nginx/nginx.conf,readonly",
                      "--mount", f"type=bind,src={self.state / 'tls' / role},dst=/etc/sfss/tls,readonly"]
         if role == "blue":
-            arguments += ["--mount", f"type=bind,src={self.state / 'socket'},dst=/run/sfss-inbound,readonly"]
+            arguments += ["--mount", f"type=bind,src={self.state / 'socket'},dst={self.run_dir},readonly"]
         elif role != "landing":
 
-            filename = f"sfss-in-{role}-proxy.inc"
+            filename = f"{self.proxy_prefix}-{role}-proxy.inc"
             arguments += ["--mount", f"type=bind,src={self.config / filename},dst=/etc/nginx/{filename},readonly"]
         run([*arguments, "--entrypoint", "nginx", lock["NGINX_IMAGE"], "-t"])
 
@@ -1755,7 +1857,7 @@ print(json.dumps(result,sort_keys=True))
                 self.compose("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio")
             result = json.loads(run(["docker", "compose", "--env-file", self.compose_env, "-f", HERE / "compose.yaml", "run", "--rm", "--no-deps",
                                      "--volume", f"{scratch}:/export", "--entrypoint", "sfss-admin", "core", command,
-                                     "--data-dir", "/srv/sfss-inbound", "--output", "/export/artifact"], capture=True))
+                                     "--data-dir", self.data_dir, "--output", "/export/artifact"], capture=True))
         finally:
             if s3:
                 self.compose("stop", "minio")
@@ -1798,7 +1900,7 @@ print(json.dumps(result,sort_keys=True))
                 "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700",
                 "--mount", f"type=bind,src={staged},dst=/archive.tar,readonly", "--mount", f"type=bind,src={destination},dst=/srv",
                 "--entrypoint", "sfss-admin", lock["CORE_IMAGE"]]
-        result = json.loads(run([*args, "restore", "--archive", "/archive.tar", "--target", "/srv/sfss-inbound",
+        result = json.loads(run([*args, "restore", "--archive", "/archive.tar", "--target", self.data_dir,
                                  "--expected-sha256", expected_sha256], capture=True))
         if "S3_IMAGE" in lock:
             # S3 部署的备份只含数据库与本地状态；载荷仍在对象存储里。恢复演练必须在能访问
@@ -1807,12 +1909,12 @@ print(json.dumps(result,sort_keys=True))
             try:
                 verification = json.loads(self.compose(
                     "run", "--rm", "--no-deps", "--volume", f"{destination}:/restore:ro", "--entrypoint", "sfss-admin",
-                    "core", "verify", "--data-dir", "/restore/sfss-inbound", capture=True))
+                    "core", "verify", "--data-dir", "/restore/sfss-" + self.direction, capture=True))
             finally:
                 self.compose("stop", "minio")
         else:
-            verification = json.loads(run([*args, "verify", "--data-dir", "/srv/sfss-inbound"], capture=True))
-        return {**result, "output":str(destination / "sfss-inbound"), "verification":verification,
+            verification = json.loads(run([*args, "verify", "--data-dir", self.data_dir], capture=True))
+        return {**result, "output":str(destination / ("sfss-" + self.direction)), "verification":verification,
                 "source_data_preserved":True, "source_archive_sha256":sha(source)}
 
     def operate(self, command, output=None, offline_images=False, compose_override=None):
@@ -1828,7 +1930,7 @@ print(json.dumps(result,sort_keys=True))
         self.lock(core=True)
         if command == "initialize":
             self.offline()
-            result = self.admin("initialize", "--data-dir", "/srv/sfss-inbound")
+            result = self.admin("initialize", "--data-dir", self.data_dir)
             if self.values.get("SFSS_STORAGE_BACKEND") == "s3":
                 self.create_s3_buckets(self.lock(core=True))
             # 全新部署：把应答文件里的来源网段记入数据库，再封存指纹（这条记录计入配置指纹）。
@@ -1867,7 +1969,7 @@ def main(argv=None):
     parser.add_argument("--management-cidrs", help="networks allowed to reach the management console (set-access-policy)")
     parser.add_argument("--landing-green-cidrs", help="source networks the landing entry sends to the green portal (set-access-policy)")
     parser.add_argument("--landing-red-cidrs", help="source networks the landing entry sends to the red portal (set-access-policy)")
-    parser.add_argument("--backup-output", help="new absolute path of the data backup taken before upgrade-release (default: /var/backups/sfss-inbound/)")
+    parser.add_argument("--backup-output", help="new absolute path of the data backup taken before upgrade-release (default: /var/backups/sfss-<direction>/)")
     parser.add_argument("--snapshot", help="snapshot directory reported by upgrade-release (rollback-release)")
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
     parser.add_argument("--zone", choices=("admin", "green", "red"))

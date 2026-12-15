@@ -858,6 +858,49 @@ class StackTests(unittest.TestCase):
             self.assertEqual("sha256:" + "f" * 64, saved[name + "_IMAGE_RELEASE_ID"])
         self.assertEqual("REL-1", result["release_id"])
 
+    def test_the_outbound_example_answers_are_accepted_by_the_same_kit(self):
+        """出站的应答样例用同一个部署包、同一套命令：方向来自 SFSS_DEPLOYMENT_MODE；审批连接器的四项要么都注释着，
+        要么一起打开。"""
+        sfss_answers = self.root / "sfss-outbound.env"
+        content = (ROOT / "deploy/docker-production-inbound/answers.outbound.env.example").read_text()
+        secret = self.root / "sso-client-secret"
+        secret.write_text(secrets.token_hex(32) + "\n")
+        secret.chmod(0o600)
+        rules = self.root / "rules.yar"
+        rules.write_text("rule empty { condition: false }\n")
+        trust = self.root / "enterprise-ca.pem"
+        trust.write_text(StandInCA(self.root / "ca").ca("Enterprise-Root")[0].read_text())
+        content = (content.replace("/srv/sfss-outbound-production", str(self.root / "state"))
+                   .replace("/etc/sfss-outbound-production/secrets", str(self.root / "secrets"))
+                   .replace("/etc/sfss-outbound-production/provisioned-tls", str(self.root / "tls"))
+                   .replace("/etc/sfss-outbound-production/stack", str(self.root / "stack"))
+                   .replace("/etc/sfss-outbound-production/enterprise-ca.pem", str(trust))
+                   .replace("/root/sfss-provision/rules/production.yar", str(rules))
+                   .replace("/root/sfss-provision/sso-client-secret", str(secret)))
+        sfss_answers.write_text(content)
+        stack = STACK.Stack(sfss_answers)
+        deployment = stack.deployment
+        self.assertEqual(("outbound", "/srv/sfss-outbound", "/run/sfss-outbound", "blue-out-sfss.internal", "sfss-out",
+                          "sfss-outbound-production", "/var/backups/sfss-outbound"),
+                         (deployment.direction, deployment.data_dir, deployment.run_dir, deployment.blue_common_name,
+                          deployment.proxy_prefix, deployment.values["COMPOSE_PROJECT_NAME"], deployment.profile["backup_dir"]))
+        self.assertEqual(["green", "red", "admin", "landing"], list(stack.ports))
+        self.assertFalse(deployment.relay_enabled())                       # 样例里连接器的四项都注释着：只走门户审批
+        pems = {}
+        for key, name in (("APPROVAL_RELAY_CA_FILE", "ca"), ("APPROVAL_RELAY_CLIENT_CERT", "crt"), ("APPROVAL_RELAY_CLIENT_KEY", "key")):
+            pems[key] = self.root / ("relay." + name)
+            pems[key].write_text("pem\n")
+        uncommented = "".join(line[1:] if line.startswith(("#SFSS_APPROVAL_RELAY_URL", "#APPROVAL_RELAY_")) else line
+                              for line in content.splitlines(True))
+        uncommented = uncommented.replace("/root/sfss-provision/relay-ca.crt", str(pems["APPROVAL_RELAY_CA_FILE"]))
+        uncommented = uncommented.replace("/root/sfss-provision/core-client.crt", str(pems["APPROVAL_RELAY_CLIENT_CERT"]))
+        uncommented = uncommented.replace("/root/sfss-provision/core-client.key", str(pems["APPROVAL_RELAY_CLIENT_KEY"]))
+        sfss_answers.write_text(uncommented)
+        deployment = STACK.Stack(sfss_answers).deployment
+        self.assertTrue(deployment.relay_enabled())                         # 四项一起打开：接连接器
+        self.assertEqual("https://10.20.30.20:8443/v1/notifications", deployment.relay_settings()["SFSS_APPROVAL_RELAY_URL"])
+        self.assertEqual(STACK.MANAGE.sha(pems["APPROVAL_RELAY_CA_FILE"]), deployment.relay_settings()["SFSS_APPROVAL_RELAY_CA_SHA256"])
+
     def test_example_answers_are_accepted_and_agree_with_the_keycloak_example(self):
         sfss_answers = self.root / "sfss.env"
         content = (ROOT / "deploy/docker-production-inbound/answers.production.env.example").read_text()

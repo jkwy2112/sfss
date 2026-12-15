@@ -564,3 +564,30 @@ cd /opt/sfss-release/sfss/deploy/docker-production-inbound
   指纹覆盖核心配置和 `system_config` 表的全部内容。除了应答文件和配置文件，管理台里的内容类型白名单、ClamAV 文件数上限
   也在其中（`admin-password` 已自行重新封存）。网络访问白名单（`access-policy` 显示的那条记录）同样在其中
   （`set-access-policy` 已自行重新封存）。上传来源网段不在其中。
+
+## 出站部署：同一个部署包，方向写在应答文件里
+
+出站系统（红区上传 → 隔离 → 扫描 → 审批 → 放行到绿区下载）与入站用**同一个部署包、同一套命令**（`stack.sh`），区别只在应答文件：
+
+- 以 `answers.outbound.env.example` 为模板，其中 `SFSS_DEPLOYMENT_MODE=outbound`。不写这一项时按入站处理，已有的入站应答文件不必改动。
+- 方向决定容器内的路径（`/srv/sfss-outbound`、`/run/sfss-outbound`、`/run/credentials/sfss-outbound`）、蓝区内部主机名
+  （`blue-out-sfss.internal`）、网关模板（`*-outbound.conf` 与 `sfss-out-*-proxy.inc`）、默认项目名（`sfss-outbound-production`）、
+  镜像前缀与备份目录（`/var/backups/sfss-outbound/`）。写成别的值直接拒绝。
+- 证书、身份（Keycloak）、网络与镜像各步与入站完全相同；三个门户的主机名与端口按实际填写。`verify` 的路由隔离检查按方向
+  反过来：上传区（红区）边缘没有下载接口，下载区（绿区）边缘没有上传接口。
+- 核心在生产模式下只接受本方向的数据：出站数据库里一旦出现入站记录（或反过来），启动即拒绝。不要把入站的状态目录给出去站使用。
+
+**审批连接器（可选）**：审批人可以只在门户里处理待办（管理台「审批流程」配置级别与审批人）。要让他们在企业微信、飞书或邮件里的
+处理页上批准 / 驳回，需要：
+
+1. 按 `deploy/approval-connector/README.md` 在出网区部署连接器；
+2. 在应答文件里一起填写 `SFSS_APPROVAL_RELAY_URL`、`APPROVAL_RELAY_CA_FILE`、`APPROVAL_RELAY_CLIENT_CERT`、
+   `APPROVAL_RELAY_CLIENT_KEY`（四个要么都填，要么都不填）。部署时三个 PEM 被复制进秘密目录（属主变为服务账号、0400），
+   两把 HMAC 密钥自动生成，证书摘要写进核心配置并在启动时核对；原始密钥值与自带路径不能写在应答里；
+3. 把连接器的出网地址加进 `SFSS_ADMIN_SOURCE_CIDRS`（全新部署）或 `stack.sh set-access-policy`（已有部署）——它的回传经管理面网关到达核心；
+4. 部署完成后在管理台「审批流程」里启用企业微信 / 飞书或填写处理页地址；邮件里的处理链接还需要 SMTP（`stack.sh smtp-password`）。
+
+**验证状态**：这条路径的单元测试覆盖了按方向渲染的全部产物（核心配置、网关与代理片段、compose 变量、连接器材料的准备与校验），
+出站的网关模板与入站对齐了心跳、Host 透传、病毒库离线上传与“停止扫描”。**Docker 冒烟（`smoke.sh`）目前仍只按入站跑**：
+各阶段（上传、下载、策略、升级）写的是入站流程，还没有出站版本；第一次出站部署前要按 `docs/DOCKER_INBOUND_ACCEPTANCE.md`
+的验收项人工走一遍，或先把冒烟改造成按方向运行。
