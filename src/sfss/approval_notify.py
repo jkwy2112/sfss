@@ -134,7 +134,7 @@ def flush(store, settings, now: int = None, limit: int = 20, summarizer=None, co
                 return stats
     connector = connector or ApprovalConnector(settings)
     for row in plan:
-        transfer = store.one("SELECT id, filename, uploader, size, created_at, purpose, media_type, classification, type_known, "
+        transfer = store.one("SELECT id, filename, uploader, size, sha256, created_at, purpose, media_type, classification, type_known, "
                              "type_conflict, storage_path, approval_actor, approval_comment, approval_expires_at "
                              "FROM outbound_transfers WHERE id=?", (row["request_id"],))
         detail = detail_for(store, row, transfer, summarizer)

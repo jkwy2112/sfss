@@ -90,6 +90,20 @@ class ApprovalConnectorTests(unittest.TestCase):
         return {(row["kind"], row["recipient"]): row for row in self.notifications(transfer_id)}
 
     # ---- 通知：渠道、内容与签名 ---------------------------------------------------------------------
+    def test_the_notice_carries_the_files_sha256(self):
+        """卡片、邮件、处理页里带上文件的 SHA-256（2026-12-17 提出）：审批人据此核对批准的到底是哪一个文件，
+        放行后下载方可以逐位比对。它排在大小之后、类型之前；没有或不像摘要的值不写。"""
+        from sfss import approval_notice
+        transfer = {"id": "t1", "filename": "notes.txt", "uploader": "alice", "size": 23, "created_at": 1700000000,
+                    "sha256": "AB" * 32}
+        lines = approval_notice.build("pending", transfer, {})["lines"]
+        self.assertIn("SHA-256：" + "ab" * 32, lines)                                  # 统一成小写
+        self.assertEqual("文件大小", [line.split("：")[0] for line in lines][lines.index("SHA-256：" + "ab" * 32) - 1])
+        self.assertEqual("文件类型", [line.split("：")[0] for line in lines][lines.index("SHA-256：" + "ab" * 32) + 1])
+        for value in ("", None, "not-a-hash", "ab" * 31):
+            self.assertFalse(any(line.startswith("SHA-256：") for line in
+                                 approval_notice.build("pending", {**transfer, "sha256": value}, {})["lines"]), value)
+
     def test_notifications_go_through_the_connector_with_the_shape_of_the_file_never_its_content(self):
         self.enable_connector()
         self.use_workflow(channels={"wecom": True})
@@ -106,7 +120,8 @@ class ApprovalConnectorTests(unittest.TestCase):
         text = "\n".join(notice["lines"])
         self.assertIn("申请编号：" + approval_workflow.reference_code(transfer["id"], transfer["created_at"]), text)
         self.assertIn("待你审批的外发申请：design.txt", notice["title"])
-        for expected in ("文件名称：design.txt", "申请人：alice", "文件类型：纯文本（text/plain，.txt）",
+        for expected in ("文件名称：design.txt", "申请人：alice", "SHA-256：" + transfer["sha256"],
+                         "文件类型：纯文本（text/plain，.txt）",
                          "文件结构：1 行文本", "当前级别：部门主管（第 1/2 级）", "待处理的审批人：approver1、approver2",
                          "审批时限："):
             self.assertIn(expected, text)

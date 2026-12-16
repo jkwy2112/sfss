@@ -1,14 +1,17 @@
 """一份审批通知的内容：与渠道无关，邮件、企业微信、飞书和处理页都用同一份。
 
-通知里只有审批人判断申请要看的证据——申请编号、文件名、申请人、大小、文件类型与结构摘要（structure.py 的
+通知里只有审批人判断申请要看的证据——申请编号、文件名、申请人、大小、SHA-256、文件类型与结构摘要（structure.py 的
 “形状”）、外发用途、级别、时限——以及处理人的决定与意见。文件的正文、单元格、十六进制转储永远不在这里。
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Dict, List
 
 from . import approval_workflow, structure
+
+SHA256 = re.compile(r"[0-9a-f]{64}")       # 文件的摘要：64 位十六进制，别的样子不写进通知
 
 SUBJECTS = {
     "pending": "待你审批的外发申请",
@@ -34,8 +37,11 @@ def build(kind: str, transfer: Dict, detail: Dict) -> Dict:
         lines.append(f"申请编号：{reference}")
     lines += [f"文件名称：{transfer.get('filename', '')}",
               f"申请人：{transfer.get('uploader', '')}",
-              f"文件大小：{structure.human_size(transfer.get('size') or 0)}（{transfer.get('size', 0)} 字节）",
-              f"文件类型：{detail.get('file_type') or structure.file_type(transfer)}"]
+              f"文件大小：{structure.human_size(transfer.get('size') or 0)}（{transfer.get('size', 0)} 字节）"]
+    digest = SHA256.fullmatch(str(transfer.get("sha256") or "").strip().lower())
+    if digest:                                  # 审批人据此核对批准的到底是哪一个文件；放行后下载方可逐位比对
+        lines.append(f"SHA-256：{digest.group(0)}")
+    lines.append(f"文件类型：{detail.get('file_type') or structure.file_type(transfer)}")
     if detail.get("facts"):
         lines.append("文件结构：" + "；".join(detail["facts"]))
     lines.append(f"申请时间：{clock(transfer.get('created_at'))}")
