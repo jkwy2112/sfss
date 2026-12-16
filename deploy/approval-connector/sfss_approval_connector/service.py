@@ -32,6 +32,20 @@ def backoff(attempts: int) -> int:
     return min(1800, 5 * 2 ** max(0, attempts - 1))
 
 
+
+def receipt(title: str, reference: str, decision: str, ok: bool, error: str = "") -> str:
+    """IM 里回给审批人的处理结果。
+
+    通知的标题是“事项：文件名”（提醒、下一级审批的更长），回执里只说文件名：2026-12-17 首次真实联调时，
+    回执把“已批准：”直接拼在标题前面，读作“已批准：待你审批的外发申请：飞书审批测试.txt”。
+    """
+    subject, _separator, name = title.rpartition("：")
+    what = name or title
+    word = "驳回" if decision == "rejected" else "批准"
+    if ok:
+        return f"已{word}：{what}\n申请编号 {reference or '—'}。"
+    return f"没有{word}成功（{failure_text(error)}）：{what}"
+
 class Connector:
     def __init__(self, store: Store, core, *, submit_key: str, clock=time.time, skew: int = 300):
         if len(submit_key) < 32:
@@ -282,9 +296,7 @@ class Connector:
         self.store.execute("DELETE FROM pending_rejections WHERE token=?", (row["token"],))
         if notice["channel"] == "email" or not notice["address"]:
             return                                                   # 处理页的结果显示在页面上
-        word = "已驳回" if row["decision"] == "rejected" else "已批准"
-        text = (f"{word}：{notice['title']}\n申请编号 {notice['reference'] or '—'}。"
-                if ok else f"没有{('驳回' if row['decision'] == 'rejected' else '批准')}成功（{failure_text(error)}）：{notice['title']}")
+        text = receipt(notice["title"], notice["reference"], row["decision"], ok, error)
         reply = self.replies.get(notice["channel"])
         if reply:
             try:

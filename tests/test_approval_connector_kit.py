@@ -39,12 +39,13 @@ from sfss_approval_connector.channels import base as channel_base        # noqa:
 from sfss_approval_connector.channels.feishu import FeishuChannel, RedactSessionCredentials, message_card  # noqa: E402
 from sfss_approval_connector.channels.feishu import quiet_sdk_log, redact_session_credentials  # noqa: E402
 from sfss_approval_connector.channels.wecom import WeComChannel, interaction_card  # noqa: E402
-from sfss_approval_connector.service import Connector                    # noqa: E402
+from sfss_approval_connector.service import Connector, receipt           # noqa: E402
 from sfss_approval_connector.store import Store                          # noqa: E402
 
 SUBMIT_KEY, CALLBACK_KEY = "s" * 32, "c" * 32
 TOKEN = "T" * 32                      # 协议要求 16..128 个安全字符
 TITLE = "待你审批的外发申请：layout.gds"
+FILE = "layout.gds"
 WAITING_FOR_REASON = "请直接回复一条消息写明驳回原因（15 分钟内有效）；不回复就不会驳回。"
 # 只给测试用的一次性自签证书与私钥（P-256，2026-12 生成，不保护任何东西）：构造 TLS 上下文时要能解析的 PEM
 TEST_CERT = """-----BEGIN CERTIFICATE-----
@@ -221,6 +222,21 @@ class ProtocolTests(unittest.TestCase):
 
 
 class ServiceTests(unittest.TestCase):
+    def test_the_receipt_names_the_file_not_the_requests_title(self):
+        """IM 里回给审批人的结果只说文件名。2026-12-17 首次真实联调时，它把“已批准：”直接拼在通知的标题前面，
+        读作“已批准：待你审批的外发申请：飞书审批测试.txt”。提醒、下一级审批的标题更长，文件名在最后一段。"""
+        reference = "SFSS-20261217-0D74DC320707"
+        for title in ("待你审批的外发申请：飞书审批测试.txt", "提醒：外发申请仍在等你审批：飞书审批测试.txt",
+                      "外发申请进入下一级审批：飞书审批测试.txt"):
+            with self.subTest(title=title):
+                self.assertEqual("已批准：飞书审批测试.txt\n申请编号 " + reference + "。",
+                                 receipt(title, reference, "approved", True))
+                self.assertEqual("已驳回：飞书审批测试.txt\n申请编号 " + reference + "。",
+                                 receipt(title, reference, "rejected", True))
+        self.assertEqual("没有批准成功（这条申请已经处理过或已失效）：飞书审批测试.txt",
+                         receipt("待你审批的外发申请：飞书审批测试.txt", reference, "approved", False, "409 gone"))
+        self.assertEqual("已批准：layout.gds\n申请编号 —。", receipt("layout.gds", "", "approved", True))   # 没有编号、标题里没有冒号
+
     def test_registration_is_idempotent_and_refuses_channels_the_connector_cannot_deliver(self):
         connector, _ = make_connector()
         self.assertEqual({"accepted": True, "duplicate": False}, connector.register_notice(notice_payload()))
@@ -278,7 +294,7 @@ class ServiceTests(unittest.TestCase):
                          (event["type"], event["token"], event["decision"], event["channel"], event["actor"], event["version"]))
         self.assertRegex(event["event_id"], r"^dec-[0-9a-f]{32}$")
         self.assertEqual("decided", connector.notice(TOKEN)["state"])
-        self.assertEqual([("zhangsan", "userid", "已批准：" + TITLE + "\n申请编号 SFSS-20261215-A1B2C3D4E5F6。")], connector.channels["wecom"].texts)
+        self.assertEqual([("zhangsan", "userid", "已批准：" + FILE + "\n申请编号 SFSS-20261215-A1B2C3D4E5F6。")], connector.channels["wecom"].texts)
         self.assertEqual((False, "这条申请已经处理过了"), connector.card_decision("wecom", "zhangsan", card_id, "rejected"))
 
     def test_rejecting_from_a_card_waits_for_a_reason_and_a_cancelled_rejection_never_reaches_the_core(self):
@@ -294,7 +310,7 @@ class ServiceTests(unittest.TestCase):
         connector.card_decision("wecom", "zhangsan", card_id, "rejected")
         self.assertEqual("已收到驳回原因，正在处理。", connector.handle_text("wecom", "zhangsan", "  含内部项目代号，请脱敏后重提 "))
         self.assertEqual([("rejected", "含内部项目代号，请脱敏后重提")], [(event["decision"], event["comment"]) for event in core.events])
-        self.assertEqual("已驳回：" + TITLE + "\n申请编号 SFSS-20261215-A1B2C3D4E5F6。", connector.channels["wecom"].texts[0][2])
+        self.assertEqual("已驳回：" + FILE + "\n申请编号 SFSS-20261215-A1B2C3D4E5F6。", connector.channels["wecom"].texts[0][2])
         self.assertEqual(0, connector.store.one("SELECT COUNT(*) AS n FROM pending_rejections")["n"])
 
     def test_clicks_on_a_card_sent_by_email_address_are_tied_to_that_exact_message(self):
@@ -320,7 +336,7 @@ class ServiceTests(unittest.TestCase):
         row = connector.store.one("SELECT * FROM decisions")
         self.assertEqual(("failed", "409 this decision link is no longer valid"), (row["state"], row["last_error"]))
         self.assertEqual("closed", connector.notice(TOKEN)["state"])
-        self.assertIn("没有批准成功（这条申请已经处理过或已失效）：" + TITLE, connector.channels["wecom"].texts[0][2])
+        self.assertIn("没有批准成功（这条申请已经处理过或已失效）：" + FILE, connector.channels["wecom"].texts[0][2])
         connector.flush()
         self.assertEqual(1, len(core.events))                                              # 明确拒绝的不再重试
         connector, _ = make_connector(answers=[(200, {"status": "duplicate"})])
