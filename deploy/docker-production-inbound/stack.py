@@ -29,6 +29,7 @@
 import argparse
 import getpass
 import importlib.util
+import ipaddress
 import json
 import os
 import shutil
@@ -58,6 +59,11 @@ DeployError, log, step, require, sh = COMMON.DeployError, COMMON.log, COMMON.ste
 PUBLIC_ROLES = ("green", "red", "admin", "landing")       # 企业 CA 签发、由浏览器访问的证书
 ZONE_ROLES = ("green", "red", "admin")
 GATEWAY_COMMON_NAMES = {zone: f"sfss-{zone}-gateway" for zone in ZONE_ROLES}
+# 网络访问白名单的三个名单：命令行上整体替换用的选项名、数据库里的字段、显示时的名称。增量修改的选项是
+# --add-<选项名> / --remove-<选项名>。放在模块级：命令行注册选项时不依赖 Stack 类（测试会把它换成假对象）。
+ACCESS_LISTS = {"management": ("management-cidrs", "management_source_cidrs", "管理台，以及统一入口的 /admin"),
+                "landing_green": ("landing-green-cidrs", "landing_green_cidrs", "统一入口首页导向绿区门户"),
+                "landing_red": ("landing-red-cidrs", "landing_red_cidrs", "统一入口首页导向红区门户")}
 BLUE_COMMON_NAME = "blue-in-sfss.internal"       # 入站部署的蓝区内部主机名；出站部署是 blue-out-sfss.internal（见 manage.direction_profile）
 INTERNAL_FILES = {"blue": ("server.pem", "server-key.pem", "client-ca.pem", "client-ca.crl.pem"),
                   **{zone: ("client.pem", "client-key.pem", "blue-ca.pem", "blue-ca.crl.pem") for zone in ZONE_ROLES}}
@@ -635,37 +641,65 @@ class Stack:
         else:
             log("  尚未写入数据库：当前使用部署应答文件里的初始值")
 
-    def set_access_policy(self, management, landing_green, landing_red, confirmed):
+    def set_access_policy(self, management, landing_green, landing_red, confirmed, add=None, remove=None):
         """修改网络访问白名单：只有本机的 root 可以执行。
 
+        每个名单（管理来源、统一入口的绿区来源、红区来源）都可以单独改：整体替换用 --<名字>-cidrs 给出完整名单；
+        只加减几个网段用 --add-<名字>-cidrs / --remove-<名字>-cidrs，没提到的网段保持不变。几个名单可以写在同一条
+        命令里，服务只重启一次。同一个名单不能既整体替换又增量修改。
         写入数据库 → 用数据库记录重新渲染网关与核心配置 → 重新封存配置指纹 → 启动并等待健康。服务中断约 1 到 2 分钟。
         """
         require(os.geteuid() == 0,
                 "set-access-policy must be run as root on this host: the access policy can only be changed on the host")
-        require(management is not None or landing_green is not None or landing_red is not None,
-                "nothing to change: pass --management-cidrs and/or both --landing-green-cidrs and --landing-red-cidrs")
-        require((landing_green is None) == (landing_red is None),
-                "the landing source networks change together: pass both --landing-green-cidrs and --landing-red-cidrs")
+        add, remove = add or {}, remove or {}
+        given = {"management": management, "landing_green": landing_green, "landing_red": landing_red}
+        require(any(value is not None for value in given.values()) or any(add.values()) or any(remove.values()),
+                "nothing to change: pass --management-cidrs / --landing-green-cidrs / --landing-red-cidrs (whole lists), or "
+                "--add-management-cidrs / --remove-management-cidrs etc. (single networks)")
+        # 所有校验都在停服之前做：命令行上的值不合法、要减的网段不在名单里、改完两个名单重叠、管理来源变空，
+        # 都直接报错并保持现状，不让一次笔误白白造成一次重启。
         current = self.manage("show-access-policy", output=True)
         require(current.get("recorded"), "no access policy is recorded in the database; deploy first")
 
-        def split(text):
-            return [value.strip() for value in text.split(",") if value.strip()]
+        def canonical(text):
+            try:
+                return str(ipaddress.ip_network(str(text).strip(), strict=False))
+            except ValueError as exc:
+                raise COMMON.DeployError(f"invalid network: {text.strip()!r} ({exc})") from None
 
-        after = {"management_source_cidrs": split(management) if management is not None else current["management_source_cidrs"],
-                 "landing_green_cidrs": split(landing_green) if landing_green is not None else current["landing_green_cidrs"],
-                 "landing_red_cidrs": split(landing_red) if landing_red is not None else current["landing_red_cidrs"]}
-        rows = (("管理台，以及统一入口的 /admin", "management_source_cidrs"),
-                ("统一入口首页导向绿区门户", "landing_green_cidrs"),
-                ("统一入口首页导向红区门户", "landing_red_cidrs"))
+        def split(text):
+            return [canonical(value) for value in text.split(",") if value.strip()]
+
+        before, after, passed, touched = {}, {}, {}, {}
+        for name, (option, field, _label) in ACCESS_LISTS.items():
+            adds = split(add.get(name, "")) if add.get(name) else []
+            removes = split(remove.get(name, "")) if remove.get(name) else []
+            require(given[name] is None or not (adds or removes),
+                    f"--{option} replaces the whole list: do not combine it with --add-{option} / --remove-{option}")
+            before[field] = [canonical(value) for value in current[field]]
+            after[field] = split(given[name]) if given[name] is not None else list(before[field])
+            for network in removes:
+                require(network in after[field],
+                        f"--remove-{option}: {network} is not in the list, which holds: {', '.join(after[field]) or '—'}")
+                after[field].remove(network)
+            for network in adds:
+                if network not in after[field]:
+                    after[field].append(network)
+            touched[name] = given[name] is not None or adds or removes
+            passed[name] = given[name] is not None or after[field] != before[field]   # 没给也没变的名单不传给 manage
+        require(after["management_source_cidrs"], "the management source networks must keep at least one network")
+        for green in after["landing_green_cidrs"]:
+            for red in after["landing_red_cidrs"]:
+                if ipaddress.ip_network(green).overlaps(ipaddress.ip_network(red)):
+                    raise COMMON.DeployError(f"the landing green and red source networks must not overlap: {green} is in both lists")
         log("网络访问白名单（带 * 的是本次要改的）：")
-        for label, field in rows:
-            changed = after[field] != current[field]
+        for _name, (option, field, label) in ACCESS_LISTS.items():
+            changed = after[field] != before[field]
             log(f"  {'*' if changed else ' '} {label}")
-            log(f"      现在：{', '.join(current[field]) or '—'}")
+            log(f"      现在：{', '.join(before[field]) or '—'}")
             if changed:
                 log(f"      改为：{', '.join(after[field]) or '—'}")
-        if not any(after[field] != current[field] for _, field in rows):
+        if not any(after[field] != before[field] for field in after):
             log("没有变化：数据库里的记录已经是这个值。")
             return None
         if not confirmed:
@@ -676,9 +710,8 @@ class Stack:
         self.stop()
         step("把白名单写入数据库，并重新渲染网关与核心配置")
         flags = []
-        for option, value in (("--management-cidrs", management), ("--landing-green-cidrs", landing_green),
-                              ("--landing-red-cidrs", landing_red)):
-            if value is not None: flags += [option, value]
+        for name, (option, field, _label) in ACCESS_LISTS.items():
+            if passed[name]: flags += [f"--{option}", ",".join(after[field])]
         result = self.manage("set-access-policy", *flags, output=True)
         # 这条记录计入配置指纹：不重新封存，预检会拒绝启动。
         step("重新封存配置指纹")
@@ -781,7 +814,7 @@ COMMANDS = {
     "smtp-password": "设置或更换审批邮件的 SMTP 口令（只能在主机上执行；交互式输入两遍；写入私有文件，不用重启）",
     "revoke-local-password": "撤销一个账号的本地口令：--username <账号>（此后只能经企业 SSO 登录）",
     "access-policy": "显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段；网页只读）",
-    "set-access-policy": "修改网络访问白名单（只能以 root 在本机执行）：--management-cidrs 与/或 --landing-green-cidrs + --landing-red-cidrs；写入数据库、重新渲染并重启",
+    "set-access-policy": "修改网络访问白名单（只能以 root 在本机执行）：每个名单可以单独改——整体替换用 --management-cidrs / --landing-green-cidrs / --landing-red-cidrs，只加减几个网段用 --add-… / --remove-…；写入数据库、重新渲染并重启",
     "upgrade-release": "更换发布包而不重置数据（原地升级，只能以 root 在本机执行）：--image-lock <新发布包的 images.lock.json> --expected-sha256 <摘要>；停机备份、换核心镜像、重新渲染封存、启动并验证，未通过验证自动回退",
 }
 
@@ -827,7 +860,10 @@ def main(argv=None):
         if name == "set-access-policy":
             sub.add_argument("--management-cidrs", help="comma-separated networks allowed to reach the management console and /admin on the landing entry")
             sub.add_argument("--landing-green-cidrs", help="comma-separated source networks the landing entry sends to the green portal")
-            sub.add_argument("--landing-red-cidrs", help="comma-separated source networks the landing entry sends to the red portal")
+            sub.add_argument("--landing-red-cidrs", help="comma-separated source networks the landing entry sends to the red portal (replaces the whole list)")
+            for list_name, (option, _field, _label) in ACCESS_LISTS.items():
+                sub.add_argument(f"--add-{option}", help=f"comma-separated networks to add to the {list_name.replace('_', ' ')} list; the rest of the list is kept")
+                sub.add_argument(f"--remove-{option}", help=f"comma-separated networks to remove from the {list_name.replace('_', ' ')} list; the rest of the list is kept")
             sub.add_argument("--yes", action="store_true", help="apply without the interactive confirmation")
         if " " in name:
             group, action = name.split()
@@ -880,7 +916,10 @@ def main(argv=None):
         elif args.command == "access-policy":
             stack.access_policy()
         elif args.command == "set-access-policy":
-            stack.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs, args.yes)
+            add = {name: getattr(args, "add_" + option.replace("-", "_")) for name, (option, _f, _l) in ACCESS_LISTS.items()}
+            remove = {name: getattr(args, "remove_" + option.replace("-", "_")) for name, (option, _f, _l) in ACCESS_LISTS.items()}
+            extra = {key: value for key, value in (("add", add), ("remove", remove)) if any(value.values())}
+            stack.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs, args.yes, **extra)
         elif args.command == "upgrade-release":
             stack.upgrade_release(args.image_lock, args.expected_sha256, args.backup_output, args.yes)
     except DeployError as exc:

@@ -614,12 +614,43 @@ class StackTests(unittest.TestCase):
             calls.clear()
             with self.assertRaisesRegex(COMMON.DeployError, "refusing to change"):   # 非交互且没有 --yes
                 stack.set_access_policy("10.9.0.0/16", None, None, False)
-            with self.assertRaisesRegex(COMMON.DeployError, "together"):
-                stack.set_access_policy(None, "10.1.0.0/16", None, True)
             with self.assertRaisesRegex(COMMON.DeployError, "nothing to change"):
                 stack.set_access_policy(None, None, None, True)
-            self.assertEqual([("show-access-policy", ())], calls)              # 被拒绝的修改既不写入也不重启
+            with self.assertRaisesRegex(COMMON.DeployError, "must not overlap: 10.20.0.0/16"):
+                stack.set_access_policy(None, "10.20.0.0/16", None, True)       # 改绿区时压到了现有的红区名单
+            self.assertEqual([("show-access-policy", ())] * 2, calls)          # 被拒绝的修改既不写入也不重启
             calls.clear()
+            stack.set_access_policy(None, None, "10.30.0.0/16", True)           # 只改红区：绿区名单原样保留，不用再抄一遍
+            self.assertEqual([("show-access-policy", ()), ("set-access-policy", ("--landing-red-cidrs", "10.30.0.0/16")),
+                              ("fingerprint", ()), ("up", ())], calls)
+            calls.clear()
+            # 增量修改：只写出要加、要减的网段，其余保持不变；几个名单可以写在同一条命令里，只重启一次
+            stack.set_access_policy(None, None, None, True, add={"management": "10.13.13.156/32", "landing_red": "10.31.0.0/16"})
+            self.assertEqual([("show-access-policy", ()),
+                              ("set-access-policy", ("--management-cidrs", "10.20.10.0/24,10.13.13.156/32",
+                                                     "--landing-red-cidrs", "10.20.0.0/16,10.31.0.0/16")),
+                              ("fingerprint", ()), ("up", ())], calls)
+            calls.clear()
+            stack.set_access_policy(None, None, None, True, remove={"landing_green": "10.10.0.0/16"})
+            self.assertEqual([("show-access-policy", ()), ("set-access-policy", ("--landing-green-cidrs", "")),
+                              ("fingerprint", ()), ("up", ())], calls)
+            calls.clear()
+            # 以下都在停服之前被拒绝（或确认没有变化）：既不写入也不重启
+            for args, kind, payload, message in (
+                    ((None, None, None, True), "remove", {"landing_green": "10.99.0.0/16"}, "is not in the list"),
+                    ((None, None, None, True), "add", {"management": "10.11.13.5/40"}, "invalid network"),
+                    ((None, None, None, True), "add", {"landing_red": "10.10.0.0/16"}, "must not overlap"),
+                    ((None, None, None, True), "remove", {"management": "10.20.10.0/24"}, "at least one network"),
+                    (("10.0.0.0/8", None, None, True), "add", {"management": "10.9.0.0/16"}, "replaces the whole list"),
+                    ((None, None, None, True), "add", {"management": "10.20.10.0/24"}, None)):      # 已经有了：没有变化
+                with self.subTest(kind=kind, payload=payload):
+                    if message:
+                        with self.assertRaisesRegex(COMMON.DeployError, message):
+                            stack.set_access_policy(*args, **{kind: payload})
+                    else:
+                        self.assertIsNone(stack.set_access_policy(*args, **{kind: payload}))
+                    self.assertEqual([("show-access-policy", ())], calls)
+                    calls.clear()
             stack.access_policy()
         self.assertEqual([("show-access-policy", ())], calls)
 
@@ -632,6 +663,11 @@ class StackTests(unittest.TestCase):
             self.assertEqual(0, STACK.main(["--env", "answers", "set-access-policy", "--landing-green-cidrs", "10.1.0.0/16",
                                             "--landing-red-cidrs", "10.2.0.0/16"]))
             factory.return_value.set_access_policy.assert_called_with(None, "10.1.0.0/16", "10.2.0.0/16", False)
+            self.assertEqual(0, STACK.main(["--env", "answers", "set-access-policy", "--add-management-cidrs", "10.9.0.0/16",
+                                            "--remove-landing-red-cidrs", "10.2.0.0/16", "--yes"]))
+            factory.return_value.set_access_policy.assert_called_with(
+                None, None, None, True, add={"management": "10.9.0.0/16", "landing_green": None, "landing_red": None},
+                remove={"management": None, "landing_green": None, "landing_red": "10.2.0.0/16"})
 
     def test_release_upgrade_is_root_only_and_rolls_back_when_the_new_release_does_not_verify(self):
         """更换发布包而不重置数据只能在主机上以 root 执行：停服 → 停机备份并换核心镜像 → 启动并验证；

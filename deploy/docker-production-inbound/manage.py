@@ -741,9 +741,7 @@ for name in ('server.pem','server-key.pem'):
                                     if landing_red is not None else None),
         }
         if all(value is None for value in changes.values()):
-            raise ValueError("nothing to change: pass --management-cidrs and/or both --landing-green-cidrs and --landing-red-cidrs")
-        if (changes["--landing-green-cidrs"] is None) != (changes["--landing-red-cidrs"] is None):
-            raise ValueError("the landing source networks change together: pass both --landing-green-cidrs and --landing-red-cidrs")
+            raise ValueError("nothing to change: pass --management-cidrs and/or --landing-green-cidrs and/or --landing-red-cidrs")
         lock = self.lock(core=True)
         self.offline()
         current = self.admin("show-access-policy", "--data-dir", self.data_dir)

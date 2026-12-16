@@ -131,24 +131,34 @@
 
 **改网络访问白名单（主机命令）**
 
+三个名单（谁能打开管理台、统一入口的绿区来源、红区来源）可以分别改。只加减几个网段时用最省事的写法，不用重写整个名单：
+
 ```bash
 # 查看当前记录
 ./stack.sh --env /root/sfss-answers.env access-policy
 
-# 改管理来源网段（谁能打开管理台）
+# 管理台：加一个允许访问的地址
 ./stack.sh --env /root/sfss-answers.env set-access-policy \
-    --management-cidrs 10.11.70.0/24,10.13.70.0/24,10.13.13.156/32
+    --add-management-cidrs 10.13.13.156/32
 
-# 改统一入口的来源网段（两项必须一起给）
+# 红区来源：去掉一个网段、加一个网段（绿区来源不动）
 ./stack.sh --env /root/sfss-answers.env set-access-policy \
-    --landing-green-cidrs 10.11.14.0/24 \
-    --landing-red-cidrs 10.13.24.0/24
+    --remove-landing-red-cidrs 10.11.15.0/24 \
+    --add-landing-red-cidrs 10.13.15.0/24
 ```
 
+| 想改哪个名单 | 整体替换 | 只加 | 只减 |
+|---|---|---|---|
+| 谁能打开管理台 | `--management-cidrs` | `--add-management-cidrs` | `--remove-management-cidrs` |
+| 统一入口送到绿区门户的来源 | `--landing-green-cidrs` | `--add-landing-green-cidrs` | `--remove-landing-green-cidrs` |
+| 统一入口送到红区门户的来源 | `--landing-red-cidrs` | `--add-landing-red-cidrs` | `--remove-landing-red-cidrs` |
+
 - 命令先列出修改前后的值（带 `*` 的是这次要改的），输入 `yes` 才执行；脚本里可以加 `--yes`。
-- **给出的名单会整体替换，不是追加。** 想加一个网段，要把原来的一起写上。
-- 没给出的选项保持不变。多个网段用英文逗号分隔；单个地址按 /32 处理。
-- 改管理来源之前，确认自己所在的网段仍在名单里，否则改完管理台就打不开了，只能回到主机上再改回来。
+- 不带 `add` / `remove` 的参数是**整体替换**：写什么，名单就是什么。只想加减时用带 `add` / `remove` 的。
+- 几个名单可以写在同一条命令里，服务只重启一次。同一个名单不能既整体替换又加减。
+- 多个网段用英文逗号分隔；单个地址按 /32 处理。
+- 管理来源不能改成空的；改它之前确认自己所在的网段仍在名单里，否则改完管理台就打不开了，只能回到主机上再改回来。
+- 要减的网段不在名单里、改完绿区红区两个名单有重叠，命令直接报错，不会停服。
 - 改完服务会自动重启。渲染失败会自动回滚。命令结束后再执行一次 `verify` 留证。
 - 改应答文件里的对应项**没有用**：部署后以数据库记录为准。
 

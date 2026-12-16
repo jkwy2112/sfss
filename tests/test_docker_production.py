@@ -511,7 +511,6 @@ class ProductionDeploymentTests(unittest.TestCase):
              patch.object(deployment, "admin", return_value=current) as admin:
             for arguments, message in ((dict(management="0.0.0.0/0"), "all IPv4 or IPv6"),
                                        (dict(management="10.20.10.300"), "invalid network"),
-                                       (dict(landing_green="10.1.0.0/16"), "together"),
                                        (dict(), "nothing to change")):
                 with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, message):
                     deployment.set_access_policy(**arguments)
@@ -532,6 +531,27 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertIn("allow 10.13.13.156/32;", (deployment.config / "admin.conf").read_text())
         self.assertEqual({key: current[key] for key in ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")}, result["before"])
         self.assertTrue((Path(result["snapshot"]) / "config" / "core.env").is_file())
+
+    def test_one_landing_source_list_can_be_changed_on_its_own_and_keeps_the_other(self):
+        """绿区、红区两个名单可以只改其中一个：没给出的那个沿用数据库里的现值，命令只带给出的那一项；
+        重新渲染用的是合并后的两个名单（统一入口按来源网段决定把访客送到哪个门户）。"""
+        deployment, lock, fake = self.access_policy_fixture()
+        self.initialized(deployment)
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"],
+                   "landing_green_cidrs": ["10.10.0.0/16"], "landing_red_cidrs": ["10.20.0.0/16"]}
+        changed = {**current, "landing_red_cidrs": ["10.30.0.0/16", "10.31.0.0/16"]}
+        replies = iter([current, {"status": "updated", "access_policy": changed}, changed])
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", side_effect=fake), patch.object(deployment, "landing_enabled", return_value=True), \
+             patch.object(DEPLOY, "landing_config", return_value="landing {}") as landing, \
+             patch.object(deployment, "admin", side_effect=lambda *args: next(replies)) as admin:
+            result = deployment.set_access_policy(landing_red="10.30.0.0/16, 10.31.0.0/16")
+        self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--landing-red-cidrs", "10.30.0.0/16,10.31.0.0/16"),
+                         admin.call_args_list[1].args)                        # 只带给出的那一项
+        probed = landing.call_args.args[0]
+        self.assertEqual(("10.10.0.0/16", "10.30.0.0/16,10.31.0.0/16"),                       # 渲染用合并后的名单
+                         (probed["LANDING_GREEN_CIDRS"], probed["LANDING_RED_CIDRS"]))
+        self.assertEqual(["10.20.0.0/16"], result["before"]["landing_red_cidrs"])
 
     def test_set_access_policy_rolls_back_when_re_rendering_fails(self):
         deployment, lock, fake = self.access_policy_fixture()
