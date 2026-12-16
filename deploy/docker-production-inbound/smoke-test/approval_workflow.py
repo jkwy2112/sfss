@@ -3,7 +3,8 @@
 What has to work in every deployment is exercised for real:
 
 * the management console reads and saves the workflow definition through the admin gateway, with a cookie
-  session exactly as a browser does;
+  session exactly as a browser does; the approval entrances are at their defaults (the portal an approved
+  file lands at may handle approvals, the portal it was submitted from may not — flow.py exercises the rule);
 * ``manage.sh smtp-password`` (what ``stack.sh smtp-password`` drives) stores the password through a one-off
   container into the private directory: the core reports the file without a restart, the configuration seal is
   untouched (preflight passes with no ``fingerprint`` in between) and the password appears nowhere else;
@@ -35,6 +36,7 @@ def verify(root, project, compose, override, env):
     root = Path(root)
     direction = fixture(root)
     hosts = direction['portal_hosts']
+    upload, download = direction['upload_zone'], direction['download_zone']      # the two zone portals of the deployment
     inbound = direction['mode'] == 'inbound'
     # What flow.py left behind (nothing with --skip-identity): the transfer it had approved and, outbound, the
     # one-level workflow it was approved under.
@@ -119,13 +121,15 @@ def verify(root, project, compose, override, env):
     session = sign_in()
 
     # 1. A fresh deployment has no mail password, and the console says so. The workflow is as flow.py left it:
-    #    untouched (disabled), or configured on an outbound deployment with the approver of its transfer.
+    #    untouched (disabled), or configured on an outbound deployment with the approver of its transfer. The approval
+    #    entrances are at their defaults: the portal an approved file lands at may handle approvals, the other may not.
     status, payload = call('GET', '/v1/admin/approval-workflow')
     found = payload.get('workflow') or {}
     if (status != 200 or payload.get('password_file_present') is not False or found.get('enabled') is not configured
-            or [level['approvers'] for level in found.get('levels', [])] != ([['qa-bob']] if configured else [])):
+            or [level['approvers'] for level in found.get('levels', [])] != ([['qa-bob']] if configured else [])
+            or found.get('portals') != {download: True, upload: False}):
         raise RuntimeError(f'unexpected initial workflow state: HTTP {status} {payload}')
-    print('PASS: the console reports no mail password on a fresh deployment'
+    print('PASS: the console reports no mail password on a fresh deployment and only the download portal as an approval entrance'
           + (' and the workflow the transfer flow configured' if configured else ''), flush=True)
 
     # 2. manage.sh smtp-password: the password travels on stdin only and is stored by a one-off container.

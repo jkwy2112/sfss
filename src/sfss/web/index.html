@@ -445,6 +445,11 @@
               <label>进入某级多久后提醒（分钟，0 表示不提醒）<input id="approval-remind-after" type="number" min="0" max="43200"></label>
               <label>提醒重复间隔（分钟，0 表示每级只提醒一次）<input id="approval-remind-repeat" type="number" min="0" max="43200"></label>
             </div>
+            <div class="table-heading"><h3>审批入口</h3></div>
+            <!-- 哪些区域门户可以处理审批（“待我审批”、证据与审批决定）。开关按区域目录里的数据区由 app.js 的 renderApprovalPortals()
+                 生成，名称取自 /v1/me 的 zones，页面里不写死；默认值由后端按区域能力给出。保存即生效，不需要停机，对进行中的申请同样生效。 -->
+            <div id="approval-portals" class="config-fields"></div>
+            <p class="table-note">审批人只能在勾选的区域门户里看到并处理“待我审批”，所以审批人的网络要能打开那个门户。企业微信 / 飞书的通知与卡片是另外的入口，在下方“通知渠道”里开启。启用流程时至少保留一个入口，否则申请发出去之后没有地方能处理。</p>
             <div class="table-heading"><h3>审批级别</h3><button class="secondary" type="button" id="approval-level-add">添加级别</button></div>
             <p class="table-note">按从上到下的顺序逐级审批。每级至少一名审批人；同一人不能出现在两个级别；服务账号不能作为审批人。</p>
             <!-- 级别名称是管理台维护的一份可自定义的列表：各级别从下拉框里选，不再手写（app.js 的 addApprovalLevelName 等）。 -->

@@ -41,6 +41,15 @@ HTTPS_URL = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~!$&'
 IM_ADDRESS = re.compile(r"[A-Za-z0-9_@.-]{1,128}")      # 企业微信 userid / 飞书 open_id 的字符集
 DECISION_KINDS = ("pending", "reminder")               # 这两类通知带一次性决定令牌，收到的人可以直接批准或驳回
 
+# 审批入口：哪些区域门户可以处理审批（“待我审批”、证据与审批决定）。参照网闸“批定网审核”的做法——审批在指定的
+# 一侧做，不在每个门户都开着（2026-12-17 定）。入口就是区域注册表里的数据区（zones.py），不写死名单：默认值按能力算——
+# 外发文件放行后落地的那一侧（具备 outbound_download，默认注册表里是绿区）可以处理，提交外发的一侧（红区）不可以。
+# 注册表里后来加的数据区不在已保存的设置里，同样按能力取默认值。即时通讯（企业微信 / 飞书）与处理页不在这里管，它们随通知渠道开启。
+# 设置存在 system_config 的一个不封存的键里（Settings.UNSEALED_KEYS）：管理台改了立刻生效，不需要停机，对进行中的
+# 申请也生效——它管的是谁能进来处理，不是申请本身的规则。判定只在 portal_allowed() 一处：待办列表、证据、审批决定
+# 和 /v1/me 的审批人标志都经过它。
+PORTALS_KEY = "approval_portals"
+
 
 def reference_code(transfer_id: str, created_at: int = 0) -> str:
     """申请的短编号，如 SFSS-20261214-A1B2C3D4E5F6：日期取申请创建日（UTC），后 12 位取申请 UUID 的前 12 个十六进制位。
@@ -60,8 +69,10 @@ def level_names(store) -> List[str]:
     return [row["name"] for row in store.all("SELECT name FROM approval_level_names ORDER BY rowid")]
 
 
-def definition(store) -> Dict:
-    """当前配置的流程（给管理台显示与校验用）。没有配置过时返回一份停用的空流程。"""
+def definition(store, registry) -> Dict:
+    """当前配置的流程（给管理台显示与校验用）。没有配置过时返回一份停用的空流程。
+
+    registry 是区域注册表：审批入口（portals）按它里面的数据区列出，显示名称由调用方按区域目录补。"""
     row = store.one("SELECT * FROM approval_workflows WHERE id=1")
     levels = []
     for level in store.all("SELECT id, level_order, name FROM approval_levels WHERE workflow_id=1 ORDER BY level_order"):
@@ -71,6 +82,7 @@ def definition(store) -> Dict:
     result = {"enabled": False, "name": "", "remind_after_minutes": 0, "remind_repeat_minutes": 0,
               "levels": levels, "level_names": level_names(store),
               "email": dict(EMAIL_DEFAULTS), "channels": dict(CHANNEL_DEFAULTS),
+              "portals": portals(store, registry),
               "updated_at": 0, "updated_by": "system"}
     if row:
         result.update({"enabled": bool(row["enabled"]), "name": row["name"],
@@ -83,6 +95,56 @@ def definition(store) -> Dict:
                                     "decision_url": row["decision_url"]},
                        "updated_at": row["updated_at"], "updated_by": row["updated_by"]})
     return result
+
+
+def portal_ids(registry) -> List[str]:
+    """可以作为审批入口的区域门户：区域注册表里的数据区，按声明顺序。管理面不是门户（它只读申请，另有关口）。"""
+    return [zone.id for zone in registry.zones if zone.is_data]
+
+
+def default_portals(registry) -> Dict[str, bool]:
+    """没设置过时的审批入口：外发文件放行后落地的那一侧可以处理审批，提交外发的一侧不可以。"""
+    return {zone_id: "outbound_download" in registry.capabilities_of(zone_id) for zone_id in portal_ids(registry)}
+
+
+def portals(store, registry) -> Dict[str, bool]:
+    """哪些区域门户可以处理审批。没有设置过、存的内容坏了、或注册表后来加了区域时，缺的那几项用默认值。"""
+    result = default_portals(registry)
+    try:
+        raw = json.loads(store.get_config(PORTALS_KEY, ""))
+    except ValueError:
+        raw = None
+    if isinstance(raw, dict):
+        for zone_id in result:
+            if isinstance(raw.get(zone_id), bool):
+                result[zone_id] = raw[zone_id]
+    return result
+
+
+def portal_allowed(store, zone_id: str, registry) -> bool:
+    """这个请求所在的区域能不能处理审批。区域门户按审批入口的设置；其它来路——管理面、审批连接器的回传、不经网关的
+    开发模式——不受这项设置限制（它们各自另有关口）。"""
+    if not registry.is_data(zone_id):
+        return True
+    return portals(store, registry)[zone_id]
+
+
+def portal_statement(switches: Dict[str, bool], now: int, actor: str) -> Tuple:
+    """审批入口随流程定义在同一次带审计的事务里写入：要么整个定义连同入口一起保存，要么都不保存。"""
+    return ("INSERT INTO system_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+            (PORTALS_KEY, json.dumps({zone_id: bool(switches[zone_id]) for zone_id in switches}, sort_keys=True), now, actor))
+
+
+def validate_portals(raw, registry) -> Dict[str, bool]:
+    """管理台提交的审批入口：给出了就必须为每个区域门户给出一个布尔开关，不能多也不能少。"""
+    ids = portal_ids(registry)
+    if not isinstance(raw, dict) or any(not isinstance(raw.get(zone_id), bool) for zone_id in ids):
+        raise WorkflowError(["审批入口必须为每个区域门户给出开关"])
+    unknown = sorted(str(zone_id) for zone_id in set(raw) - set(ids))
+    if unknown:
+        raise WorkflowError([f"审批入口里有不是区域门户的项：{'、'.join(unknown)}"])
+    return {zone_id: raw[zone_id] for zone_id in ids}
 
 
 class WorkflowError(ValueError):
@@ -118,7 +180,7 @@ def _integer(value, label, low, high, errors, *, default=0):
     return number
 
 
-def validate(data: Dict) -> Dict:
+def validate(data: Dict, registry) -> Dict:
     """校验并规范化管理台提交的流程；任何一项不合法都整体拒绝（WorkflowError，带全部原因）。"""
     data = data if isinstance(data, dict) else {}
     errors: List[str] = []
@@ -225,9 +287,13 @@ def validate(data: Dict) -> Dict:
     decision_url = _text(channels.get("decision_url"), "处理页地址", 200, errors)
     if decision_url and not HTTPS_URL.fullmatch(decision_url):
         errors.append("处理页地址必须是以 https:// 开头的地址")
+    portal_switches = validate_portals(data.get("portals"), registry)
+    if enabled and not any(portal_switches.values()) and not (channels.get("wecom") or channels.get("feishu")):
+        # 所有门户都关了、即时通讯也没开：申请发出去之后没有任何地方能处理它，只能等到过期。
+        errors.append("至少要有一个审批入口：某个区域门户，或企业微信 / 飞书通知")
     clean = {
         "enabled": enabled, "name": name, "remind_after_minutes": remind_after, "remind_repeat_minutes": remind_repeat,
-        "levels": levels, "level_names": names,
+        "levels": levels, "level_names": names, "portals": portal_switches,
         "channels": {"wecom": bool(channels.get("wecom")), "feishu": bool(channels.get("feishu")), "decision_url": decision_url},
         "email": {"notify": notify, "host": host, "port": _integer(email.get("port"), "邮件端口", 1, 65535, errors,
                                                                 default=EMAIL_DEFAULTS["port"]),
@@ -239,8 +305,8 @@ def validate(data: Dict) -> Dict:
     return clean
 
 
-def save(store, clean: Dict, actor: str, audit=None) -> Dict:
-    """整体替换流程定义（级别与审批人随之重建）。"""
+def save(store, clean: Dict, actor: str, registry, audit=None) -> Dict:
+    """整体替换流程定义（级别与审批人随之重建，审批入口在同一次事务里写入）。"""
     now = int(time.time())
     statements: List[Tuple] = [(
         "INSERT INTO approval_workflows(id,enabled,name,remind_after_minutes,remind_repeat_minutes,email_notify,"
@@ -262,6 +328,8 @@ def save(store, clean: Dict, actor: str, audit=None) -> Dict:
     ]
     for name in clean.get("level_names") or []:
         statements.append(("INSERT INTO approval_level_names(name,created_at,created_by) VALUES(?,?,?)", (name, now, actor)))
+    if "portals" in clean:
+        statements.append(portal_statement(clean["portals"], now, actor))
     for level in clean["levels"]:
         statements.append(("INSERT INTO approval_levels(workflow_id,level_order,name) VALUES(1,?,?)",
                            (level["order"], level["name"])))
@@ -276,12 +344,14 @@ def save(store, clean: Dict, actor: str, audit=None) -> Dict:
             links.append(("INSERT INTO approval_level_approvers(level_id,username) VALUES(?,?)", (level["id"], username)))
     if links:
         store.transaction(tuple(links))
-    return definition(store)
+    return definition(store, registry)
 
 
-def snapshot(store) -> Optional[Dict]:
-    """发起申请时使用的流程快照；流程停用或不可用时返回 None。"""
-    current = definition(store)
+def snapshot(store, registry) -> Optional[Dict]:
+    """发起申请时使用的流程快照；流程停用或不可用时返回 None。
+
+    审批入口不进快照：它管的是谁能进来处理，改了对进行中的申请同样生效。"""
+    current = definition(store, registry)
     if not current["enabled"] or not current["levels"]:
         return None
     if any(not level["approvers"] for level in current["levels"]):

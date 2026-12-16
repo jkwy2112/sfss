@@ -581,6 +581,13 @@ def make_handler(service: SFSSService, authenticator):
             """当前断言的区域是否具备该传输能力（区域能力来自部署注册表）。"""
             return self.zone() in service.settings.zone_registry.zones_with(capability)
 
+        def require_approval_portal(self):
+            """审批入口：请求所在的区域门户必须是管理员开通的入口（管理台「审批流程」页，默认绿区开、红区关）。
+            待办、证据、审批决定都经过这里；管理面、审批连接器的回传与不经网关的开发模式不是区域门户，不受它限制。
+            被拒的请求由统一出口记入审计（request.denied，带原因与来源区域）。"""
+            if not approval_workflow.portal_allowed(service.store, self.zone(), service.settings.zone_registry):
+                raise ServiceError(403, "approvals are handled only at a zone portal enabled as an approval entrance")
+
         def reject_admin_transfer(self, actor: str):
             """平台管理员只做管理：任何文件上传/下载都必须使用普通个人账号。"""
             if service.store.is_global_admin(actor):
@@ -1136,8 +1143,9 @@ def make_handler(service: SFSSService, authenticator):
                                           },
                                           "deployment_mode":service.settings.deployment_mode,
                                           "auth_backend":service.settings.auth_backend,
-                                          # 是否为审批流程里的指定审批人：决定区域门户是否显示“待我审批”。
-                                          "approval_approver": approval_workflow.is_designated(service.store, actor),
+                                          # 是否为审批流程里的指定审批人，且当前门户是开通的审批入口：决定是否显示“待我审批”。
+                                          "approval_approver": approval_workflow.is_designated(service.store, actor) and
+                                          approval_workflow.portal_allowed(service.store, self.zone(), service.settings.zone_registry),
                                           # 病毒扫描是否在扫描链里：关闭时页面顶部显示醒目提示（下载方需要知道）。
                                           "virus_scanning": service.virus_scanning_state(),
                                           # 区域目录、显示文字与门户标题都由后端下发：前端不再自带这些数据。
@@ -2025,6 +2033,7 @@ def make_handler(service: SFSSService, authenticator):
             if method == "POST" and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "decision":
                 data = self.read_json()
                 if not isinstance(data.get("approved"), bool): raise ServiceError(400, "approved must be boolean")
+                self.require_approval_portal()
                 transfer = service.decide_outbound(path[2], data["approved"], str(data.get("comment", ""))[:1000], actor,
                                                    via_data_zone=service.settings.zone_registry.is_data(self.zone()))
                 self.audit(actor, "outbound.approval.decision", "approved" if data["approved"] else "rejected", path[2])
@@ -2150,7 +2159,8 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond(200, service.access_policy)
 
             if method == "GET" and path == ["v1", "approvals", "pending"]:
-                # 页面待办：当前级别的审批人里有这个人的、仍在审批中的申请（区域门户可访问）。
+                # 页面待办：当前级别的审批人里有这个人的、仍在审批中的申请。只有开通为审批入口的区域门户可以读。
+                self.require_approval_portal()
                 pending = approval_workflow.pending_for(service.store, actor)
                 self.audit(actor, "approval.pending.list", "success", details={"count": len(pending)})
                 return self.respond(200, {"requests": pending})
@@ -2159,6 +2169,7 @@ def make_handler(service: SFSSService, authenticator):
                     and path[4] == "evidence"):
                 # 审批人点开待办里的一份申请：文件类型与结构摘要（只有“形状”，不含内容）。与待办列表同一组
                 # 网关白名单路径；不可缓存。
+                self.require_approval_portal()
                 evidence = service.approval_evidence(path[3], actor)
                 self.audit(actor, "approval.pending.evidence", "success", path[3], {"facts": len(evidence["facts"])})
                 return self.respond(200, evidence, {"Cache-Control": "no-store"})
@@ -2168,14 +2179,20 @@ def make_handler(service: SFSSService, authenticator):
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 if method == "GET":
                     self.audit(actor, "admin.approval_workflow.read", "success")
-                    return self.respond(200, {"workflow": approval_workflow.definition(service.store),
+                    return self.respond(200, {"workflow": approval_workflow.definition(
+                        service.store, service.settings.zone_registry),
                                               "delivery_problems": approval_workflow.delivery_problems(service.store),
                                               "password_file_present": service.smtp_password_present(),
                                               "connector": service.connector_status()})
                 try:
-                    clean = approval_workflow.validate(self.read_json())
+                    data = self.read_json()
+                    if isinstance(data, dict) and "portals" not in data:
+                        # 提交里没有审批入口这一项（浏览器里缓存的旧页面）：保持现有设置，不悄悄改回默认值。
+                        data["portals"] = approval_workflow.portals(service.store, service.settings.zone_registry)
+                    clean = approval_workflow.validate(data, service.settings.zone_registry)
                     approval_workflow.check_approvers(service.store, clean)
-                    before, after = approval_workflow.definition(service.store)["channels"], clean["channels"]
+                    before = approval_workflow.definition(service.store, service.settings.zone_registry)["channels"]
+                    after = clean["channels"]
                     if ((after["wecom"] and not before["wecom"]) or (after["feishu"] and not before["feishu"]) or
                             (after["decision_url"] and not before["decision_url"])):
                         # 新启用即时通讯通知或处理页：连接器链路必须先配好（地址、证书、密钥），否则通知一条也发不出去。
@@ -2185,10 +2202,11 @@ def make_handler(service: SFSSService, authenticator):
                             raise ServiceError(400, "审批连接器没有配置好，不能启用即时通讯通知或处理页地址：" + "；".join(problems))
                 except approval_workflow.WorkflowError as exc:
                     raise ServiceError(400, "; ".join(exc.errors)) from exc
-                workflow = approval_workflow.save(service.store, clean, actor, audit=self.audit_payload(
+                workflow = approval_workflow.save(service.store, clean, actor, service.settings.zone_registry, audit=self.audit_payload(
                     actor, "admin.approval_workflow.update", "success",
                     details={"enabled": clean["enabled"], "levels": len(clean["levels"]), "email_notify": clean["email"]["notify"],
-                             "wecom_notify": clean["channels"]["wecom"], "feishu_notify": clean["channels"]["feishu"]}))
+                             "wecom_notify": clean["channels"]["wecom"], "feishu_notify": clean["channels"]["feishu"],
+                             "portals": clean["portals"]}))
                 return self.respond(200, {"workflow": workflow})
 
             if method in {"GET", "PUT"} and path == ["v1", "admin", "sensitive-keywords"]:

@@ -638,7 +638,7 @@ class SFSSService:
             raise ServiceError(400, "invalid outbound classifications")
         provider = str(data.get("approval_provider", "local"))
         if provider not in {"local", "wecom", "workflow"}: raise ServiceError(400, "invalid approval provider")
-        if provider == "workflow" and bool(data.get("enabled", False)) and approval_workflow.snapshot(self.store) is None:
+        if provider == "workflow" and bool(data.get("enabled", False)) and approval_workflow.snapshot(self.store, self.settings.zone_registry) is None:
             raise ServiceError(400, "the approval workflow is not configured: enable it with at least one level and one approver per level")
         if provider == "local" and not self.settings.allow_local_approval:
             raise ServiceError(400, "local outbound approval is disabled by the platform security policy")
@@ -784,7 +784,7 @@ class SFSSService:
         summary = {"provider": provider, "provider_label": labels.APPROVAL_PROVIDERS.get(provider, provider),
                    "timeout_hours": policy["approval_timeout_hours"], "timeout_label": f"{policy['approval_timeout_hours']} 小时"}
         if provider == approval_workflow.PROVIDER:
-            definition = approval_workflow.definition(self.store)
+            definition = approval_workflow.definition(self.store, self.settings.zone_registry)
             summary["workflow"] = {"name": definition["name"], "enabled": definition["enabled"],
                                   "level_count": len(definition["levels"]),
                                   # 流程没启用时申请不会等人，直接隔离：让管理员在策略表里就看到这个矛盾。
@@ -1092,7 +1092,7 @@ class SFSSService:
     def start_workflow_approval(self, transfer: Dict):
         """扫描与分类通过后发起审批：保存当时的流程快照。返回 (approval_id, 不能发起的原因)；
         发不起时原因为一段说明，调用方据此隔离该文件，不让它去等一个没人能处理的结果。"""
-        snap = approval_workflow.snapshot(self.store)
+        snap = approval_workflow.snapshot(self.store, self.settings.zone_registry)
         if snap is None:
             return None, "审批流程未启用或没有可用的审批人，申请未进入审批"
         # 申请人不能审批自己的申请：每一级去掉申请人之后必须还剩至少一名审批人。

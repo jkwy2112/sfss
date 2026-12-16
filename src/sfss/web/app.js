@@ -20,6 +20,7 @@ let auditOutcomes = {}, auditPlaces = {}, objectStateOrder = [], outboundStateOr
 let approvalStates = {}, approvalDecisions = {}, approvalNotices = {}, approvalDelivery = {}, smtpSecurity = {}, notifyChannels = {};
 let approvalUsersCache = [];   // 审批流程页的审批人候选：用户管理列表里的普通账号（loadAdmin 填充）
 let approvalLevelNames = [];   // 审批流程页可自定义的级别名称：各级别从这里选，不再手写（loadApprovalFlow 填充）
+let approvalPortalSwitches = [];   // 审批流程页的审批入口开关：每项 {zone, input}，按区域目录里的数据区生成（renderApprovalPortals 填充）
 
 /* ---- 区域目录与显示文字：全部来自后端接口 ----
  * 登录后 /v1/me 的 zones、labels、portal_titles 字段填充这里的内容。前端不再自带区域清单、通道说明、
@@ -1519,8 +1520,9 @@ $("#role-form-save")?.addEventListener("click",async()=>{
 /* ---- 审批：待我审批（区域门户）、审批决定与记录、审批流程配置（管理台）----
  * 数据全部来自接口：待办 /v1/approvals/pending；审批决定 /v1/outbound/<id>/decision；
  * 流程定义 /v1/admin/approval-workflow；全部申请 /v1/admin/approval-requests；
- * 审批人身份随 /v1/me 的 approval_approver 下发，状态、决定、通知类型的名称都来自 labels。
- * 审批人是域用户，在绿区、红区门户的“待我审批”里处理；申请人被驳回后可在“提交外发”里修改重提。 */
+ * 审批人身份随 /v1/me 的 approval_approver 下发（后端按“是不是审批人”和“当前门户是不是开通的审批入口”一起算），
+ * 状态、决定、通知类型的名称都来自 labels。审批人是域用户，在开通为审批入口的区域门户（管理台「审批流程」页的
+ * “审批入口”，默认绿区开、红区关）的“待我审批”里处理；申请人被驳回后可在“提交外发”里修改重提。 */
 function clockText(value){ return value ? new Date(value * 1000).toLocaleString() : "—"; }
 function levelText(approval){
   return `第 ${approval.current_level}/${approval.level_count} 级${approval.level_name ? `（${approval.level_name}）` : ""}`;
@@ -1787,6 +1789,21 @@ async function loadApprovalRequests(){
     rows.append(tr);
   });
 }
+/* 审批入口：哪些区域门户可以处理审批。开关按区域目录（/v1/me 的 zones）里的数据区生成，名称用区域当前的显示名，
+   页面里不写死；每个门户的当前值来自接口（workflow.portals）。管理面不是门户，不在这里出现。 */
+function renderApprovalPortals(portals){
+  const container = $("#approval-portals"); if(!container) return;
+  container.replaceChildren();
+  const current = portals || {};
+  approvalPortalSwitches = zoneCatalog.filter(zone => zone.kind === "data").map(zone => {
+    const label = document.createElement("label"); label.className = "check-label";
+    label.textContent = `${zone.displayName}门户可以处理审批`;
+    const input = document.createElement("input"); input.type = "checkbox"; input.checked = Boolean(current[zone.id]);
+    label.append(input);
+    container.append(label);
+    return {zone: zone.id, input};
+  });
+}
 async function loadApprovalFlow(){
   if(!$("#approval-flow-form")) return;
   let data;
@@ -1798,6 +1815,7 @@ async function loadApprovalFlow(){
   $("#approval-flow-name").value = workflow.name || "";
   $("#approval-remind-after").value = workflow.remind_after_minutes || 0;
   $("#approval-remind-repeat").value = workflow.remind_repeat_minutes || 0;
+  renderApprovalPortals(workflow.portals);
   const security = $("#approval-smtp-security"); security.replaceChildren();
   Object.entries(smtpSecurity).forEach(([value, text])=>{
     const option = document.createElement("option"); option.value = value; option.textContent = text; security.append(option);
@@ -1929,6 +1947,7 @@ $("#approval-flow-form")?.addEventListener("submit", async event=>{
     remind_after_minutes: Number(field("#approval-remind-after").value || 0),
     remind_repeat_minutes: Number(field("#approval-remind-repeat").value || 0),
     levels, level_names: approvalLevelNames.slice(),
+    portals: approvalPortalSwitches.reduce((all, item) => { all[item.zone] = item.input.checked; return all; }, {}),
     channels: {wecom: field("#approval-wecom-notify").checked, feishu: field("#approval-feishu-notify").checked,
                decision_url: field("#approval-decision-url").value.trim()},
     email: {notify: field("#approval-email-notify").checked, host: field("#approval-smtp-host").value,

@@ -4,7 +4,8 @@ deployed identity provider (HTTPS) and the ClamAV flow — for the deployment's 
 inbound:  green multipart upload -> real ClamAV/YARA scan -> released -> the same user downloads it at red.
 outbound: red multipart upload with a purpose -> real ClamAV/YARA scan -> classification -> the in-platform
           approval workflow, configured here through the console and decided by a different fixture account at
-          a zone portal -> released -> the same user downloads it at green.
+          the zone portal that is an approval entrance (the download portal by default; the upload portal is
+          refused until an administrator opens it) -> released -> the same user downloads it at green.
 """
 import base64
 import hashlib
@@ -289,37 +290,44 @@ class Smoke:
                     "different user receives 404 for a private object")
 
     def outbound_transfer(self, obj, alice_up, alice_down, bob_up, bob_down):
-        """red upload -> scan + classification -> pending approval -> approved by the designated approver at a zone
-        portal -> green download. The applicant can neither see nor decide their own request."""
+        """red upload -> scan + classification -> pending approval -> approved by the designated approver at the zone
+        portal that is an approval entrance (the download portal by default; the upload portal is refused) -> green
+        download. The applicant can neither see nor decide their own request."""
         waiting = self.wait_state(obj, alice_up)
         self.check(waiting.get("state") == "pending_approval" and waiting.get("classification") == "GENERAL"
                    and waiting.get("approval_provider") == "workflow" and waiting.get("purpose") == PURPOSE,
                    "clean multipart transfer scanned, classified GENERAL and waiting for the in-platform approval")
-        todo = self.request(self.up, "/v1/approvals/pending", cookie=bob_up)
+        # The approval entrances are a setting of the workflow: by default only the portal where an approved file
+        # lands may handle approvals. The portal the file was submitted from is refused (403) until an administrator
+        # opens it in the console.
+        closed = self.request(self.up, "/v1/approvals/pending", cookie=bob_up)
+        self.check(closed["status"] == 403 and "approval entrance" in closed["json"].get("error", ""),
+                   "the upload portal is not an approval entrance by default: the approver's to-do list is refused there (403)")
+        todo = self.request(self.down, "/v1/approvals/pending", cookie=bob_down)
         rows = todo["json"].get("requests") or []
         first = rows[0] if rows else {}
         self.check(todo["status"] == 200 and [row.get("id") for row in rows] == [obj] and first.get("uploader") == UPLOADER
                    and first.get("approvers") == [APPROVER] and first.get("purpose") == PURPOSE and first.get("current_level") == 1,
-                   "the approver's to-do list at the upload portal holds the request with its purpose")
-        other = self.request(self.down, "/v1/approvals/pending", cookie=bob_down)
-        self.check(other["status"] == 200 and [row.get("id") for row in other["json"].get("requests") or []] == [obj],
-                   "the same to-do list is served through the download portal's gateway")
-        own = self.request(self.up, "/v1/approvals/pending", cookie=alice_up)
+                   "the approver's to-do list at the download portal holds the request with its purpose")
+        own = self.request(self.down, "/v1/approvals/pending", cookie=alice_down)
         self.check(own["status"] == 200 and own["json"] == {"requests": []},
                    "the applicant has no to-do entry: nobody is to approve their own request")
-        evidence = self.request(self.up, f"/v1/approvals/pending/{obj}/evidence", cookie=bob_up)
+        evidence = self.request(self.down, f"/v1/approvals/pending/{obj}/evidence", cookie=bob_down)
         self.check(evidence["status"] == 200 and evidence["json"].get("id") == obj and "facts" in evidence["json"],
                    "the approver's evidence of the request is served through the zone gateway")
         decision = {"approved": True, "comment": "approved in the isolated outbound smoke"}
-        self.check(self.request(self.up, f"/v1/outbound/{obj}/decision", "POST", decision, cookie=alice_up)["status"] == 403,
+        self.check(self.request(self.down, f"/v1/outbound/{obj}/decision", "POST", decision, cookie=alice_down)["status"] == 403,
                    "the applicant cannot decide their own request")
+        refused = self.request(self.up, f"/v1/outbound/{obj}/decision", "POST", decision, cookie=bob_up)
+        self.check(refused["status"] == 403 and "approval entrance" in refused["json"].get("error", ""),
+                   "the approver cannot decide at the upload portal: it is not an approval entrance (403)")
         self.check(self.request(self.down, f"/v1/outbound/{obj}/download", cookie=alice_down)["status"] == 409,
                    "nothing downloads before the approval")
-        approved = self.request(self.up, f"/v1/outbound/{obj}/decision", "POST", decision, cookie=bob_up)
+        approved = self.request(self.down, f"/v1/outbound/{obj}/decision", "POST", decision, cookie=bob_down)
         history = (approved["json"].get("approval") or {}).get("history") or []
         self.check(approved["status"] == 200 and approved["json"].get("state") == "released_to_green"
                    and [(step.get("username"), step.get("decision")) for step in history] == [(APPROVER, "approved")],
-                   "the designated approver approves at the upload portal; the transfer is released to the download zone")
+                   "the designated approver approves at the download portal; the transfer is released to the download zone")
         listed = self.request(self.down, "/v1/outbound", cookie=alice_down)
         self.check(listed["status"] == 200 and [row.get("id") for row in listed["json"].get("transfers") or []] == [obj],
                    "the download portal lists the approved release to its submitter")
@@ -328,7 +336,7 @@ class Smoke:
                     "same user downloads the released transfer with matching SHA256")
         self.check(self.request(self.down, f"/v1/outbound/{obj}/download", cookie=bob_down)["status"] == 404,
                     "different user receives 404 for a private transfer")
-        done = self.request(self.up, "/v1/approvals/pending", cookie=bob_up)
+        done = self.request(self.down, "/v1/approvals/pending", cookie=bob_down)
         self.check(done["status"] == 200 and done["json"] == {"requests": []},
                    "the to-do list is empty once the request is approved")
         # The uploader may stop a running scan at the upload edge only: there a finished transfer is refused by the core

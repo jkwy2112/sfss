@@ -97,7 +97,7 @@ def flush(store, settings, now: int = None, limit: int = 20, summarizer=None, co
     import time
     now = int(time.time()) if now is None else now
     stats = {"sent": 0, "failed": 0, "skipped": 0}
-    workflow = approval_workflow.definition(store)
+    workflow = approval_workflow.definition(store, settings.zone_registry)
     email_settings, channels = workflow["email"], workflow["channels"]
     enabled = {"wecom": channels["wecom"], "feishu": channels["feishu"], "email": email_settings["notify"]}
     due = store.all("SELECT * FROM approval_notifications WHERE sent_at=0 AND next_attempt_at<=? AND next_attempt_at<>? "

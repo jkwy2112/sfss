@@ -432,7 +432,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     'approval-email-notify', 'approval-smtp-host', 'approval-smtp-port',
                     'approval-smtp-security', 'approval-smtp-username', 'approval-smtp-sender', 'approval-portal-url', 'approval-password-status',
                     'approval-wecom-notify', 'approval-feishu-notify', 'approval-decision-url', 'approval-connector-status',
-                    'approval-flow-status', 'approval-delivery-rows', 'approval-request-rows'])
+                    'approval-flow-status', 'approval-delivery-rows', 'approval-request-rows', 'approval-portals'])
     assert.ok(flowSection.includes(`id="${id}"`), id);
   for (const id of ['outbound-supersedes', 'outbound-resubmit-note', 'outbound-resubmit-cancel'])
     assert.ok(section('page-transfer-submit').includes(`id="${id}"`), `${id} lives in 提交外发, where a rejected request is resubmitted`);
@@ -511,6 +511,9 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   replies['/v1/outbound'] = () => outbound;                                           // 外发列表（审批后也刷新）
   const ctx = {$: get, document: {createElement: tag => makeNode(tag), body, querySelectorAll: selector => findAll(body, selector)},
     state: {user: 'approver1', approvalApprover: true, approver: false, globalAdmin: 0, effectivePolicy: null}, portal: 'red',
+    // 区域目录（/v1/me 的 zones）：审批入口的开关按其中的数据区生成，名称取区域当前的显示名；管理面不是门户
+    zoneCatalog: [{id: 'green', kind: 'data', displayName: '办公网'}, {id: 'red', kind: 'data', displayName: '内网'},
+                  {id: 'admin', kind: 'management', displayName: '管理台'}],
     outboundAvailable: () => true, URLSearchParams, window: {prompt: () => null}, scannerDetailNames: {}, approvalUsersCache: [],
     outboundStatusNames: {pending_approval: '待审批', approval_rejected: '审批拒绝'},
     approvalStates: {pending: '审批中', approved: '已通过', rejected: '已驳回', expired: '已过期'},
@@ -672,7 +675,8 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
     levels: [{order: 1, name: '部门主管', approvers: ['alice', 'bob']}, {order: 2, name: '安全负责人', approvers: ['sso-first-login']}],
     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss', sender: 'sfss@example.internal',
             portal_url: 'https://red.example.internal'},
-    channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'}};
+    channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'},
+    portals: {green: true, red: false}};
   const connector = {configured: false, errors: ['approval relay URL must be HTTPS', 'approval relay CA file is unavailable']};
   const problems = [{request_id: 'w-1', filename: 'a.txt', kind: 'reminder', recipient: 'bob', channel: 'email', attempts: 3, error: '该账号没有邮箱地址', delivery_state: 'stopped'},
                     {request_id: 'w-2', filename: 'b.txt', kind: 'pending', recipient: 'zs', channel: 'wecom', attempts: 1, error: 'ConnectionRefusedError', delivery_state: 'retrying'}];
@@ -687,6 +691,10 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   replies['/v1/admin/approval-workflow'] = {workflow: definition, delivery_problems: problems, password_file_present: false, connector};
   replies['/v1/admin/approval-requests'] = {requests};
   await ctx.loadApprovalFlow();
+  // 审批入口：每个数据区一个开关，文字用区域目录里的显示名（管理面不在其中），勾选状态来自接口
+  const portals = () => get('#approval-portals').children;
+  assert.deepEqual(portals().map(label => [label.textContent, label.children[0].checked]),
+                   [['办公网门户可以处理审批', true], ['内网门户可以处理审批', false]]);
   assert.deepEqual(['#approval-flow-enabled', '#approval-email-notify', '#approval-wecom-notify', '#approval-feishu-notify'].map(id => get(id).checked), [true, true, true, false]);
   assert.equal(get('#approval-decision-url').value, 'https://approve.example.com');
   assert.match(get('#approval-connector-status').textContent, /尚未配置[\s\S]*approval relay URL must be HTTPS；approval relay CA file is unavailable/);   // 缺什么如实列出
@@ -724,6 +732,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.equal(selectedName(added), '第三级');
   added.children[2].children[0].children.find(option => option.value === 'carol').selected = true;
   get('#approval-remind-after').value = '90';
+  portals()[1].children[0].checked = true;                                               // 打开红区门户这个入口，随表单一起提交
   const save = makeNode('button'); save.type = 'submit';
   const flowForm = get('#approval-flow-form'); flowForm.replaceChildren(save);
   await flowForm.listeners.submit({preventDefault() {}, target: flowForm, submitter: save});
@@ -732,6 +741,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     levels: [{name: '部门主管', approvers: ['alice', 'bob']}, {name: '安全负责人', approvers: ['sso-first-login']},
                              {name: '第三级', approvers: ['carol']}],
                     level_names: ['部门主管', '安全负责人', '第三级'],
+                    portals: {green: true, red: true},
                     channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'},
                     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss',
                             sender: 'sfss@example.internal', portal_url: 'https://red.example.internal'}});

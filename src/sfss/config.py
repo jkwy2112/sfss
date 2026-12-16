@@ -316,7 +316,7 @@ class Settings:
 
     # system_config 里不计入配置指纹的键：管理台随时可改、保存即生效的运营数据，与上传来源白名单（network_policy 表）
     # 同类，改它不需要停机重新封存。其余的键都属于封存配置。
-    UNSEALED_KEYS = ("sensitive_keywords",)
+    UNSEALED_KEYS = ("sensitive_keywords", "approval_portals")
 
     def sealed_configuration(self, store) -> list:
         """计入配置指纹的 system_config 行。计算指纹的地方都用它：少排除一处，改一次关键词表就会让预检拒绝启动。"""

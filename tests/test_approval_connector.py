@@ -45,6 +45,7 @@ class ApprovalConnectorTests(unittest.TestCase):
     configure = base.ApprovalWorkflowTests.configure
     use_workflow = base.ApprovalWorkflowTests.use_workflow
     submit = base.ApprovalWorkflowTests.submit
+    decide = base.ApprovalWorkflowTests.decide
     notifications = base.ApprovalWorkflowTests.notifications
 
     def enable_connector(self, **settings):
@@ -205,6 +206,22 @@ class ApprovalConnectorTests(unittest.TestCase):
                          for item in approval_workflow.delivery_problems(self.service.store)})
 
     # ---- 决定：签名校验、令牌与级别、幂等 ----------------------------------------------------------
+    def test_approvals_are_handled_only_through_im_when_every_portal_is_closed(self):
+        """审批入口全关、只开即时通讯：流程可以启用（至少有一个入口），门户里的待办与决定一律拒绝，
+        卡片上的批准经连接器回传照常算数——回传不是区域门户，不受入口设置限制。"""
+        self.enable_connector()
+        self.use_workflow(channels={"wecom": True}, portals={"green": False, "red": False})
+        self.service.store.execute("UPDATE users SET wecom_userid='zhangsan' WHERE username='approver1'")
+        _, transfer = self.submit(content=CONTENT)
+        self.assertEqual(1, len(self.deliver()))
+        for zone in ("green", "red"):
+            self.assertEqual(403, self.request("GET", "/v1/approvals/pending", headers={"Authorization": "Bearer r1", "X-SFSS-Zone": zone, **base.JSON})[0])
+            self.assertEqual(403, self.decide(transfer["id"], "r1", True, zone=zone)[0])
+        mine = self.rows(transfer["id"])["pending", "approver1"]["token"]
+        status, _, payload = self.callback({"version": 2, "type": "decision", "event_id": "evt-1", "token": mine,
+                                            "decision": "approved", "comment": "同意", "channel": "wecom", "actor": "zhangsan"})
+        self.assertEqual((200, 2), (status, json.loads(payload)["transfer"]["approval"]["current_level"]))
+
     def test_decisions_are_judged_by_the_core_from_a_signed_token_never_from_the_connectors_say_so(self):
         self.enable_connector()
         self.use_workflow(channels={"wecom": True, "feishu": True})
