@@ -11,6 +11,7 @@
 import hashlib
 import importlib.util
 import json
+import logging
 import queue
 import shutil
 import socket
@@ -35,7 +36,8 @@ if str(KIT) not in sys.path:
 from sfss_approval_connector import config as kit_config                 # noqa: E402
 from sfss_approval_connector import core_client, page, protocol, server  # noqa: E402
 from sfss_approval_connector.channels import base as channel_base        # noqa: E402
-from sfss_approval_connector.channels.feishu import FeishuChannel, message_card  # noqa: E402
+from sfss_approval_connector.channels.feishu import FeishuChannel, RedactSessionCredentials, message_card  # noqa: E402
+from sfss_approval_connector.channels.feishu import quiet_sdk_log, redact_session_credentials  # noqa: E402
 from sfss_approval_connector.channels.wecom import WeComChannel, interaction_card  # noqa: E402
 from sfss_approval_connector.service import Connector                    # noqa: E402
 from sfss_approval_connector.store import Store                          # noqa: E402
@@ -724,6 +726,88 @@ class FeishuChannelTests(unittest.TestCase):
     def start(self):
         threading.Thread(target=self.channel.start, args=(self.sink,), daemon=True).start()
         self.assertTrue(wait_until(lambda: self.started))
+
+    # 飞书线上的两种事件，按 SDK 模型的字段组出来（schema 2.0）；真实 SDK 的用例把它交给 SDK 自己的分发器
+    CARD_EVENT = {"schema": "2.0", "header": {"event_id": "e1", "event_type": "card.action.trigger", "create_time": "1700000000000",
+                                              "token": "", "app_id": "cli_1", "tenant_key": "tenant"},
+                  "event": {"operator": {"tenant_key": "tenant", "user_id": "u1", "open_id": "ou_abc"},
+                            "token": "", "action": {"value": {"card": "fcard", "decision": "approved"}, "tag": "button",
+                                                    "location": "center"},
+                            "host": "im_message", "context": {"open_message_id": "om_1", "open_chat_id": "oc_1"}}}
+    MESSAGE_EVENT = {"schema": "2.0", "header": {"event_id": "m1", "event_type": "im.message.receive_v1",
+                                                 "create_time": "1700000000000", "token": "", "app_id": "cli_1",
+                                                 "tenant_key": "tenant"},
+                     "event": {"sender": {"sender_id": {"union_id": "on_1", "user_id": "u1", "open_id": "ou_abc"},
+                                          "sender_type": "user", "tenant_key": "tenant"},
+                               "message": {"message_id": "om_2", "root_id": "", "parent_id": "", "create_time": "1700000000000",
+                                           "chat_id": "oc_1", "chat_type": "p2p", "message_type": "text",
+                                           "content": "{\"text\": \"绑定 ABCD2345\"}"}}}
+
+    def test_the_registered_handlers_take_the_single_argument_the_sdk_passes(self):
+        """SDK 调用处理器时只传一个参数。2026-12-17 首次真实联调时注册成了两个参数：审批人一点按钮，处理器就抛
+        TypeError，飞书显示 200671。以前的用例直接调用 _card / _message，从不经过注册函数，所以没拦住。"""
+        self.start()
+        card, message = self.handler.registrations["card"], self.handler.registrations["message"]
+        response = card({"header": {"event_id": "e1"}, "event": {
+            "operator": {"open_id": "ou_abc"}, "context": {"open_message_id": "om_1"},
+            "action": {"value": {"card": "fcard", "decision": "rejected"}}}})
+        self.assertEqual(("response", {"toast": {"type": "info", "content": "已收到，正在处理…"}}), response)
+        self.assertEqual(("feishu", "ou_abc", "fcard", "rejected"), self.sink.cards[0][0])
+        message({"header": {"event_id": "m1"}, "event": {
+            "message": {"message_type": "text", "chat_type": "p2p", "content": "{\"text\": \"绑定 ABCD2345\"}"},
+            "sender": {"sender_id": {"open_id": "ou_abc"}}}})
+        self.assertTrue(wait_until(lambda: self.created))
+        self.assertEqual([("feishu", "ou_abc", "绑定 ABCD2345")], self.sink.texts)
+
+    @unittest.skipUnless(importlib.util.find_spec("lark_oapi"), "lark-oapi is not installed")
+    def test_the_real_sdk_dispatches_a_card_click_and_a_message_to_the_channel(self):
+        """装了真实 SDK（连接器镜像锁定 lark-oapi 1.9.0）时：按飞书线上报文的形状组两条事件，交给 SDK 自己的分发器。
+        处理器的参数个数、报文字段的取法、应答对象的类型，走的都是真实的那一套——替身 SDK 证明不了这些。"""
+        import lark_oapi as lark
+        module = importlib.import_module("lark_oapi.event.callback.model.p2_card_action_trigger")
+        response_class = module.P2CardActionTriggerResponse
+        channel = FeishuChannel("cli_1", "secret", im=self.channel._im, response_class=response_class, logger=self.logs.append)
+        channel._client = self.client                      # 发消息仍走替身：这里只验收到达的事件
+        dispatcher = channel._dispatcher(self.sink)
+        self.assertTrue(any(isinstance(item, RedactSessionCredentials) for item in logging.getLogger("Lark").filters))
+        response = dispatcher._do_without_validation(json.dumps(self.CARD_EVENT).encode())
+        self.assertIs(response_class, type(response))
+        self.assertEqual((("feishu", "ou_abc", "fcard", "approved"), {"message_id": "om_1"}), self.sink.cards[0])
+        dispatcher._do_without_validation(json.dumps(self.MESSAGE_EVENT).encode())
+        self.assertTrue(wait_until(lambda: self.created))
+        self.assertEqual(("open_id", "ou_abc", "text"), (self.created[0].receive_id_type, self.created[0].request_body.receive_id,
+                                                       self.created[0].request_body.msg_type))
+        self.assertEqual([("feishu", "ou_abc", "绑定 ABCD2345")], self.sink.texts)
+        self.assertEqual([], self.logs)
+
+    def test_the_session_credentials_of_the_long_connection_never_reach_the_log(self):
+        """SDK 建立长连接时用 INFO 打印完整的连接地址，里面有这次连接的会话凭据（access_key、ticket）。
+        连接器的日志会被集中收集，这两项只能以抹掉的样子出现。"""
+        line = "connected to wss://msg-frontier.feishu.cn/ws/v2?fpid=1&access_key=0123abcd&service_id=2&ticket=9f8e-7d6c&x=1"
+        self.assertEqual("connected to wss://msg-frontier.feishu.cn/ws/v2?fpid=1&access_key=…&service_id=2&ticket=…&x=1",
+                         redact_session_credentials(line))
+        record = logging.LogRecord("Lark", logging.INFO, __file__, 1, line, None, None)
+        self.assertTrue(RedactSessionCredentials().filter(record))
+        self.assertNotIn("0123abcd", record.getMessage())
+        self.assertNotIn("9f8e-7d6c", record.getMessage())
+        quiet_sdk_log()
+        quiet_sdk_log()                                                      # 只装一次
+        sdk = logging.getLogger("Lark")
+        self.assertEqual(1, len([item for item in sdk.filters if isinstance(item, RedactSessionCredentials)]))
+        emitted = []
+        handler = logging.Handler()
+        handler.emit = emitted.append
+        level = sdk.level
+        sdk.setLevel(logging.INFO)
+        try:
+            sdk.addHandler(handler)
+            sdk.info(line)
+            sdk.info("connect failed, err: 1000040346: app_id is invalid")
+        finally:
+            sdk.removeHandler(handler)
+            sdk.setLevel(level)
+        self.assertEqual(["connected to wss://msg-frontier.feishu.cn/ws/v2?fpid=1&access_key=…&service_id=2&ticket=…&x=1",
+                          "connect failed, err: 1000040346: app_id is invalid"], [item.getMessage() for item in emitted])
 
     def test_a_refused_long_connection_is_retried_and_the_status_names_the_reason(self):
         """平台拒绝连接（凭据无效、应用没有开长连接等）时 SDK 立即抛出且不重试：渠道不能就此退出。

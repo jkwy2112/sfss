@@ -10,12 +10,22 @@
 - 官方 Python SDK（lark-oapi ≥ 1.4.0）的长连接客户端是阻塞的、跑在自己的事件循环线程里；卡片按钮的回调值
   必须是对象。SDK 只对网络波动自己重连；平台拒绝连接时（凭据无效、应用没有开长连接等）立即抛出，由这里退避重试。
 用 lark-oapi 1.9.0 核对过：连接之前用到的名字都在，网络可达时平台对无效 app_id 的答复是 1000040346。
+2026-12-17 首次在真实租户上联调（应用 cli_aba80ecc3679dbd0）确认的事：
+- 长连接能收到 card.action.trigger：审批人点按钮，回调会送到 SDK 注册的处理器（有文章说长连接不支持卡片回调，不对）；
+- 没有 im:message 这类消息权限时，平台既不推送 im.message.receive_v1，也拒绝发消息（99991672），而长连接照样显示已连接；
+- 按邮箱发消息（receive_id_type=email）可用，卡片能准确送到审批人；
+- SDK 调用处理器只传一个参数；写成两个参数时点按钮报 200671；
+- 卡片回调里的 context.open_message_id 就是发出卡片时返回的 message_id（按邮箱投递时靠它核对点按钮的人）；
+- 审批人在卡片上点“批准”后，决定回传核心、申请放行到绿区，整条链路走通。
+仍未在真实租户上看到 im.message.receive_v1 经长连接送达（绑定码、在飞书里写驳回原因要用它），原因未查明。
 """
 from __future__ import annotations
 
 import hashlib
 import importlib
 import json
+import logging
+import re
 import threading
 from typing import Callable, Dict, Optional
 
@@ -23,6 +33,28 @@ from .base import Channel, ChannelError, neutralize
 
 DEFAULT_DOMAIN = "https://open.feishu.cn"
 MAX_CARD_BYTES = 24 * 1024            # 平台限制一张卡片 30 KB，留出余量
+SDK_LOGGER = "Lark"                   # lark-oapi 的日志器（lark_oapi.core.log）
+# 长连接地址里带着这次连接的会话凭据：SDK 建立连接时用 INFO 把完整地址打出来（2026-12-17 真实联调时在日志里看到）。
+# 连接器的日志只写标准输出、会被集中收集，这两项不能留在里面。
+SESSION_CREDENTIALS = re.compile(r"(access_key|ticket)=[^&\s\"']+")
+
+
+def redact_session_credentials(text: str) -> str:
+    return SESSION_CREDENTIALS.sub(r"\1=…", text)
+
+
+class RedactSessionCredentials(logging.Filter):
+    def filter(self, record):
+        if isinstance(record.msg, str) and ("access_key=" in record.msg or "ticket=" in record.msg):
+            record.msg = redact_session_credentials(record.msg)
+        return True
+
+
+def quiet_sdk_log() -> None:
+    """给 SDK 的日志器装上脱敏过滤器，只装一次。"""
+    target = logging.getLogger(SDK_LOGGER)
+    if not any(isinstance(item, RedactSessionCredentials) for item in target.filters):
+        target.addFilter(RedactSessionCredentials())
 
 
 def message_card(notice: dict, card_id: str) -> dict:
@@ -76,6 +108,7 @@ class FeishuChannel(Channel):
         if self._sdk is None:
             import lark_oapi as lark       # 可选依赖：只有启用飞书渠道才需要
             self._sdk = lark
+            quiet_sdk_log()
         return self._sdk
 
     def _messages(self):
@@ -83,12 +116,29 @@ class FeishuChannel(Channel):
             self._im = importlib.import_module("lark_oapi.api.im.v1")
         return self._im
 
+    def _dispatcher(self, sink):
+        """SDK 的事件分发器：把卡片按钮回调与消息事件交给本渠道。start() 与用真实 SDK 的测试都用它。
+
+        SDK 调用处理器时只传一个参数（lark-oapi 1.9.0 的两个处理器都是 ``self.f(data)``）。这里曾写成两个参数，
+        单元测试又是直接调用 _card / _message、不经过注册函数，所以一直没发现：2026-12-17 首次在真实租户上联调，
+        审批人一点按钮处理器就抛 TypeError，飞书显示 200671（卡片回调服务返回了非 200 状态码）。
+        """
+        lark = self._lark()
+
+        def on_card(data, *_ignored):            # *args：万一 SDK 的某个版本连 options 一起传，也不至于再抛
+            return self._card(sink, data)
+
+        def on_message(data, *_ignored):
+            return self._message(sink, data)
+
+        return (lark.EventDispatcherHandler.builder("", "")
+                .register_p2_card_action_trigger(on_card)
+                .register_p2_im_message_receive_v1(on_message)
+                .build())
+
     def start(self, sink) -> None:
         lark = self._lark()
-        handler = (lark.EventDispatcherHandler.builder("", "")
-                   .register_p2_card_action_trigger(lambda data, _options: self._card(sink, data))
-                   .register_p2_im_message_receive_v1(lambda data, _options: self._message(sink, data))
-                   .build())
+        handler = self._dispatcher(sink)
         self._client = lark.Client.builder().app_id(self.app_id).app_secret(self.app_secret).domain(self.domain).build()
         if self._response_class is None:
             # 必须用 import_module：SDK 包上的 event 属性是另一个同名模块（lark_oapi.api.event），按属性取会取错
