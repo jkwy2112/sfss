@@ -98,6 +98,21 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("unknown file content type", captured.output[-1])
         self.assertIn('"state": "quarantined"', captured.output[-1])
 
+    def test_gbk_text_is_treated_as_text_instead_of_being_quarantined(self):
+        """Windows 工具导出的文本常是 GBK / GB2312。此前它不是 UTF-8，被当成未知二进制，.txt / .csv 又声明自己是文本，
+        于是因“扩展名与内容不符”被隔离。现在按 GB18030 认出来，与 UTF-8 文本同样处理；像二进制的仍然不是文本。"""
+        body = "项目说明：下一版发布时间待定。\n".encode("gbk") * 400
+        obj = self.upload("说明.txt", body)
+        self.assertEqual(("released", "text/plain", 1, 0), (obj["state"], obj["media_type"], obj["type_known"], obj["type_conflict"]))
+        downloaded = self.service.object_for_download(obj["id"], "alice")
+        self.assertEqual(body, Path(downloaded["storage_path"]).read_bytes())
+        table = self.upload("清单.csv", "名称,数量\n甲,1\n".encode("gbk"))
+        self.assertEqual("released", table["state"])
+        import random
+        blob = bytes(byte for byte in random.Random(3).randbytes(20000) if byte not in (0x00, 0x80, 0xFF))
+        unknown = self.upload("blob.bin", blob)                 # 没有 NUL 的随机字节：仍然不是文本
+        self.assertEqual(("quarantined", 0, "application/octet-stream"), (unknown["state"], unknown["type_known"], unknown["media_type"]))
+
     def test_clean_known_content_is_released_and_hashed(self):
         obj = self.upload("notes.txt", b"hello secure shuttle\n")
         self.assertEqual("released", obj["state"])

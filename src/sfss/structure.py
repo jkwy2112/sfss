@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from . import labels
-from .types import detect_content
+from .types import ENCODING_LABELS, detect_content, text_decoder
 
 HEAD_BYTES = 1024 * 1024                    # 头部读取上限
 TAIL_BYTES = 64 * 1024                      # 尾部读取上限（ZIP 的中央目录在文件末尾）
@@ -518,7 +518,7 @@ def _text(source: PayloadSource, filename: str) -> List[str]:
     limit = min(source.size, TEXT_SCAN_BYTES)
     if source.size == 0:
         return ["空文件"]
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder, encoding = text_decoder(source.read_head(8192))     # UTF-8，或者 GBK / GB18030（Windows 工具导出的文件常见）
     lines = 0; longest = 0; ascii_only = True; cjk = False; first_line = None; carry = ""
     seen = set(); distinct = 0; nonempty = 0; log_like = 0; code_like = 0; blobs = 0; undecodable = 0
 
@@ -560,7 +560,7 @@ def _text(source: PayloadSource, filename: str) -> List[str]:
     facts = []
     suffix = Path(filename or "").suffix.lower()
     if suffix == ".json" and source.size <= TEXT_SCAN_BYTES:
-        facts.append(_json_shape(b"".join(source.stream(limit)).decode("utf-8", errors="replace")))
+        facts.append(_json_shape(b"".join(source.stream(limit)).decode(encoding, errors="replace")))
     elif suffix == ".csv" and first_line is not None:
         delimiter = max((",", "\t", ";", "|"), key=lambda item: first_line.count(item))
         try:
@@ -570,6 +570,8 @@ def _text(source: PayloadSource, filename: str) -> List[str]:
         facts.append(f"CSV，{columns} 列，约 {max(0, lines - 1)} 行数据")
     facts.append(f"{lines}{'+' if source.size > limit else ''} 行文本，最长一行 {longest} 个字符")
     facts.append("仅 ASCII 字符" if ascii_only else "含中文或日韩文字" if cjk else "非 ASCII 的 Unicode 文本")
+    if encoding != "utf-8":
+        facts.append(f"{ENCODING_LABELS.get(encoding, encoding)} 编码")       # 不是 UTF-8：看正文的人要知道
     sampled = min(lines, SAMPLE_LINES)                       # 实际参与了性质判断与重复率统计的行数
     # 文件的性质：扩展名说明问题就按扩展名；.txt 和认不出的扩展名按开头的行像什么判断
     if suffix in SOURCE_SUFFIXES:
@@ -590,7 +592,7 @@ def _text(source: PayloadSource, filename: str) -> List[str]:
     if blobs:
         facts.append(f"含 {blobs if blobs < 1000 else '999+'} 行超长编码串（可能是编码过的数据或嵌入的文件）")
     if undecodable:
-        facts.append("含无法按 UTF-8 解码的内容（可能是其它编码，或夹带二进制数据）")
+        facts.append(f"含无法按 {ENCODING_LABELS.get(encoding, encoding)} 解码的内容（可能是别的编码，或夹带二进制数据）")
     if suffix == ".json" and source.size > TEXT_SCAN_BYTES:
         facts.append(f"超过 {human_size(TEXT_SCAN_BYTES)}，未解析结构")
     return facts

@@ -191,8 +191,12 @@ class StructureTests(unittest.TestCase):
         repeated = facts(b"same line again\n" * 100, "data.txt")
         self.assertIn("约 99% 的行与前面的行重复", repeated)
         self.assertIn("含 3 行超长编码串（可能是编码过的数据或嵌入的文件）", facts((b"A" * 300 + b"\n") * 3 + b"short\n", "blob.txt"))
-        self.assertIn("含无法按 UTF-8 解码的内容（可能是其它编码，或夹带二进制数据）",
-                      facts("项目说明：下一版发布时间待定。\n".encode("gbk"), "gbk.txt"))
+        gbk = facts("项目说明：下一版发布时间待定。\n".encode("gbk") * 30, "gbk.txt")
+        self.assertIn("GBK / GB18030 编码", gbk)                                      # 按 GBK 解码后读：说明编码，汉字数得对
+        self.assertTrue(any(fact.startswith("30 行文本") for fact in gbk))
+        self.assertFalse(any("无法" in fact for fact in gbk))
+        self.assertIn("含无法按 UTF-8 解码的内容（可能是别的编码，或夹带二进制数据）",
+                      facts(b"x" * 9000 + b"\n\xff\xfe\xfd\n", "mixed.txt"))        # 开头是 UTF-8、后面夹着别的：如实写明
         self.assertNotIn("与前面的行重复", repeated[:3] + [""] and facts(b"first\nsecond\nthird\n", "x.txt"))   # 行数不够或重复少就不提
         for secret in ("def f0", "return 0", "same line", "info ok", "这是一份说明", "module top", "AAAA"):
             for fact in repeated + facts(code, "notes.txt") + facts(logs, "notes.txt") + facts(prose, "notes.txt") + facts(b"module top(input clk);\nendmodule\n", "top.v"):

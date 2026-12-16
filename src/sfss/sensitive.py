@@ -18,6 +18,7 @@ import re
 from typing import Dict, Iterable, List, Pattern, Tuple
 
 from .structure import human_size
+from .types import text_decoder
 
 MAX_REPORT_LINES = 3                          # 每条规则最多报前几个行号
 MAX_KEYWORDS = 200
@@ -132,7 +133,7 @@ def scan(source, keywords=()) -> Dict:
 
     size = int(getattr(source, "size", 0) or 0)
     limit = min(size, SCAN_BYTES)
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder, _encoding = text_decoder(source.read_head(8192))      # 与结构摘要同一个判断：UTF-8，或者 GBK / GB18030
     carry, number = "", 0
     for chunk in source.stream(limit):
         parts = (carry + decoder.decode(chunk)).split("\n")

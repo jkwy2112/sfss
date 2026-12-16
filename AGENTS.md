@@ -35,6 +35,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - server.py 顶层导入刻意精简——**没有 `re`**。新 handler 用到 `re` 时先加导入，否则运行时 NameError 变成 500 `{"error":"internal server error"}`。
 - 排查 500：查 `audit_events` 表 `action='request.error'` 的 `details` 拿真实异常类型（IntegrityError/ValueError/UnboundLocalError 一目了然）。
 - 内容类型判定（`types.py` 的 `detect_content`）只看文件开头 8192 字节；文本判定用增量解码，允许结尾有一个被截断的多字节字符。不要改回整段严格 `decode()`：那样超过 8 KB 的中文 `.txt`、`.csv`、`.json` 约有三分之二被当成二进制，再因扩展名冲突被隔离（`tests/test_service.py` 有直接调用和整条上传流程的用例）。
+- **文本的编码先按 UTF-8，其次按 GB18030**（`types.text_encoding`，2026-12-17 起）：Windows 工具导出的文件常是 GBK / GB2312，此前被当成未知二进制而隔离。GB18030 这条路有关卡——严格解码、不含空字节、解出来的“怪字符”（专用区、控制字符）不超过 1%，且汉字与全角符号不少于 2% 或 ASCII 不少于 90%——因为类型未知的文件默认隔离，把二进制误认成文本就等于放行（`tests/test_types.py`）。内置签名永远在文本判定之前。读正文（`structure._text`、`sensitive.scan`）一律用 `types.text_decoder` 按开头的字节判断编码，不要各自写死 UTF-8；判出的编码不落库。
 - `store.transaction(stmts)` 每条语句必须是 `(sql, args)` 二元组；**无参数也要传空元组 `()`**，缺了会 ValueError。
 - schema 是单常量 `db.py SCHEMA_VERSION`，`Store.initialize()` 幂等迁移且 fail-closed。迁移中途进程被杀可能留下半迁移状态——新增迁移要幂等（v9 的角色补齐就是修这种半迁移）。
 - 用户删除有 FK 约束：文件归属改指到占位用户 `system:deleted`（disabled、service 类型）；前端按 `system:` 前缀隐藏该用户。

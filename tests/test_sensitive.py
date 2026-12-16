@@ -14,7 +14,8 @@ from sfss.structure import BytesSource
 
 
 def scan(text, keywords=()):
-    return sensitive.scan(BytesSource(text.encode("utf-8")), list(keywords))
+    """text 是 UTF-8 字符串，也可以直接给字节（其它编码的样本）。"""
+    return sensitive.scan(BytesSource(text if isinstance(text, bytes) else text.encode("utf-8")), list(keywords))
 
 
 def facts(text, keywords=()):
@@ -126,6 +127,15 @@ class KeywordTests(unittest.TestCase):
         self.assertEqual(["项目 代号", "alpha", "beta"], sensitive.normalize_keywords(["  项目   代号 ", "alpha", "beta", "alpha"]))
         self.assertEqual(["Alpha"], sensitive.normalize_keywords(["Alpha", "ALPHA"]))              # 去重不分大小写，留先出现的写法
         self.assertEqual(["ab cd"], sensitive.normalize_keywords(["ab\n cd"]))                     # 中间的换行、制表符压成一个空格
+
+
+class OtherEncodingsTests(unittest.TestCase):
+    def test_gbk_encoded_text_is_decoded_before_scanning(self):
+        """Windows 工具导出的文本常是 GBK：按它的编码解码后再检查，与结构摘要用的是同一个判断。"""
+        text = "联系人：张工，手机 13812345678\n项目代号 Orion-7\n".encode("gbk")
+        self.assertEqual(["手机号 1 处（第 1 行）", "关键词“orion-7” 1 处（第 2 行）"],
+                         sensitive.facts(scan(text, ["orion-7"])))
+        self.assertNotIn("13812345678", "".join(sensitive.facts(scan(text))))
 
 
 class ContentNeverLeavesTests(unittest.TestCase):

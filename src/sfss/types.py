@@ -11,6 +11,7 @@ class DetectedType:
     media_type: str
     extension: str
     known: bool
+    encoding: str = ""            # 文本的编码（utf-8 / gb18030）；非文本为空。不落库，读正文时按文件开头重新判断
 
 
 SIGNATURES = (
@@ -97,8 +98,58 @@ def custom_signatures(entries: List[dict]) -> List[Tuple[bytes, str, str]]:
             for entry in entries]
 
 
+# 文本编码的名称（给结构摘要等说明文字用）
+ENCODING_LABELS = {"utf-8": "UTF-8", "gb18030": "GBK / GB18030"}
+
+
+def _is_text(encoding: str, prefix: bytes) -> bool:
+    """按指定编码严格地增量解码这段字节（结尾一个不完整的多字节字符不算错）。"""
+    try:
+        codecs.getincrementaldecoder(encoding)(errors="strict").decode(prefix, final=False)
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def text_encoding(prefix: bytes) -> Optional[str]:
+    """这段字节是不是文本、是什么编码："utf-8"、"gb18030"（兼容 GBK、GB2312），或者不是文本（None）。
+
+    先按 UTF-8：增量解码，结尾一个被截断的多字节字符不算二进制——超过 8 KB 的中文文本常在取样处截断，
+    整段严格解码曾让这样的文本被当成 application/octet-stream、再因扩展名冲突被隔离。
+    不是 UTF-8 再按 GB18030 严格解码，并且解出来的字符要像正常文字：专用区与控制字符这类“怪字符”不超过 1%，
+    且汉字与全角符号不少于 2%，或者 ASCII 不少于 90%。这一关是给二进制数据准备的：类型未知的文件默认隔离，
+    把二进制误认成文本就等于放行。实测（2026-12-17）GBK 中文、多数 ASCII 的日志、中英混排文档的怪字符都是 0%；
+    随机字节与以四字节序列为主的数据直接解码失败。
+    """
+    if not prefix or b"\x00" in prefix:
+        return None
+    if _is_text("utf-8", prefix):
+        return "utf-8"
+    if not _is_text("gb18030", prefix):
+        return None
+    text = codecs.getincrementaldecoder("gb18030")(errors="strict").decode(prefix, final=False)
+    strange = sum(1 for character in text
+                  if 0xE000 <= ord(character) <= 0xF8FF or ord(character) == 0x7F
+                  or (ord(character) < 32 and character not in "\t\n\r\f\b\x1b\x07"))
+    cjk = sum(1 for character in text
+              if 0x3400 <= ord(character) <= 0x9FFF or 0x3000 <= ord(character) <= 0x303F or 0xFF00 <= ord(character) <= 0xFFEF)
+    ascii_only = sum(1 for character in text if character.isascii())
+    if strange * 100 > len(text):
+        return None
+    if cjk * 50 < len(text) and ascii_only * 10 < len(text) * 9:
+        return None
+    return "gb18030"
+
+
+def text_decoder(head: bytes) -> Tuple[codecs.IncrementalDecoder, str]:
+    """读正文用的解码器：按文件开头这段判断编码（utf-8 或 gb18030）。判断不出时按 UTF-8，解不了的字节换成替换字符。
+    解码器是增量的：分块读取时跨块的多字节字符不会被打断。"""
+    encoding = text_encoding(head) or "utf-8"
+    return codecs.getincrementaldecoder(encoding)(errors="replace"), encoding
+
+
 def detect_content(prefix: bytes, extra_signatures=()) -> DetectedType:
-    """内置签名 → 自定义类型 → 纯文本 → 未知。
+    """内置签名 → 自定义类型 → 纯文本（UTF-8，其次 GBK / GB18030）→ 未知。
 
     内置签名是安全底线，永远先匹配：管理员追加的类型无法改变内置类型的判定
     （否则一个短魔数就能让真实 PDF 被标成别的类型并判为扩展名冲突）。
@@ -109,15 +160,9 @@ def detect_content(prefix: bytes, extra_signatures=()) -> DetectedType:
     for signature, media_type, extension in signatures:
         if prefix.startswith(signature):
             return DetectedType(media_type, extension, True)
-    if prefix and b"\x00" not in prefix:
-        # 取来判定的只是文件开头的一段（服务里是 8192 字节），可能正好截断在一个多字节字符的中间——超过 8 KB 的
-        # 中文文本里这很常见。按增量解码判断：结尾这个不完整的字符不算二进制，其余字节必须都是合法的 UTF-8。
-        # 此前按整段严格解码，这样的文本被当成 application/octet-stream，再因扩展名冲突被隔离。
-        try:
-            codecs.getincrementaldecoder("utf-8")(errors="strict").decode(prefix, final=False)
-            return DetectedType("text/plain", ".txt", True)
-        except UnicodeDecodeError:
-            pass
+    encoding = text_encoding(prefix)
+    if encoding:
+        return DetectedType("text/plain", ".txt", True, encoding)
     return DetectedType("application/octet-stream", "", False)
 
 
