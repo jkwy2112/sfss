@@ -1,6 +1,7 @@
 """审批连接器（deploy/approval-connector）：只出网的小服务——把通知投递到 IM、接住审批人的操作、把决定签名回传。
 
-这里不连任何真实平台：企业微信的长连接用一段“脚本化”的假连接，飞书用假的 SDK 对象。守住的是边界：
+这里不连任何真实平台：企业微信的长连接用一段“脚本化”的假连接，飞书用假的 SDK 对象（装了 lark-oapi 时另有
+一条用真实 SDK 核对名字的用例，同样不连平台）。守住的是边界：
 - 核心登记通知必须带正确签名、在时间窗内、随机串不重放；不合规的请求什么都进不来；
 - 决定只能来自收到通知的那个人：卡片按钮按点的人核对，处理页按一次性令牌核对；
 - 回传带签名、可重试、幂等；核心拒绝时把原因说清楚；连接器自己不做任何审批规则判定；
@@ -8,6 +9,7 @@
 - 与核心的签名实现逐字节一致（两边放在一起对）。
 """
 import hashlib
+import importlib.util
 import json
 import queue
 import shutil
@@ -722,6 +724,45 @@ class FeishuChannelTests(unittest.TestCase):
     def start(self):
         threading.Thread(target=self.channel.start, args=(self.sink,), daemon=True).start()
         self.assertTrue(wait_until(lambda: self.started))
+
+    def test_a_refused_long_connection_is_retried_and_the_status_names_the_reason(self):
+        """平台拒绝连接（凭据无效、应用没有开长连接等）时 SDK 立即抛出且不重试：渠道不能就此退出。
+        状态要写明平台给的原因，退避后再试——本机测试时把 App Secret 抄错一位，要能一眼看出来。"""
+        attempts, held = [], threading.Event()
+
+        def start():
+            attempts.append(time.monotonic())
+            if len(attempts) == 1:
+                raise RuntimeError("1000040346: app_id is invalid")
+            held.wait(10)                                  # 第二次起像真的长连接一样阻塞
+
+        self.channel._sdk.ws = SimpleNamespace(Client=lambda *args, **kwargs: SimpleNamespace(start=start))
+        threading.Thread(target=self.channel.start, args=(self.sink,), daemon=True).start()
+        self.assertTrue(wait_until(lambda: self.channel.status().startswith("error: RuntimeError: 1000040346")))
+        self.assertTrue(wait_until(lambda: len(attempts) == 2, timeout=8))                 # 退避两秒后重试
+        self.assertEqual(["feishu: long connection failed (error: RuntimeError: 1000040346: app_id is invalid); "
+                          "reconnecting with backoff"], self.logs)                        # 只在第一次失败时记一行
+        self.channel.stop()
+        held.set()
+        self.assertTrue(wait_until(lambda: self.channel.status() == "stopped"))
+
+    @unittest.skipUnless(importlib.util.find_spec("lark_oapi"), "lark-oapi is not installed")
+    def test_the_real_sdk_provides_everything_the_channel_uses_before_connecting(self):
+        """装了真实 SDK（连接器镜像锁定 lark-oapi 1.9.0）时，把渠道在建立连接之前用到的名字逐个走一遍，不连飞书。
+        这里也必须用 import_module：SDK 包上的 event 属性是另一个同名模块（lark_oapi.api.event），按属性取会取错。"""
+        import lark_oapi as lark
+        handler = (lark.EventDispatcherHandler.builder("", "")
+                   .register_p2_card_action_trigger(lambda data, _options: None)
+                   .register_p2_im_message_receive_v1(lambda data, _options: None).build())
+        module = importlib.import_module("lark_oapi.event.callback.model.p2_card_action_trigger")
+        response = module.P2CardActionTriggerResponse({"toast": {"type": "info", "content": "ok"}})
+        self.assertIs(module.P2CardActionTriggerResponse, type(response))
+        connection = lark.ws.Client("cli_x", "secret", event_handler=handler, domain="https://open.feishu.cn",
+                                    log_level=lark.LogLevel.INFO)
+        rest = lark.Client.builder().app_id("cli_x").app_secret("secret").domain("https://open.feishu.cn").build()
+        request = importlib.import_module("lark_oapi.api.im.v1").CreateMessageRequest.builder().receive_id_type("open_id").build()
+        self.assertTrue(callable(connection.start))
+        self.assertTrue(callable(rest.im.v1.message.create) and request.receive_id_type == "open_id")
 
     def test_the_long_connection_registers_both_callbacks_and_sends_cards_tied_to_a_message_id(self):
         self.start()

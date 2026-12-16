@@ -119,7 +119,8 @@ SFSS 核心（蓝区）
    `im.message.receive_v1`（接收消息），并发布版本——连接器在线时才能保存长连接配置。
 3. 权限：发消息给用户（`im:message` 或 `im:message:send_as_bot`）、读取用户发给机器人的单聊消息；接收人要在
    应用的可用范围内。
-4. App ID 与 App Secret 写进配置的 `feishu` 段。
+4. App ID 与 App Secret 写进配置的 `feishu` 段，重启连接器后看 `/healthz` 的 `channels.feishu`：`connected` 表示长连接
+   已建立；`error: …` 是平台拒绝连接的原因（例如 `1000040346: app_id is invalid`），连接器会退避重试，改好凭据后重启。
 
 ## 上线前必须在真实租户上验证的事
 
@@ -157,3 +158,12 @@ source dev/core.env && python3.14 -m sfss.server --port 8080      # 在仓库根
 然后在本机管理台「审批流程」里把邮件服务器填 `127.0.0.1:2625`（STARTTLS，账号留空），处理页地址填
 `https://127.0.0.1:8444`。审批邮件会出现在 `dev/mailbox/` 与接收器的标准输出里，点链接打开处理页即可批准或驳回。
 `dev/` 里的东西只能用于本机，不能带到生产。
+
+本机登录要留意两点（2026-12-16 踩过）：
+
+- 登录接口只认数据库里的本地口令，环境变量里的口令在真实服务里不起作用，开发用户启动时只建账号。所以要先用
+  `sfss-admin init-admin --data-dir <数据目录> --password-file <口令文件>` 给 `admin` 设口令（核心停止时执行）；
+  其它开发账号用 `LocalAuthenticator.set_password` 设。脚本调用可以改用静态令牌 `Authorization: Bearer dev-<账号>`
+  （`SFSS_DEV_USERS` 里列出的账号），不用登录。
+- 开发模式下区域由请求头决定：`X-SFSS-Gateway-Role: admin` 是管理台，`X-SFSS-Zone: red` 是红区。登录时带哪个
+  门户的头，会话就属于哪个门户；拿红区的会话去绿区下载会被拒。

@@ -8,7 +8,8 @@
   就是收到这条消息的人（单聊里只有机器人与他本人）；
 - 回调处理必须在 3 秒内返回：先回一个提示，核心的往返放在后面做，结果另发一条消息；
 - 官方 Python SDK（lark-oapi ≥ 1.4.0）的长连接客户端是阻塞的、跑在自己的事件循环线程里；卡片按钮的回调值
-  必须是对象。
+  必须是对象。SDK 只对网络波动自己重连；平台拒绝连接时（凭据无效、应用没有开长连接等）立即抛出，由这里退避重试。
+用 lark-oapi 1.9.0 核对过：连接之前用到的名字都在，网络可达时平台对无效 app_id 的答复是 1000040346。
 """
 from __future__ import annotations
 
@@ -63,6 +64,7 @@ class FeishuChannel(Channel):
         self._logger = logger or (lambda message: None)
         self._client = None
         self._status = "stopped"
+        self._stop = threading.Event()
 
     def configured(self) -> bool:
         return bool(self.app_id and self.app_secret)
@@ -89,14 +91,31 @@ class FeishuChannel(Channel):
                    .build())
         self._client = lark.Client.builder().app_id(self.app_id).app_secret(self.app_secret).domain(self.domain).build()
         if self._response_class is None:
+            # 必须用 import_module：SDK 包上的 event 属性是另一个同名模块（lark_oapi.api.event），按属性取会取错
             module = importlib.import_module("lark_oapi.event.callback.model.p2_card_action_trigger")
             self._response_class = getattr(module, "P2CardActionTriggerResponse", None)
-        self._status = "connected"
-        try:
-            lark.ws.Client(self.app_id, self.app_secret, event_handler=handler, domain=self.domain,
-                           log_level=lark.LogLevel.INFO).start()      # 阻塞：SDK 自己重连
-        finally:
-            self._status = "stopped"
+        failures = 0
+        while not self._stop.is_set():
+            try:
+                self._status = "connected"
+                # 阻塞：连上之后的网络波动由 SDK 自己重连。平台拒绝连接时（app_id 或 app_secret 无效、应用没有开
+                # 长连接等）SDK 立即抛出且不重试：这里把平台给的原因写进状态，退避后再试，与企业微信渠道一致。
+                lark.ws.Client(self.app_id, self.app_secret, event_handler=handler, domain=self.domain,
+                               log_level=lark.LogLevel.INFO).start()
+            except Exception as exc:
+                failures += 1
+                self._status = f"error: {type(exc).__name__}: {exc}"[:200]
+                if failures == 1:
+                    self._logger(f"feishu: long connection failed ({self._status}); reconnecting with backoff")
+            else:
+                if self._stop.is_set():
+                    break
+                failures += 1                              # 长连接结束了：等一小会儿再建
+            self._stop.wait(min(60, 2 ** min(failures, 6)))
+        self._status = "stopped"
+
+    def stop(self) -> None:
+        self._stop.set()
 
     # ---- 收到审批人的操作 -------------------------------------------------------------------------
     def _card(self, sink, data):
