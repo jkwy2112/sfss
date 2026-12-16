@@ -21,9 +21,11 @@ from direction import fixture
 
 def verify(root, project, compose, override, env):
     root = Path(root)
-    admin_host = fixture(root)['portal_hosts']['admin']
+    hosts = fixture(root)['portal_hosts']
+    admin_host = hosts['admin']
     values = dict(line.split('=', 1) for line in (root / 'answers.env').read_text().splitlines()
                   if line and not line.startswith('#'))
+    portal_sources = json.loads((root / 'qa.json').read_text())['portal_sources']   # 夹具客户端在各自网络上的地址
     dc = ['docker', 'compose', '--env-file', str(env), '-p', project, '-f', str(compose), '-f', str(override)]
     manager = [str(Path(__file__).resolve().parent.parent / 'manage.sh'), '--env', str(root / 'answers.env')]
     config = root / 'state/config'
@@ -44,6 +46,51 @@ def verify(root, project, compose, override, env):
     def core_sources():
         lines = (config / 'core.env').read_text().splitlines()
         return dict(line.split('=', 1) for line in lines)['SFSS_ADMIN_SOURCE_CIDRS'].split(',')
+
+    # ---- 门户访问来源白名单：由区域网关执行，与上面的管理来源是同一记录里的另外两个名单 ----
+    def portal_block(role):
+        """网关配置里的门户名单（allow 的顺序保留）；没有限制时返回 None。"""
+        text = (config / f'{role}.conf').read_text()
+        if '# 门户访问来源白名单' not in text:
+            return None
+        start = text.index('# 门户访问来源白名单')
+        block = text[start:text.index('deny all;', start)]
+        if not start < text.index('\n    location '):
+            raise RuntimeError(f'the portal allowlist of the {role} gateway is not at server level: {block}')
+        return re.findall(r'allow ([^;]+);', block)
+
+    def expected_portal_block(listed):
+        # 名单在前，服务器自己的地址在后（发布地址、网桥网关、回环），供健康检查、部署验证和本机的 status 使用。
+        own = [str(ipaddress.ip_network(values['BIND_ADDRESS'] + '/32')),
+               str(ipaddress.ip_network(values['GATEWAY_SUBNET'])[1]) + '/32', '127.0.0.1/32']
+        return listed + [address for address in own if address not in listed]
+
+    def fetch(zone, url):
+        """夹具客户端容器里的一次 GET，返回状态码。"""
+        result = subprocess.run(dc + ['exec', '-T', 'qa-' + zone, 'python3', '/qa/client.py'],
+                                input=json.dumps({'url': url}), text=True, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(f'{zone} transport failed: {(result.stderr.strip().splitlines() or [""])[-1][:200]}')
+        return json.loads(result.stdout)['status']
+
+    def from_host(zone, path='/health'):
+        """服务器自己（宿主机）经发布端口访问门户，返回状态码：门户名单不为空时它也必须照常可达。"""
+        hostname = hosts[zone]
+        context = ssl.create_default_context(cafile=str(root / 'tls/clients/edge-ca.pem'))
+        with socket.create_connection(('127.0.0.1', int(values[zone.upper() + '_PORT'])), timeout=10) as raw:
+            with context.wrap_socket(raw, server_hostname=hostname) as conn:
+                conn.sendall(f'GET {path} HTTP/1.1\r\nHost: {hostname}\r\nConnection: close\r\n\r\n'.encode())
+                response = http.client.HTTPResponse(conn)
+                response.begin()
+                response.read()
+                return response.status
+
+    def portal_statuses():
+        """三个视角 × 两个门户：(本区客户端, 另一区客户端, 服务器自己) → 状态码。"""
+        return {(zone, view): status for zone in ('green', 'red')
+                for view, status in (('own', fetch(zone, f'https://{hosts[zone]}:8443/health')),
+                                     ('other', fetch('red' if zone == 'green' else 'green', f'https://{hosts[zone]}:8443/health')),
+                                     ('host', from_host(zone)))}
 
     def wait_ready():
         """宿主机（127.0.0.1）仍在白名单里：管理门户必须像以前一样可达并报告就绪。"""
@@ -77,35 +124,70 @@ def verify(root, project, compose, override, env):
         events = [json.loads(line)['event'] for line in audit.read_text().splitlines() if line.strip()]
         return result, events
 
-    def matches(networks):
+    def matches(networks, portals):
+        """数据库记录 = 渲染进网关与核心配置的值：管理来源（管理网关、统一入口、核心）和两个门户名单（区域网关）。"""
         record = manage('show-access-policy')
-        return (record.get('recorded') is True and record['management_source_cidrs'] == networks
-                and gateway_allows() == sorted(networks) and core_sources() == networks)
+        if not (record.get('recorded') is True and record['management_source_cidrs'] == networks
+                and gateway_allows() == sorted(networks) and core_sources() == networks):
+            return False
+        for role in ('green', 'red'):
+            listed = record.get(role + '_portal_cidrs') or []
+            if listed != [str(ipaddress.ip_network(value)) for value in portals[role]]:
+                return False
+            rendered = portal_block(role)
+            if (listed and rendered != expected_portal_block(listed)) or (not listed and rendered is not None):
+                return False
+        return True
 
+    unrestricted = {'green': [], 'red': []}
     expected = [str(ipaddress.ip_network(value.strip())) for value in values['SFSS_ADMIN_SOURCE_CIDRS'].split(',')]
-    if not matches(expected):
+    if not matches(expected, unrestricted):
         raise RuntimeError('initialize did not record the answers as the access policy, '
                            f'or the gateways were not rendered from it: {manage("show-access-policy")} {gateway_allows()}')
-    print('PASS: deploy recorded the access policy in the database; admin gateway and core were rendered from it', flush=True)
+    baseline = portal_statuses()
+    if set(baseline.values()) != {200}:
+        raise RuntimeError(f'no portal list is set, so every viewer must reach both portals: {baseline}')
+    print('PASS: deploy recorded the access policy in the database; admin gateway and core were rendered from it; '
+          'both portals are open to every network', flush=True)
 
     extra = '10.255.255.0/24'
-    result, events = change(['--management-cidrs', ','.join(expected + [extra])])
-    if not matches(expected + [extra]):
+    portals = {role: [portal_sources[role] + '/32'] for role in ('green', 'red')}
+    result, events = change(['--management-cidrs', ','.join(expected + [extra]),
+                             '--green-portal-cidrs', portals['green'][0], '--red-portal-cidrs', portals['red'][0]])
+    if not matches(expected + [extra], portals):
         raise RuntimeError(f'the change was not written to the database and re-rendered: {result}')
     if f'        {extra} 1;' not in (config / 'landing.conf').read_text():
         raise RuntimeError('the landing entry was not re-rendered from the database record')
     updates = [event for event in events if event['action'] == 'admin.access_policy.updated']
-    if len(updates) != 1 or json.loads(updates[0]['details'])['after']['management_source_cidrs'] != expected + [extra] \
-            or json.loads(updates[0]['details'])['before']['management_source_cidrs'] != expected:
+    after, before = json.loads(updates[0]['details'])['after'], json.loads(updates[0]['details'])['before']
+    if len(updates) != 1 or after['management_source_cidrs'] != expected + [extra] or before['management_source_cidrs'] != expected:
         raise RuntimeError('the access policy change is missing from the tamper-evident audit log')
     if not any(event['action'] == 'admin.access_policy.initialized' for event in events):
         raise RuntimeError('the initial access policy recorded by deploy is missing from the audit log')
     print('PASS: set-access-policy wrote the database record, re-rendered every gateway, resealed and restarted; audited', flush=True)
 
-    change(['--management-cidrs', ','.join(expected)])
-    if not matches(expected):
+    # 门户名单：只有本区的客户端和服务器自己能打开这个门户；另一区的客户端在区域网关得到 403（页面和接口都一样）。
+    restricted = portal_statuses()
+    expected_statuses = {**{(zone, 'own'): 200 for zone in ('green', 'red')}, **{(zone, 'other'): 403 for zone in ('green', 'red')},
+                         **{(zone, 'host'): 200 for zone in ('green', 'red')}}
+    if restricted != expected_statuses:
+        raise RuntimeError(f'portal source lists must admit only their own networks and the server itself: {restricted}')
+    for zone, other in (('green', 'red'), ('red', 'green')):
+        for path in ('/', '/v1/me', '/app.js'):
+            if fetch(other, f'https://{hosts[zone]}:8443{path}') != 403:
+                raise RuntimeError(f'the {zone} portal still serves {path} to a network outside its source list')
+    if after.get('green_portal_cidrs') != portals['green'] or after.get('red_portal_cidrs') != portals['red'] \
+            or before.get('green_portal_cidrs') != [] or before.get('red_portal_cidrs') != []:
+        raise RuntimeError(f'the portal source lists are missing from the audited change: {before} -> {after}')
+    print('PASS: each portal admits only its own source network and the server itself; other networks get 403 at the zone gateway; audited',
+          flush=True)
+
+    change(['--management-cidrs', ','.join(expected), '--green-portal-cidrs', '', '--red-portal-cidrs', ''])
+    if not matches(expected, unrestricted):
         raise RuntimeError('restoring the original access policy did not bring the rendered configuration back')
-    print('PASS: the access policy was restored through the same command', flush=True)
+    if set(portal_statuses().values()) != {200}:
+        raise RuntimeError('emptying the portal source lists must lift the restriction')
+    print('PASS: the access policy was restored through the same command; an empty portal list lifts the restriction', flush=True)
 
 
 if __name__ == '__main__':

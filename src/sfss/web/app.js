@@ -692,18 +692,26 @@ function renderPolicyRules(policy){
   const updated=$("#policy-updated");
   if(updated) updated.textContent=policy.generated_at?`按实际配置生成于 ${new Date(policy.generated_at*1000).toLocaleTimeString()}`:"";
 }
-/* ---- 访问来源（只读）：管理台与统一入口的来源网段，记录在数据库里，只能在服务器上以 root 执行命令修改 ---- */
+/* ---- 访问来源（只读）：管理台、统一入口与各门户的来源网段，记录在数据库里，只能在服务器上以 root 执行命令修改 ---- */
+/* 各行的名称来自接口下发的 labels.access_policy。“导向”只决定统一入口把访客送到哪个门户；“允许打开”决定哪些来源能打开门户本身。 */
 function renderAccessPolicy(policy){
   const rows=$("#access-policy-rows"), source=$("#access-policy-source"); if(!rows) return;
   rows.replaceChildren();
   if(!policy){ if(source) source.textContent="仅平台管理员可见"; rows.append(emptyRow(2,"仅平台管理员可以查看访问来源。")); return; }
   if(source) source.textContent=policy.recorded===true?"保存在数据库":"尚未写入数据库，当前使用部署时的初始值";
+  const words=(state.labels&&state.labels.access_policy)||{};
   const list=values=>Array.isArray(values)&&values.length?values.join(", "):"—";
-  const add=(entry,networks)=>{const tr=document.createElement("tr");tr.append(cell(entry),cell(list(networks)));rows.append(tr);};
-  add("管理台，以及统一入口的 /admin",policy.management_source_cidrs);
+  const portal=networks=>list(networks)==="—"?(words.unrestricted||"—"):list(networks);   // 门户名单为空 = 不限制
+  const add=(entry,networks,render=list)=>{const tr=document.createElement("tr");tr.append(cell(entry),cell(render(networks)));rows.append(tr);};
+  add(words.management||"",policy.management_source_cidrs);
   if((policy.landing_green_cidrs||[]).length||(policy.landing_red_cidrs||[]).length){
-    add("统一入口首页 · 导向绿区门户",policy.landing_green_cidrs);
-    add("统一入口首页 · 导向红区门户",policy.landing_red_cidrs);
+    add(words.landing_green||"",policy.landing_green_cidrs);
+    add(words.landing_red||"",policy.landing_red_cidrs);
+  }
+  // 门户名单由区域网关执行；两个都为空时没有任何门户被限制，这一段不显示
+  if((policy.green_portal_cidrs||[]).length||(policy.red_portal_cidrs||[]).length){
+    add(words.green_portal||"",policy.green_portal_cidrs,portal);
+    add(words.red_portal||"",policy.red_portal_cidrs,portal);
   }
 }
 function zoneCell(zoneId){const td=document.createElement("td");const chip=document.createElement("span");chip.className=`zone ${zoneId}`;chip.textContent=zoneNames[zoneId]||zoneId;td.append(chip);return td;}

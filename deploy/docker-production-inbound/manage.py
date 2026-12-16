@@ -315,6 +315,9 @@ def configuration(values):
         if network.version != 4 or network.num_addresses < 16:
             raise ValueError("deployment networks require IPv4 subnets with at least 16 addresses")
         values[key] = str(network)
+    # 区域门户允许访问的来源网段（可选）：留空表示不限制。只是全新部署的初始值，此后以数据库记录为准。
+    for key in ("GREEN_PORTAL_CIDRS", "RED_PORTAL_CIDRS"):
+        values[key] = ",".join(str(network) for network in _access_networks(values.get(key, ""), key, required=False))
     for key, network_key in (("BLUE_ADDRESS", "GATEWAY_SUBNET"), ("CLAMAV_ADDRESS", "SCANNER_SUBNET")):
         expected = str(ipaddress.ip_network(values[network_key]).network_address + 10)
         if key in values and values[key] != expected:
@@ -714,6 +717,8 @@ for name in ('server.pem','server-key.pem'):
         if policy.get("landing_green_cidrs") or policy.get("landing_red_cidrs"):
             values["LANDING_GREEN_CIDRS"] = ",".join(policy["landing_green_cidrs"])
             values["LANDING_RED_CIDRS"] = ",".join(policy["landing_red_cidrs"])
+        values["GREEN_PORTAL_CIDRS"] = ",".join(policy.get("green_portal_cidrs") or [])
+        values["RED_PORTAL_CIDRS"] = ",".join(policy.get("red_portal_cidrs") or [])
 
     def show_access_policy(self):
         policy = self.recorded_access_policy()
@@ -726,44 +731,50 @@ for name in ('server.pem','server-key.pem'):
         return self.admin("set-access-policy", "--data-dir", self.data_dir, "--initial",
                           "--management-cidrs", ",".join(self.admin_source_cidrs()),
                           "--landing-green-cidrs", self.values.get("LANDING_GREEN_CIDRS", "").strip() if landing else "",
-                          "--landing-red-cidrs", self.values.get("LANDING_RED_CIDRS", "").strip() if landing else "")
+                          "--landing-red-cidrs", self.values.get("LANDING_RED_CIDRS", "").strip() if landing else "",
+                          "--green-portal-cidrs", self.values.get("GREEN_PORTAL_CIDRS", ""),
+                          "--red-portal-cidrs", self.values.get("RED_PORTAL_CIDRS", ""))
 
-    def set_access_policy(self, management=None, landing_green=None, landing_red=None):
+    # 白名单的五个名单：命令行选项、数据库里的字段、校验时用的名称、是否必须至少一项
+    ACCESS_OPTIONS = (("--management-cidrs", "management_source_cidrs", "management source networks", True),
+                      ("--landing-green-cidrs", "landing_green_cidrs", "landing green source networks", False),
+                      ("--landing-red-cidrs", "landing_red_cidrs", "landing red source networks", False),
+                      ("--green-portal-cidrs", "green_portal_cidrs", "green portal source networks", False),
+                      ("--red-portal-cidrs", "red_portal_cidrs", "red portal source networks", False))
+
+    def set_access_policy(self, management=None, landing_green=None, landing_red=None, green_portal=None, red_portal=None):
         """修改网络访问白名单：写入数据库，并用数据库里的记录重新渲染网关与核心配置。
 
-        调用方（stack.sh set-access-policy）负责停服、确认，以及之后的 fingerprint 与 up；核心此时必须已停止。
+        每个名单没给出就保持不变。调用方（stack.sh set-access-policy）负责停服、确认，以及之后的 fingerprint 与 up；
+        核心此时必须已停止。
         """
-        changes = {
-            "--management-cidrs": _access_networks(management, "management source networks") if management is not None else None,
-            "--landing-green-cidrs": (_access_networks(landing_green, "landing green source networks", required=False)
-                                      if landing_green is not None else None),
-            "--landing-red-cidrs": (_access_networks(landing_red, "landing red source networks", required=False)
-                                    if landing_red is not None else None),
-        }
+        given = {"--management-cidrs": management, "--landing-green-cidrs": landing_green,
+                 "--landing-red-cidrs": landing_red, "--green-portal-cidrs": green_portal,
+                 "--red-portal-cidrs": red_portal}
+        changes = {flag: (_access_networks(given[flag], label, required=required) if given[flag] is not None else None)
+                   for flag, _field, label, required in self.ACCESS_OPTIONS}
         if all(value is None for value in changes.values()):
-            raise ValueError("nothing to change: pass --management-cidrs and/or --landing-green-cidrs and/or --landing-red-cidrs")
+            raise ValueError("nothing to change: pass --management-cidrs, --landing-green-cidrs, --landing-red-cidrs, "
+                             "--green-portal-cidrs and/or --red-portal-cidrs")
         lock = self.lock(core=True)
         self.offline()
         current = self.admin("show-access-policy", "--data-dir", self.data_dir)
         if not current.get("recorded"):
             raise ValueError("no access policy is recorded in the database; deploy first (initialize records the deployment values)")
-        fields = ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")
-        before = {field: list(current[field]) for field in fields}
-        merged = {"management_source_cidrs": changes["--management-cidrs"] or before["management_source_cidrs"],
-                  "landing_green_cidrs": (before["landing_green_cidrs"] if changes["--landing-green-cidrs"] is None
-                                          else changes["--landing-green-cidrs"]),
-                  "landing_red_cidrs": (before["landing_red_cidrs"] if changes["--landing-red-cidrs"] is None
-                                        else changes["--landing-red-cidrs"])}
+        before = {field: list(current.get(field) or []) for _flag, field, _label, _required in self.ACCESS_OPTIONS}
+        merged = {field: (before[field] if changes[flag] is None else changes[flag])
+                  for flag, field, _label, _required in self.ACCESS_OPTIONS}
         # 先在内存里用合并后的值过一遍部署包的全部校验（与全新部署相同）；不通过就不碰数据库。
         probe = dict(self.values)
         self._apply_access_policy(probe, merged)
         if self.landing_enabled(): landing_config(probe, merged["management_source_cidrs"])
+        self.portal_access_networks("green", probe); self.portal_access_networks("red", probe)
         snapshot = self.state / "changes" / ("access-" + uuid.uuid4().hex)
         snapshot.mkdir(parents=True, mode=0o700)
         shutil.copytree(self.config, snapshot / "config")
         arguments = ["set-access-policy", "--data-dir", self.data_dir]
         for flag, value in changes.items():
-            if value is not None: arguments += [flag, ",".join(value)]
+            if value is not None: arguments += [flag, ",".join(str(item) for item in value)]
         written = False
         try:
             result = self.admin(*arguments)
@@ -774,14 +785,14 @@ for name in ('server.pem','server-key.pem'):
         return {**result, "operation":"set-access-policy", "before":before, "snapshot":str(snapshot)}
 
     def _restore_access_policy(self, snapshot, before, written, cause):
-        """失败回滚：数据库记录恢复原值，配置目录恢复快照。回滚本身的问题如实报告，不吞掉。"""
+        """失败回滚：数据库记录恢复原值（五个名单全部写回），配置目录恢复快照。回滚本身的问题如实报告，不吞掉。"""
         problems = []
         if written:
             try:
-                self.admin("set-access-policy", "--data-dir", self.data_dir,
-                           "--management-cidrs", ",".join(before["management_source_cidrs"]),
-                           "--landing-green-cidrs", ",".join(before["landing_green_cidrs"]),
-                           "--landing-red-cidrs", ",".join(before["landing_red_cidrs"]))
+                arguments = ["set-access-policy", "--data-dir", self.data_dir]
+                for flag, field, _label, _required in self.ACCESS_OPTIONS:
+                    arguments += [flag, ",".join(before[field])]
+                self.admin(*arguments)
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                 problems.append(f"database rollback failed: {exc}")
         try:
@@ -791,6 +802,32 @@ for name in ('server.pem','server-key.pem'):
             problems.append(f"configuration rollback failed: {exc}")
         state = "; ".join(problems) if problems else "database record and rendered configuration restored"
         raise ValueError(f"access policy change failed and was rolled back ({state}); snapshot: {snapshot}; cause: {cause}") from cause
+
+    def portal_access_networks(self, role, values=None):
+        """区域门户允许访问的来源网段：数据库记录里的名单，加上服务器自己的几个地址。
+
+        返回空列表表示不限制（网络能通就能打开门户，再登录）。名单由区域网关执行；服务器自己的地址始终放行，
+        是为了健康检查、部署验证（verify）和本机的 status —— 服务器自己经发布端口访问时，网关看到的来源地址是
+        BIND_ADDRESS（直接 DNAT）或网桥的网关地址，即网段的第一个可用地址（经 docker-proxy 转发，取决于 Docker 版本），
+        两个都放行最稳妥。它们是服务器自己，不是用户网络；gateway 和 heartbeat 只在容器内部访问，来源是 127.0.0.1。
+        """
+        values = self.values if values is None else values
+        key = role.upper() + "_PORTAL_CIDRS"
+        listed = [str(network) for network in _access_networks(values.get(key, ""), key, required=False)]
+        if not listed:
+            return []
+        bridge = ipaddress.ip_network(values.get("GATEWAY_SUBNET") or "172.29.10.0/24")
+        always = [str(ipaddress.ip_network((values.get("BIND_ADDRESS") or "127.0.0.1") + "/32", strict=False)),
+                  f"{bridge[1]}/32", "127.0.0.1/32"]
+        return listed + [address for index, address in enumerate(always)
+                         if address not in listed and address not in always[:index]]
+
+    @staticmethod
+    def _portal_access_block(networks):
+        lines = ["    # 门户访问来源白名单（stack.sh set-access-policy）：只有这些来源能打开本门户的页面和接口，其余来源得到 403。",
+                 "    # 末尾几项是服务器自己的地址，始终放行：健康检查、部署验证和本机的 status 都从这里访问。"]
+        lines += [f"    allow {network};" for network in networks] + ["    deny all;", ""]
+        return "\n".join(lines) + "\n"
 
     def lock_images(self, offline=False):
         defaults = {"PYTHON_IMAGE":"python:3.12-slim-bookworm", "NGINX_IMAGE":"nginx:stable-alpine",
@@ -955,6 +992,15 @@ for name in ('server.pem','server-key.pem'):
                 content = content.replace(before, after)
             if role == "admin":
                 content = content.replace("allow 10.20.10.0/24;", "\n".join(f"allow {cidr};" for cidr in allowed_cidrs))
+            if role in ("green", "red"):
+                networks = self.portal_access_networks(role)
+                if networks:
+                    # 紧跟 listen 之后、在任何 location 之前：server 级的 allow / deny 被所有没有自带规则的 location 继承。
+                    anchor = content.find("\n    listen 8443 ssl http2;\n")
+                    if anchor < 0:
+                        raise ValueError(f"gateway template has no TLS listener to guard: {role}")
+                    end = anchor + len("\n    listen 8443 ssl http2;\n")
+                    content = content[:end] + self._portal_access_block(networks) + content[end:]
             (self.config / f"{role}.conf").write_text(header + content + "\n}\n")
             if role != "blue":
                 inc = (REPO / "deploy" / "nginx" / f"{self.proxy_prefix}-{role}-proxy.inc").read_text()
@@ -1967,6 +2013,8 @@ def main(argv=None):
     parser.add_argument("--management-cidrs", help="networks allowed to reach the management console (set-access-policy)")
     parser.add_argument("--landing-green-cidrs", help="source networks the landing entry sends to the green portal (set-access-policy)")
     parser.add_argument("--landing-red-cidrs", help="source networks the landing entry sends to the red portal (set-access-policy)")
+    parser.add_argument("--green-portal-cidrs", help="networks allowed to open the green portal itself; empty means no restriction (set-access-policy)")
+    parser.add_argument("--red-portal-cidrs", help="networks allowed to open the red portal itself; empty means no restriction (set-access-policy)")
     parser.add_argument("--backup-output", help="new absolute path of the data backup taken before upgrade-release (default: /var/backups/sfss-<direction>/)")
     parser.add_argument("--snapshot", help="snapshot directory reported by upgrade-release (rollback-release)")
     parser.add_argument("--compose-override", help="explicit extra Compose file for configuration changes (e.g. isolated QA networks)")
@@ -1986,7 +2034,8 @@ def main(argv=None):
             raise ValueError("--compose-override is available only with apply-clamav, enable-s3 or update-domain")
         if args.command != "update-domain" and any((args.zone, args.domain, args.certificate, args.private_key)):
             raise ValueError("domain options are available only with update-domain")
-        if args.command != "set-access-policy" and any((args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs)):
+        if args.command != "set-access-policy" and any((args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs,
+                                                        args.green_portal_cidrs, args.red_portal_cidrs)):
             raise ValueError("access policy options are available only with set-access-policy")
         if args.command != "upgrade-release" and args.backup_output:
             raise ValueError("--backup-output is available only with upgrade-release")
@@ -2019,7 +2068,8 @@ def main(argv=None):
             elif args.command == "show-access-policy":
                 result = deployment.show_access_policy()
             elif args.command == "set-access-policy":
-                result = deployment.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs)
+                result = deployment.set_access_policy(args.management_cidrs, args.landing_green_cidrs, args.landing_red_cidrs,
+                                                      args.green_portal_cidrs, args.red_portal_cidrs)
             elif args.command == "upgrade-release":
                 result = deployment.upgrade_release(args.image_lock, args.expected_sha256, args.backup_output)
             elif args.command == "rollback-release":

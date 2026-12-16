@@ -807,7 +807,43 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   console.log('Approval UI: to-do list, decision dialog, history, resubmission, workflow configuration and provider options come from backend APIs OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
+// ---- 访问来源卡片：各行的名称来自接口下发的 labels.access_policy，页面不写死；门户名单为空显示“不限制” ----
+// “导向”只决定统一入口把访客送到哪个门户，“允许打开”决定哪些来源能打开门户本身。管理员要能在这张卡片上
+// 看出某个门户是不是被限制了来源，以及另一个门户是不是没有限制。
+(() => {
+  const node = () => ({children: [], textContent: '', append(...items) { for (const item of items) this.children.push(item); },
+                       replaceChildren() { this.children = []; }});
+  const rows = node(), source = node();
+  const words = {management: 'M', landing_green: 'LG', landing_red: 'LR', green_portal: 'GP', red_portal: 'RP', unrestricted: '不限制…'};
+  const scope = {$: id => (id === '#access-policy-rows' ? rows : id === '#access-policy-source' ? source : undefined),
+                 document: {createElement: () => node()}, state: {labels: {access_policy: words}}};
+  vm.createContext(scope);
+  // 只加载这三个函数：emptyRow 占两行，cell 一行，renderAccessPolicy 到下一个函数为止
+  const firstLine = marker => { const at = code.indexOf(marker); assert.ok(at >= 0, marker); return code.slice(at, code.indexOf('\n', at)); };
+  const at = code.indexOf('function emptyRow(');
+  const atRender = code.indexOf('function renderAccessPolicy(policy){');
+  assert.ok(at >= 0 && atRender >= 0, 'renderAccessPolicy and emptyRow exist');
+  const emptyRow = code.slice(at, code.indexOf('\n', code.indexOf('\n', at) + 1));
+  vm.runInContext([emptyRow, firstLine('function cell('), code.slice(atRender, code.indexOf('function zoneCell(', atRender))].join('\n'), scope);
+  const text = () => rows.children.map(tr => tr.children.map(td => td.textContent).join('=')).join(' | ');
+  scope.renderAccessPolicy({recorded: true, management_source_cidrs: ['10.0.0.0/8'], green_portal_cidrs: [], red_portal_cidrs: []});
+  assert.equal(text(), 'M=10.0.0.0/8');                                   // 没有导向名单，也没有门户被限制：只有管理来源一行
+  scope.renderAccessPolicy({recorded: true, management_source_cidrs: ['10.0.0.0/8'], landing_red_cidrs: ['10.2.0.0/24'],
+                            green_portal_cidrs: [], red_portal_cidrs: ['10.3.0.0/16', '10.4.0.0/16']});
+  assert.equal(text(), 'M=10.0.0.0/8 | LG=— | LR=10.2.0.0/24 | GP=不限制… | RP=10.3.0.0/16, 10.4.0.0/16');
+  assert.equal(source.textContent, '保存在数据库');
+  scope.state.labels = {};                                                // 接口没给名称：页面不自己编一行字出来
+  scope.renderAccessPolicy({recorded: false, management_source_cidrs: ['10.0.0.0/8'], red_portal_cidrs: ['10.3.0.0/16']});
+  assert.equal([text(), source.textContent].join(' | '), '=10.0.0.0/8 | =— | =10.3.0.0/16 | 尚未写入数据库，当前使用部署时的初始值');
+  for (const word of ['管理台，以及统一入口的 /admin', '统一入口首页 · 导向绿区门户', '统一入口首页 · 导向红区门户',
+                      '绿区门户 · 允许打开的来源', '红区门户 · 允许打开的来源']) {
+    assert.equal(code.includes(`"${word}"`) || code.includes(`'${word}'`), false, `app.js must not hardcode "${word}"`);   // 名称只在 labels.py 里
+  }
+  console.log('Access policy card: row titles come from labels.access_policy and an empty portal list reads as unrestricted OK');
+})();
+
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----
+
 // 2026-11 的导航改版删掉了三块表单/容器而脚本还在（上传来源白名单、外发通道规则、生效策略表），
 // Python 测试全绿，到浏览器里才发现没有任何页面能设置允许上传的网段。这里按 id 全量比对，同类问题直接报错。
 // 允许名单只收“脚本自带空值保护、页面可以没有”的元素，新增条目请在后面写明原因。

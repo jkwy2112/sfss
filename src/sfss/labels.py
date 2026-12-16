@@ -245,6 +245,16 @@ VIRUS_SCANNING: Dict[str, str] = {
 }
 # 邮件服务器的加密方式
 SMTP_SECURITY: Dict[str, str] = {'starttls': 'STARTTLS（587 等端口）', 'ssl': 'SSL/TLS（465 等端口）'}
+# 管理台「传输配置」里“访问来源”卡片各行的名称（记录保存在数据库里，网页只读；见 access_policy.py）。
+# “导向”是统一入口把访客送到哪个门户；“允许打开”是哪些来源能打开门户本身，两者是两回事。
+ACCESS_POLICY: Dict[str, str] = {
+    'management': '管理台，以及统一入口的 /admin',
+    'landing_green': '统一入口首页 · 导向绿区门户',
+    'landing_red': '统一入口首页 · 导向红区门户',
+    'green_portal': '绿区门户 · 允许打开的来源',
+    'red_portal': '红区门户 · 允许打开的来源',
+    'unrestricted': '不限制（网络能通就能打开，再登录）',
+}
 NOTIFY_CHANNELS: Dict[str, str] = {'': '自动（优先企业微信 → 飞书 → 邮件）', 'wecom': '企业微信', 'feishu': '飞书', 'email': '邮件'}
 # 内置内容类型的名称：审批通知与待办里的“文件类型”用它（结构摘要见 structure.py）
 FILE_TYPES: Dict[str, str] = {'application/pdf': 'PDF 文档', 'application/zip': 'ZIP 压缩包',
@@ -282,6 +292,7 @@ def vocabulary() -> Dict[str, dict]:
         "approval_delivery": APPROVAL_DELIVERY, "smtp_security": SMTP_SECURITY,
         "file_types": FILE_TYPES, "notify_channels": NOTIFY_CHANNELS,
         "virus_scanning": VIRUS_SCANNING,
+        "access_policy": ACCESS_POLICY,
         "portal_titles": {**PORTAL_TITLES, **{
             zone_id: {"brand": DATA_PORTAL_BRAND.format(name=name), "login": DATA_PORTAL_LOGIN.format(name=name)}
             for zone_id, name in ZONES.items() if zone_id not in PORTAL_TITLES and zone_id != "development"}},

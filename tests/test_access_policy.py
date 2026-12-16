@@ -44,7 +44,20 @@ class AccessPolicyTests(unittest.TestCase):
         # 主机位被规范化成网段，重复项与空白被去掉
         record = access_policy.build([" 10.0.0.7/24 ", "10.0.0.0/24"], ["10.11.14.1/24"], ["10.13.24.0/24"])
         self.assertEqual({"management_source_cidrs": ["10.0.0.0/24"], "landing_green_cidrs": ["10.11.14.0/24"],
-                          "landing_red_cidrs": ["10.13.24.0/24"]}, record)
+                          "landing_red_cidrs": ["10.13.24.0/24"], "green_portal_cidrs": [], "red_portal_cidrs": []}, record)
+        # 门户自己的访问来源：可以只给一边、可以两边都有同一个网段；主机位被规范化
+        portals = access_policy.build(["10.11.70.0/24"], None, None, ["10.13.24.5/24"], ["10.13.24.0/24", "10.11.24.0/24"])
+        self.assertEqual((["10.13.24.0/24"], ["10.13.24.0/24", "10.11.24.0/24"]),
+                         (portals["green_portal_cidrs"], portals["red_portal_cidrs"]))
+        with self.assertRaisesRegex(access_policy.AccessPolicyError, "green portal source networks: invalid network"):
+            access_policy.build(["10.11.70.0/24"], None, None, ["10.13.24.0/40"], None)
+        with self.assertRaisesRegex(access_policy.AccessPolicyError, "green portal source networks must not include every address"):
+            access_policy.build(["10.11.70.0/24"], None, None, ["::/0"], None)
+        # 这一版之前的记录没有门户名单这两项：照样读得出来，是空名单（不限制）
+        self.store.set_config(access_policy.KEY, json.dumps({"management_source_cidrs": ["10.11.70.0/24"],
+                                                            "landing_green_cidrs": ["10.11.14.0/24"], "landing_red_cidrs": ["10.13.24.0/24"]}), "test")
+        old = access_policy.read(self.store)
+        self.assertEqual(([], []), (old["green_portal_cidrs"], old["red_portal_cidrs"]))
 
     def test_record_is_written_with_audit_and_counts_toward_the_configuration_fingerprint(self):
         self.assertIsNone(access_policy.read(self.store))
@@ -85,6 +98,21 @@ class AccessPolicyTests(unittest.TestCase):
         actions = [row["action"] for row in self.store.all(
             "SELECT action FROM audit_events WHERE action LIKE 'admin.access_policy.%' ORDER BY id")]
         self.assertEqual(["admin.access_policy.initialized", "admin.access_policy.updated"], actions)
+
+    def test_portal_source_lists_are_changed_on_their_own_and_emptiness_lifts_the_restriction(self):
+        """各门户允许访问的来源网段：可以单独改，没给出的（包括另外三个名单）保持不变；给空即取消限制。"""
+        set_access_policy(str(self.root), "10.11.70.0/24", "", "", initial=True, red_portal="10.13.24.0/24, 10.11.24.0/24")
+        record = access_policy.read(self.store)
+        self.assertEqual((["10.13.24.0/24", "10.11.24.0/24"], []), (record["red_portal_cidrs"], record["green_portal_cidrs"]))
+        changed = set_access_policy(str(self.root), green_portal="10.11.14.0/24")
+        self.assertEqual((["10.13.24.0/24", "10.11.24.0/24"], ["10.11.14.0/24"]),
+                         (changed["access_policy"]["red_portal_cidrs"], changed["access_policy"]["green_portal_cidrs"]))   # 红区名单没被带走
+        self.assertEqual((["10.11.70.0/24"], ["10.13.24.0/24", "10.11.24.0/24"]),
+                         (changed["access_policy"]["management_source_cidrs"], changed["before"]["red_portal_cidrs"]))
+        set_access_policy(str(self.root), red_portal="")                                            # 清空：取消对红区门户的限制
+        self.assertEqual([], access_policy.read(self.store)["red_portal_cidrs"])
+        event = self.store.one("SELECT details FROM audit_events WHERE action='admin.access_policy.updated' ORDER BY id DESC LIMIT 1")
+        self.assertIn("red_portal_cidrs", json.loads(event["details"])["after"])
 
     def test_host_command_refuses_unsafe_input_and_a_running_core(self):
         set_access_policy(str(self.root), "10.11.70.0/24", "", "", initial=True)

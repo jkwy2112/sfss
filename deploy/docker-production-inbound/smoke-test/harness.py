@@ -221,11 +221,13 @@ def main():
         env.write_text("".join(f"{key}={value}\n" for key,value in values.items()))
         env.chmod(0o600)
         subnets = {"green": green, "red": red, "admin": mgmt}
+        # 门户访问来源白名单（access_policy.py）：夹具客户端在各自网络上的地址固定下来，门户名单里写的就是它们。
+        portal_sources = {"green": address(green, 21), "red": address(red, 21)}
         # Uploads arrive from the upload zone's network; the host and loopback are admitted as well (release_upgrade.py
         # uploads through the published port when the SSO flow has not provisioned them).
         (fixture / "qa.json").write_text(json.dumps({"direction":direction["mode"],
                                                       "upload_cidrs":[subnets[direction["upload_zone"]],host_cidr,"127.0.0.1/32"],
-                                                      "management_cidrs":management,
+                                                      "management_cidrs":management, "portal_sources":portal_sources,
                                                       "landing_port":landing_port, "landing":portal}))
         manager = [str(package / "manage.sh"), "--env", str(env)]
         for command in ("lock-images", "prepare", "build"):
@@ -251,6 +253,11 @@ def main():
                 "extra_hosts": [f"{hosts['admin']}:{admin_green_ip}"] if zone == "green" else [],
                 "networks": {network: {}, "identity": {}, "landing": {"ipv4_address": landing_clients[zone]}}}
         services["admin"]["networks"]["qa_green"] = {"aliases": [hosts["admin"]], "ipv4_address": admin_green_ip}
+        # 两个数据区的网关互相接入对方的网络：门户名单不为空时，另一区的客户端必须被这个门户拒绝（access_policy.py）。
+        for zone, other, offset in (("red", "green", 12), ("green", "red", 12)):
+            services[zone]["networks"]["qa_" + other] = {"aliases": [hosts[zone]], "ipv4_address": address(subnets[other], offset)}
+        for zone in ("green", "red"):
+            services["qa-" + zone]["networks"]["qa_" + zone] = {"ipv4_address": portal_sources[zone]}
         services["landing"] = {"networks":{"landing":{"aliases":[LANDING_HOST],"ipv4_address":address(entry, 10)}}}
         if not args.skip_identity:
             # 一次性的身份源：独立于部署的服务，只接入身份网络；核心按 issuer 中的名称访问它。

@@ -666,8 +666,17 @@ class StackTests(unittest.TestCase):
             self.assertEqual(0, STACK.main(["--env", "answers", "set-access-policy", "--add-management-cidrs", "10.9.0.0/16",
                                             "--remove-landing-red-cidrs", "10.2.0.0/16", "--yes"]))
             factory.return_value.set_access_policy.assert_called_with(
-                None, None, None, True, add={"management": "10.9.0.0/16", "landing_green": None, "landing_red": None},
-                remove={"management": None, "landing_green": None, "landing_red": "10.2.0.0/16"})
+                None, None, None, True,
+                add={"management": "10.9.0.0/16", "landing_green": None, "landing_red": None, "green_portal": None, "red_portal": None},
+                remove={"management": None, "landing_green": None, "landing_red": "10.2.0.0/16", "green_portal": None, "red_portal": None})
+            # 门户自己的访问来源：可以单独给，空字符串表示取消限制
+            self.assertEqual(0, STACK.main(["--env", "answers", "set-access-policy", "--red-portal-cidrs", "10.30.0.0/16", "--yes"]))
+            factory.return_value.set_access_policy.assert_called_with(None, None, None, True, red_portal="10.30.0.0/16")
+            self.assertEqual(0, STACK.main(["--env", "answers", "set-access-policy", "--add-green-portal-cidrs", "10.10.0.0/16",
+                                            "--add-red-portal-cidrs", "", "--yes"]))
+            factory.return_value.set_access_policy.assert_called_with(
+                None, None, None, True, add={"management": None, "landing_green": None, "landing_red": None,
+                                             "green_portal": "10.10.0.0/16", "red_portal": ""})
 
     def test_release_upgrade_is_root_only_and_rolls_back_when_the_new_release_does_not_verify(self):
         """更换发布包而不重置数据只能在主机上以 root 执行：停服 → 停机备份并换核心镜像 → 启动并验证；

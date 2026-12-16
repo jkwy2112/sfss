@@ -131,7 +131,9 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，宿�
 ./stack.sh --env /root/sfss-answers.env set-access-policy \
     --management-cidrs <网段,网段>                                   # 谁能打开管理台；整体替换现有名单
 ./stack.sh --env /root/sfss-answers.env set-access-policy \
-    --landing-green-cidrs <网段,网段> --landing-red-cidrs <网段,网段>   # 统一入口把哪些来源送到绿区、红区门户（两项一起给）
+    --landing-green-cidrs <网段,网段> --landing-red-cidrs <网段,网段>   # 统一入口把哪些来源送到绿区、红区门户
+./stack.sh --env /root/sfss-answers.env set-access-policy \
+    --red-portal-cidrs <网段,网段>                                    # 哪些来源能直接打开红区门户（空 = 不限制）
 ./stack.sh --env /root/sfss-answers.env smtp-password              # 设置审批邮件的 SMTP 口令（交互输入；不用重启）
 ./stack.sh --env /root/sfss-answers.env upgrade-release \
     --image-lock /root/sfss-release/images.lock.json --expected-sha256 <摘要>   # 更换发布包而不重置数据（原地升级）

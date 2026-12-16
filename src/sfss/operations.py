@@ -767,8 +767,9 @@ def show_access_policy(data_dir: str, settings: Settings = None) -> dict:
 
 
 def set_access_policy(data_dir: str, management: str = None, landing_green: str = None,
-                      landing_red: str = None, initial: bool = False) -> dict:
-    """在主机上写入网络访问白名单（管理台与统一入口的来源网段）。
+                      landing_red: str = None, initial: bool = False, green_portal: str = None,
+                      red_portal: str = None) -> dict:
+    """在主机上写入网络访问白名单（管理台、统一入口的来源网段，以及各区域门户允许访问的来源网段）。
 
     网页上没有写入接口：这是唯一的写入途径，操作入口是部署包的 ``stack.sh set-access-policy``（root）。
     没有给出的列表保持不变；``initial`` 只在还没有记录时写入部署时的初始值，绝不覆盖已有记录。
@@ -781,8 +782,9 @@ def set_access_policy(data_dir: str, management: str = None, landing_green: str 
     db_path = root / "sfss.db"
     if not db_path.is_file():
         raise OperationError(f"数据库不存在: {db_path}")
-    if not initial and management is None and landing_green is None and landing_red is None:
-        raise OperationError("没有要修改的内容：至少给出管理来源网段、绿区来源网段、红区来源网段之一")
+    if (not initial and management is None and landing_green is None and landing_red is None
+            and green_portal is None and red_portal is None):
+        raise OperationError("没有要修改的内容：至少给出管理来源网段、绿区来源网段、红区来源网段、绿区门户或红区门户的访问来源之一")
     lock = acquire_runtime_lock(root)
     try:
         store = Store(db_path)
@@ -794,13 +796,18 @@ def set_access_policy(data_dir: str, management: str = None, landing_green: str 
         merged = {
             access_policy.MANAGEMENT: split(management) if management is not None else before[access_policy.MANAGEMENT],
             access_policy.LANDING_GREEN: (split(landing_green) if landing_green is not None
-                                          else before.get(access_policy.LANDING_GREEN, [])),
+                                          else (before or {}).get(access_policy.LANDING_GREEN, [])),
             access_policy.LANDING_RED: (split(landing_red) if landing_red is not None
-                                        else before.get(access_policy.LANDING_RED, [])),
+                                        else (before or {}).get(access_policy.LANDING_RED, [])),
+            access_policy.PORTAL_GREEN: (split(green_portal) if green_portal is not None
+                                         else (before or {}).get(access_policy.PORTAL_GREEN, [])),
+            access_policy.PORTAL_RED: (split(red_portal) if red_portal is not None
+                                       else (before or {}).get(access_policy.PORTAL_RED, [])),
         }
         try:
             written = access_policy.write(
                 store, merged[access_policy.MANAGEMENT], merged[access_policy.LANDING_GREEN], merged[access_policy.LANDING_RED],
+                merged[access_policy.PORTAL_GREEN], merged[access_policy.PORTAL_RED],
                 action="admin.access_policy.initialized" if initial else "admin.access_policy.updated", before=before)
         except access_policy.AccessPolicyError as exc:
             raise OperationError(f"访问白名单被拒绝：{exc}") from exc
@@ -861,6 +868,8 @@ def main():
     access_set_parser.add_argument("--management-cidrs", help="comma-separated networks allowed to reach the management console")
     access_set_parser.add_argument("--landing-green-cidrs", help="comma-separated source networks the landing entry sends to the green portal")
     access_set_parser.add_argument("--landing-red-cidrs", help="comma-separated source networks the landing entry sends to the red portal")
+    access_set_parser.add_argument("--green-portal-cidrs", help="comma-separated networks allowed to open the green portal itself (empty: no restriction)")
+    access_set_parser.add_argument("--red-portal-cidrs", help="comma-separated networks allowed to open the red portal itself (empty: no restriction)")
     access_set_parser.add_argument("--initial", action="store_true", help="record the deployment values only when no record exists; never overwrite")
     release_parser = commands.add_parser("record-release-change")
     release_parser.add_argument("--data-dir", required=True)
@@ -900,7 +909,7 @@ def main():
         elif args.command == "show-access-policy": result = show_access_policy(args.data_dir)
         elif args.command == "set-access-policy":
             result = set_access_policy(args.data_dir, args.management_cidrs, args.landing_green_cidrs,
-                                       args.landing_red_cidrs, args.initial)
+                                       args.landing_red_cidrs, args.initial, args.green_portal_cidrs, args.red_portal_cidrs)
         elif args.command == "record-release-change":
             result = record_release_change(args.data_dir, args.action, args.previous, args.release, args.backup_sha256)
         elif args.command == "migrate": result = migrate_data(Path(args.data_dir))

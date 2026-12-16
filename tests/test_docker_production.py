@@ -421,7 +421,8 @@ class ProductionDeploymentTests(unittest.TestCase):
             self.assertEqual(("initialize", "--data-dir", "/srv/sfss-inbound"), calls[0])
             # 全新部署把应答文件里的来源网段记入数据库（--initial 只在没有记录时写入），且在封存指纹之前完成
             self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--initial",
-                              "--management-cidrs", "10.20.10.0/24", "--landing-green-cidrs", "", "--landing-red-cidrs", ""), calls[1])
+                              "--management-cidrs", "10.20.10.0/24", "--landing-green-cidrs", "", "--landing-red-cidrs", "",
+                              "--green-portal-cidrs", "", "--red-portal-cidrs", ""), calls[1])
             self.assertEqual(2, len(calls))
             fingerprint.assert_called_once()
             self.assertEqual(("f" * 64, True), (result["fingerprint"]["sha256"], result["access_policy"]["recorded"]))
@@ -529,8 +530,61 @@ class ProductionDeploymentTests(unittest.TestCase):
         # 重新渲染时读取数据库记录：核心配置与网关白名单随之更新，与记录保持一致
         self.assertEqual("10.11.70.0/24,10.13.13.156/32", self.core_values(deployment)["SFSS_ADMIN_SOURCE_CIDRS"])
         self.assertIn("allow 10.13.13.156/32;", (deployment.config / "admin.conf").read_text())
-        self.assertEqual({key: current[key] for key in ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")}, result["before"])
+        self.assertEqual({key: current[key] for key in ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")},
+                         {key: result["before"][key] for key in ("management_source_cidrs", "landing_green_cidrs", "landing_red_cidrs")})
+        self.assertEqual(([], []), (result["before"]["green_portal_cidrs"], result["before"]["red_portal_cidrs"]))   # 这一版之前的记录没有门户名单：读出来是空名单
         self.assertTrue((Path(result["snapshot"]) / "config" / "core.env").is_file())
+
+    def test_portal_source_lists_are_enforced_by_the_zone_gateways(self):
+        """各门户允许访问的来源网段：渲染进绿区、红区网关（名单 + 服务器自己的地址，其余来源拒绝），蓝区与管理台不变；
+        名单为空时不放任何限制。改名单只带给出的那一项，其余三个名单保持不变；回滚时五个名单全部写回。"""
+        deployment, lock, fake = self.access_policy_fixture()
+        self.initialized(deployment)
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"], "landing_green_cidrs": [], "landing_red_cidrs": [],
+                   "green_portal_cidrs": [], "red_portal_cidrs": []}
+        deployment.values.update({"BIND_ADDRESS": "10.13.21.143", "GATEWAY_SUBNET": "172.29.10.0/24"})
+        changed = {**current, "green_portal_cidrs": ["10.10.0.0/16"], "red_portal_cidrs": ["10.30.0.0/16", "10.11.24.0/24"]}
+        replies = iter([current, {"status": "updated", "access_policy": changed}, changed])
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", side_effect=fake), patch.object(deployment, "admin", side_effect=lambda *args: next(replies)) as admin:
+            result = deployment.set_access_policy(green_portal="10.10.0.0/16", red_portal="10.30.0.5/24, 10.11.24.0/24")
+        self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--green-portal-cidrs", "10.10.0.0/16",
+                          "--red-portal-cidrs", "10.30.0.0/24,10.11.24.0/24"), admin.call_args_list[1].args)    # 主机位已规范化；另外三个名单不传
+        green, red = (deployment.config / "green.conf").read_text(), (deployment.config / "red.conf").read_text()
+        own = "    allow 10.13.21.143/32;\n    allow 172.29.10.1/32;\n    allow 127.0.0.1/32;\n    deny all;\n"
+        self.assertIn("    allow 10.10.0.0/16;\n" + own, green)                     # 名单在前，服务器自己的地址在后，最后拒绝其余来源
+        self.assertIn("    allow 10.30.0.0/16;\n    allow 10.11.24.0/24;\n" + own, red)
+        for config in (green, red):
+            # 紧跟 listen 之后：server 级规则被所有没有自带规则的 location 继承；心跳 location 自己的 allow 不受影响
+            self.assertRegex(config, r"listen 8443 ssl http2;\n    # 门户访问来源白名单[^\n]*\n    # [^\n]*\n    allow ")
+            self.assertLess(config.index("    deny all;"), config.index("location = /__heartbeat"))   # 在任何 location 之前，整站生效
+            self.assertEqual(1, config.count("    deny all;"))
+            self.assertIn("    location = /__heartbeat {\n", config)
+            self.assertNotIn("::1", config)                                             # 门户只监听 IPv4，不需要 IPv6 回环
+        for name in ("blue.conf", "admin.conf"):                                     # 蓝区与管理台不碰：它们有自己的规则
+            self.assertNotIn("# 门户访问来源白名单", (deployment.config / name).read_text())
+        self.assertEqual(["10.20.10.0/24"], result["before"]["management_source_cidrs"])
+        # 服务器自己的地址与名单重复、或发布地址就是回环地址时，不重复写出同一行
+        self.assertEqual(["10.11.14.0/24", "127.0.0.1/32", "172.29.10.1/32"],
+                         deployment.portal_access_networks("green", {"GREEN_PORTAL_CIDRS": "10.11.14.0/24", "BIND_ADDRESS": "127.0.0.1",
+                                                                     "GATEWAY_SUBNET": "172.29.10.0/24"}))
+        # 清空名单 = 取消限制：网关配置里不再有这一段
+        replies = iter([changed, {"status": "updated", "access_policy": current}, current])
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", side_effect=fake), patch.object(deployment, "admin", side_effect=lambda *args: next(replies)):
+            deployment.set_access_policy(red_portal="", green_portal="")
+        self.assertNotIn("门户访问来源白名单", (deployment.config / "red.conf").read_text())
+        # 回滚把五个名单全部写回原值
+        current.update({"green_portal_cidrs": ["10.10.0.0/16"], "red_portal_cidrs": ["10.30.0.0/16"]})
+        replies = iter([current, {"status": "updated", "access_policy": current}, current])
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY, "run", side_effect=fake), patch.object(deployment, "admin", side_effect=lambda *args: next(replies)) as admin, \
+             patch.object(deployment, "render", side_effect=ValueError("nginx -t failed")), self.assertRaisesRegex(ValueError, "rolled back"):
+            deployment.set_access_policy(red_portal="10.31.0.0/16")
+        self.assertEqual([call.args[0] for call in admin.call_args_list], ["show-access-policy", "set-access-policy", "set-access-policy"])
+        self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--management-cidrs", "10.20.10.0/24",
+                          "--landing-green-cidrs", "", "--landing-red-cidrs", "", "--green-portal-cidrs", "10.10.0.0/16",
+                          "--red-portal-cidrs", "10.30.0.0/16"), admin.call_args_list[-1].args)
 
     def test_one_landing_source_list_can_be_changed_on_its_own_and_keeps_the_other(self):
         """绿区、红区两个名单可以只改其中一个：没给出的那个沿用数据库里的现值，命令只带给出的那一项；
@@ -570,7 +624,7 @@ class ProductionDeploymentTests(unittest.TestCase):
                 deployment.set_access_policy(management="10.9.0.0/16")
         # 数据库记录恢复原值，配置目录恢复快照：不会留下“数据库是新值、网关是旧值”的半成品
         self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--management-cidrs", "10.20.10.0/24",
-                          "--landing-green-cidrs", "", "--landing-red-cidrs", ""), calls[3])
+                          "--landing-green-cidrs", "", "--landing-red-cidrs", "", "--green-portal-cidrs", "", "--red-portal-cidrs", ""), calls[3])
         self.assertEqual(original, (deployment.config / "core.env").read_text())
 
     # ---- 原地升级：换发布包而不重置数据 ----------------------------------------------------------------
