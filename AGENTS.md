@@ -118,4 +118,4 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 | `deploy/keycloak-standalone/{keycloak.sh,keycloak.py}` | 独立 Keycloak 部署；`sfss-client` 为应用创建 OIDC 客户端 |
 | `deploy/deploy_common.py` | 两个部署包共用的证书、主机、HTTPS 工具 |
 | `tests/` | unittest；`tests/test_web_admin.js` 是 JS 冒烟，`tests/test_approval_workflow.py` 覆盖审批流程 |
-| `docs/` | 架构、验收、协议文档（PRODUCTION_ACCEPTANCE 是发布闸门） |
+| `docs/` | 架构、验收、协议文档（PRODUCTION_ACCEPTANCE 是发布闸门）；`docs/OPERATIONS_GUIDE.md` 是面向使用者与管理员的常用操作手册——改了页面名称、流程或主机命令时同步更新它 |
