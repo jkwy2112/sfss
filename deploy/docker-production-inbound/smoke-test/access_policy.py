@@ -60,10 +60,11 @@ def verify(root, project, compose, override, env):
         return re.findall(r'allow ([^;]+);', block)
 
     def expected_portal_block(listed):
-        # 名单在前，服务器自己的地址在后（发布地址、网桥网关、回环），供健康检查、部署验证和本机的 status 使用。
+        # 名单在前，服务器自己的地址在后（发布地址、网桥网关、回环），供健康检查、部署验证和本机的 status 使用；
+        # 与名单重复或彼此重复的地址只写一次（夹具的发布地址就是回环地址）。
         own = [str(ipaddress.ip_network(values['BIND_ADDRESS'] + '/32')),
                str(ipaddress.ip_network(values['GATEWAY_SUBNET'])[1]) + '/32', '127.0.0.1/32']
-        return listed + [address for address in own if address not in listed]
+        return listed + [address for index, address in enumerate(own) if address not in listed and address not in own[:index]]
 
     def fetch(zone, url):
         """夹具客户端容器里的一次 GET，返回状态码。"""
@@ -124,26 +125,30 @@ def verify(root, project, compose, override, env):
         events = [json.loads(line)['event'] for line in audit.read_text().splitlines() if line.strip()]
         return result, events
 
-    def matches(networks, portals):
-        """数据库记录 = 渲染进网关与核心配置的值：管理来源（管理网关、统一入口、核心）和两个门户名单（区域网关）。"""
+    def mismatch(networks, portals):
+        """数据库记录与渲染进配置的值不一致时，返回第一处不一致（带实际观测值和期望值）；一致时返回 None。
+
+        管理来源看三处（数据库记录、管理网关、核心配置），两个门户名单看两处（数据库记录、区域网关）。
+        """
         record = manage('show-access-policy')
-        if not (record.get('recorded') is True and record['management_source_cidrs'] == networks
-                and gateway_allows() == sorted(networks) and core_sources() == networks):
-            return False
+        pairs = [('recorded in the database', record.get('recorded'), True),
+                 ('management networks in the record', record.get('management_source_cidrs'), networks),
+                 ('management networks on the admin gateway', gateway_allows(), sorted(networks)),
+                 ('management networks in the core configuration', core_sources(), networks)]
         for role in ('green', 'red'):
-            listed = record.get(role + '_portal_cidrs') or []
-            if listed != [str(ipaddress.ip_network(value)) for value in portals[role]]:
-                return False
-            rendered = portal_block(role)
-            if (listed and rendered != expected_portal_block(listed)) or (not listed and rendered is not None):
-                return False
-        return True
+            wanted = [str(ipaddress.ip_network(value)) for value in portals[role]]
+            pairs += [(f'{role} portal list in the record', record.get(role + '_portal_cidrs') or [], wanted),
+                      (f'{role} portal list rendered into the {role} gateway', portal_block(role),
+                       expected_portal_block(wanted) if wanted else None)]
+        return next((f'{label}: observed {observed!r}, expected {expected!r}'
+                     for label, observed, expected in pairs if observed != expected), None)
 
     unrestricted = {'green': [], 'red': []}
     expected = [str(ipaddress.ip_network(value.strip())) for value in values['SFSS_ADMIN_SOURCE_CIDRS'].split(',')]
-    if not matches(expected, unrestricted):
+    problem = mismatch(expected, unrestricted)
+    if problem:
         raise RuntimeError('initialize did not record the answers as the access policy, '
-                           f'or the gateways were not rendered from it: {manage("show-access-policy")} {gateway_allows()}')
+                           f'or the gateways were not rendered from it: {problem}')
     baseline = portal_statuses()
     if set(baseline.values()) != {200}:
         raise RuntimeError(f'no portal list is set, so every viewer must reach both portals: {baseline}')
@@ -154,8 +159,9 @@ def verify(root, project, compose, override, env):
     portals = {role: [portal_sources[role] + '/32'] for role in ('green', 'red')}
     result, events = change(['--management-cidrs', ','.join(expected + [extra]),
                              '--green-portal-cidrs', portals['green'][0], '--red-portal-cidrs', portals['red'][0]])
-    if not matches(expected + [extra], portals):
-        raise RuntimeError(f'the change was not written to the database and re-rendered: {result}')
+    problem = mismatch(expected + [extra], portals)
+    if problem:
+        raise RuntimeError(f'the change was not written to the database and re-rendered: {problem}; command result: {result}')
     if f'        {extra} 1;' not in (config / 'landing.conf').read_text():
         raise RuntimeError('the landing entry was not re-rendered from the database record')
     updates = [event for event in events if event['action'] == 'admin.access_policy.updated']
@@ -183,8 +189,9 @@ def verify(root, project, compose, override, env):
           flush=True)
 
     change(['--management-cidrs', ','.join(expected), '--green-portal-cidrs', '', '--red-portal-cidrs', ''])
-    if not matches(expected, unrestricted):
-        raise RuntimeError('restoring the original access policy did not bring the rendered configuration back')
+    problem = mismatch(expected, unrestricted)
+    if problem:
+        raise RuntimeError(f'restoring the original access policy did not bring the rendered configuration back: {problem}')
     if set(portal_statuses().values()) != {200}:
         raise RuntimeError('emptying the portal source lists must lift the restriction')
     print('PASS: the access policy was restored through the same command; an empty portal list lifts the restriction', flush=True)
