@@ -162,6 +162,8 @@ AUDIT_ACTIONS: Dict[str, str] = {
     'approval.im.bind': '绑定 IM 账号',
     'admin.approval_workflow.read': '查看审批流程',
     'admin.approval_workflow.update': '修改审批流程',
+    'admin.sensitive_keywords.read': '查看敏感内容关键词',
+    'admin.sensitive_keywords.update': '修改敏感内容关键词',
     'admin.approval_requests.read': '查看审批申请',
 }
 

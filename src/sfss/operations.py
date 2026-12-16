@@ -162,7 +162,7 @@ def config_fingerprint(data_dir: Path, settings: Settings):
     try:
         store = Store(root / "sfss.db", read_only=True)
         digest = settings.configuration_fingerprint(
-            store.all("SELECT key,value FROM system_config ORDER BY key"))
+            settings.sealed_configuration(store))
         return {"status":"ok", "sha256":digest, "release_id":settings.release_id,
                 "python":platform.python_version()}
     finally:
@@ -431,7 +431,7 @@ def preflight(settings: Settings, require_production: bool = True):
         try:
             store = Store(root / "sfss.db", read_only=True)
             fingerprint = settings.configuration_fingerprint(
-                store.all("SELECT key,value FROM system_config ORDER BY key"))
+                settings.sealed_configuration(store))
             fingerprint_ok = (settings.environment != "production" or
                               fingerprint == settings.expected_config_sha256)
             record("configuration_fingerprint", {

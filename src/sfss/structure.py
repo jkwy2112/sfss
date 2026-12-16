@@ -496,30 +496,67 @@ def _elf(source: PayloadSource) -> List[str]:
             f"{ELF_MACHINES.get(machine, '未知架构')}"]
 
 
+SAMPLE_LINES = 20000                     # 判断文本的性质、算重复率只看开头这么多行（内存有界）
+LOG_LINE = re.compile(r"\s*\[?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[ T]\d{1,2}:\d{2}")     # 行首是日期时间：像日志
+CODE_LINE = re.compile(r"\s*(?:def|class|function|import|from|package|#\s*include|module|entity|library|use|fn|pub|sub|proc|"
+                       r"return|var|let|const|type|struct|interface|switch|case|end\b|if|for|while)\b")
+BLOB_LINE = re.compile(r"[A-Za-z0-9+/=]{200,}")                    # 很长的一串编码字符：可能是编码过的数据或嵌入的文件
+# 按扩展名能看出的源码、文件与日志类型（这些扩展名的内容类型都是纯文本）
+SOURCE_SUFFIXES = {".py": "Python", ".c": "C", ".h": "C/C++ 头文件", ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".hpp": "C++ 头文件",
+                   ".v": "Verilog", ".sv": "SystemVerilog", ".vhd": "VHDL", ".vhdl": "VHDL", ".js": "JavaScript", ".mjs": "JavaScript",
+                   ".ts": "TypeScript", ".java": "Java", ".go": "Go", ".rs": "Rust", ".rb": "Ruby", ".php": "PHP", ".cs": "C#",
+                   ".sh": "Shell", ".bash": "Shell", ".sql": "SQL", ".r": "R", ".m": "Objective-C 或 MATLAB", ".scala": "Scala",
+                   ".kt": "Kotlin", ".swift": "Swift", ".lua": "Lua", ".pl": "Perl"}
+DOCUMENT_SUFFIXES = {".html": "HTML", ".htm": "HTML", ".xml": "XML", ".yaml": "YAML", ".yml": "YAML", ".toml": "TOML", ".ini": "INI",
+                     ".cfg": "配置", ".conf": "配置", ".properties": "Java 属性配置"}
+LOG_SUFFIXES = {".log"}
+
+
 def _text(source: PayloadSource, filename: str) -> List[str]:
-    """文本类：行数、最长一行、字符集，以及按扩展名能看出的格式（JSON 的顶层形状、CSV 的行列数）。不输出任何一行内容。"""
+    """文本类：行数、最长一行、字符集，文件是什么性质（哪种源码、像日志还是像文档）、重复行占比、有没有超长编码串，
+    以及按扩展名能看出的格式（JSON 的顶层形状、CSV 的行列数）。不输出任何一行内容。"""
     limit = min(source.size, TEXT_SCAN_BYTES)
     if source.size == 0:
         return ["空文件"]
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     lines = 0; longest = 0; ascii_only = True; cjk = False; first_line = None; carry = ""
+    seen = set(); distinct = 0; nonempty = 0; log_like = 0; code_like = 0; blobs = 0; undecodable = 0
+
+    def account(part: str) -> None:
+        nonlocal longest, first_line, distinct, nonempty, log_like, code_like, blobs
+        longest = max(longest, len(part))
+        if first_line is None:
+            first_line = part
+        if part.strip():
+            nonempty += 1
+        if lines <= SAMPLE_LINES:                              # 性质与重复率只统计开头的一部分
+            digest = hash(part)
+            if digest not in seen:
+                seen.add(digest); distinct += 1
+            stripped = part.strip()
+            if LOG_LINE.match(part):
+                log_like += 1
+            if CODE_LINE.match(part) or stripped.endswith((";", "{", "}")):
+                code_like += 1
+            if len(part) >= 200 and BLOB_LINE.fullmatch(part.strip()):
+                blobs += 1
+
     for chunk in source.stream(limit):
         text = carry + decoder.decode(chunk)
         if not text:
             continue
+        undecodable += text.count("\ufffd")
         parts = text.split("\n"); carry = parts.pop()
         for part in parts:
-            lines += 1; longest = max(longest, len(part))
-            if first_line is None:
-                first_line = part
+            lines += 1; account(part)
         ascii_only = ascii_only and text.isascii()
         cjk = cjk or bool(CJ_K.search(text))
     tail = carry + decoder.decode(b"", final=True)
     if tail:
-        lines += 1; longest = max(longest, len(tail))
-        first_line = first_line if first_line is not None else tail
+        lines += 1; account(tail)
         ascii_only = ascii_only and tail.isascii()
         cjk = cjk or bool(CJ_K.search(tail))
+        undecodable += tail.count("\ufffd")
     facts = []
     suffix = Path(filename or "").suffix.lower()
     if suffix == ".json" and source.size <= TEXT_SCAN_BYTES:
@@ -533,6 +570,27 @@ def _text(source: PayloadSource, filename: str) -> List[str]:
         facts.append(f"CSV，{columns} 列，约 {max(0, lines - 1)} 行数据")
     facts.append(f"{lines}{'+' if source.size > limit else ''} 行文本，最长一行 {longest} 个字符")
     facts.append("仅 ASCII 字符" if ascii_only else "含中文或日韩文字" if cjk else "非 ASCII 的 Unicode 文本")
+    sampled = min(lines, SAMPLE_LINES)                       # 实际参与了性质判断与重复率统计的行数
+    # 文件的性质：扩展名说明问题就按扩展名；.txt 和认不出的扩展名按开头的行像什么判断
+    if suffix in SOURCE_SUFFIXES:
+        facts.append(f"按扩展名是 {SOURCE_SUFFIXES[suffix]} 源码")
+    elif suffix in DOCUMENT_SUFFIXES:
+        facts.append(f"按扩展名是 {DOCUMENT_SUFFIXES[suffix]} 文件")
+    elif suffix in LOG_SUFFIXES:
+        facts.append("日志文件")
+    elif nonempty >= 20 and suffix not in (".json", ".csv"):
+        if log_like >= 0.4 * nonempty:
+            facts.append("像日志（多数行以时间开头）")
+        elif code_like >= 0.15 * nonempty:
+            facts.append("像程序源码或配置文本")
+        else:
+            facts.append("像文档或说明文字")
+    if sampled >= 50 and sampled - distinct >= 0.5 * sampled:
+        facts.append(f"约 {round(100 * (sampled - distinct) / sampled)}% 的行与前面的行重复")
+    if blobs:
+        facts.append(f"含 {blobs if blobs < 1000 else '999+'} 行超长编码串（可能是编码过的数据或嵌入的文件）")
+    if undecodable:
+        facts.append("含无法按 UTF-8 解码的内容（可能是其它编码，或夹带二进制数据）")
     if suffix == ".json" and source.size > TEXT_SCAN_BYTES:
         facts.append(f"超过 {human_size(TEXT_SCAN_BYTES)}，未解析结构")
     return facts

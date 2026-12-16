@@ -126,6 +126,8 @@ class ApprovalConnectorTests(unittest.TestCase):
                          "审批时限："):
             self.assertIn(expected, text)
         self.assertNotIn("classified layout", body.decode())      # 发出去的只有“形状”
+        self.assertIn("敏感内容：密级或保密标识 1 处（第 1 行）", text)     # 敏感内容检查：只有类别、次数、行号
+        self.assertLess(text.index("文件结构："), text.index("敏感内容："))
         self.assertEqual((transfer["approval_expires_at"], notice["decision"]), (notice["expires_at"], True))
         timestamp, nonce = headers["X-SFSS-Approval-Timestamp"], headers["X-SFSS-Approval-Nonce"]
         self.assertEqual(relay_signature(SUBMIT_KEY, timestamp, nonce, body), headers["X-SFSS-Approval-Signature"])

@@ -372,7 +372,7 @@ async function loadPage(page){
     else if(page==="storage-mgmt"){ await loadStorageMgmt(); }
     else if(page==="system-config"){ void loadContentTypes(); }
     else if(page==="user-mgmt"||page==="role-mgmt"){ await loadAdmin(); void loadRoles(); }
-    else if(page==="approval-flow"){ await loadAdmin(); await loadApprovalFlow(); }
+    else if(page==="approval-flow"){ await loadAdmin(); await loadApprovalFlow(); void loadSensitiveKeywords(); }
     else if(ADMIN_PAGES.has(page)){ await loadAdmin(); }
   }catch(err){ toast(err.message); }
 }
@@ -926,7 +926,8 @@ function showApprovalEvidence(transfer){
   ].filter(Boolean));
   const lines=dialog.children[1].textContent.split("\n");
   api(`/v1/approvals/pending/${transfer.id}/evidence`).then(evidence=>{
-    lines[lines.length-1]=`文件结构：${evidence.file_type}`+((evidence.facts||[]).length?`\n${(evidence.facts||[]).map(fact=>`· ${fact}`).join("\n")}`:"");
+    lines[lines.length-1]=`文件结构：${evidence.file_type}`+((evidence.facts||[]).length?`\n${(evidence.facts||[]).map(fact=>`· ${fact}`).join("\n")}`:"")
+      +((evidence.sensitive||[]).length?`\n敏感内容：${evidence.sensitive.join("；")}`:"");   // 敏感内容检查的结果：只有类别、次数、行号
     dialog.children[1].textContent=lines.join("\n");
   }).catch(()=>{ lines[lines.length-1]="文件结构：暂时读不到"; dialog.children[1].textContent=lines.join("\n"); });
 }
@@ -1954,3 +1955,35 @@ $("#approval-flow-form")?.addEventListener("submit", async event=>{
 });
 $("#outbound-provider")?.addEventListener("change", ()=>renderApprovalProviderNote());
 $("#outbound-resubmit-cancel")?.addEventListener("click", cancelResubmit);
+
+/* ---- 敏感内容关键词（管理台「审批流程」页，仅平台管理员）：存在数据库里，经 /v1/admin/sensitive-keywords 读写。
+   保存即生效、不计入配置指纹。内置规则、扫描范围与各项上限都来自接口，页面不写死。 ---- */
+async function loadSensitiveKeywords(){
+  if(!$("#sensitive-keywords-form")) return;
+  let data;
+  try{ data = await api("/v1/admin/sensitive-keywords"); }
+  catch(err){ toast(err.message); return; }
+  $("#sensitive-keywords").value=(data.keywords||[]).join("\n");
+  const rules=$("#sensitive-builtin-rules");
+  if(rules){
+    const limits=data.limits||{};
+    rules.textContent="始终检查的内置规则："+(data.builtin||[]).map(rule=>rule.label).join("、")
+      +"。"+(data.scan_limit?`只检查文本类文件开头的 ${data.scan_limit}；`:"")
+      +(limits.keywords?`最多 ${limits.keywords} 个关键词，每个 ${limits.min_length} 到 ${limits.max_length} 个字符。`:"")
+      +"未命中只说明没撞上规则，不等于内容安全。";
+  }
+}
+$("#sensitive-keywords-form")?.addEventListener("submit",async event=>{
+  event.preventDefault();
+  const status=$("#sensitive-keywords-status"), button=event.submitter;
+  const keywords=$("#sensitive-keywords").value.split("\n").map(line=>line.trim()).filter(Boolean);
+  if(status) status.textContent="正在保存…";
+  if(button) button.disabled=true;
+  try{
+    const result=await api("/v1/admin/sensitive-keywords",{method:"PUT",json:{keywords}});
+    $("#sensitive-keywords").value=(result.keywords||[]).join("\n");        // 规范化之后的（去空白、去重）
+    if(status) status.textContent=`已保存 ${(result.keywords||[]).length} 个关键词，对新发起的审批生效。`;
+    toast("敏感内容关键词已保存");
+  }catch(err){ if(status) status.textContent=err.message; }
+  finally{ if(button) button.disabled=false; }
+});

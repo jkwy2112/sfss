@@ -46,6 +46,8 @@ from .service import SFSSService, ServiceError
 from . import __version__
 from . import labels
 from . import approval_workflow
+from . import sensitive
+from . import structure
 
 
 class BoundedThreadingMixIn(socketserver.ThreadingMixIn):
@@ -1010,8 +1012,7 @@ def make_handler(service: SFSSService, authenticator):
                 relay_errors = service.settings.approval_relay_errors() if relay_required else []
                 secret_errors = service.settings.runtime_secret_errors()
                 artifact_errors = service.security_artifact_errors()
-                fingerprint = service.settings.configuration_fingerprint(
-                    service.store.all("SELECT key,value FROM system_config ORDER BY key"))
+                fingerprint = service.settings.configuration_fingerprint(service.settings.sealed_configuration(service.store))
                 configuration_ok = (service.settings.environment != "production" or
                                     fingerprint == service.settings.expected_config_sha256)
                 maintenance_age = max(0, int(time.time()) - service.last_maintenance_at) if service.last_maintenance_at else None
@@ -1591,8 +1592,7 @@ def make_handler(service: SFSSService, authenticator):
                         raise ServiceError(503, "deployed ClamAV policy is unavailable; file-count changes were not saved") from exc
                     values["clamav_max_files"] = str(requested_max_files)
                     clamav_restart_required = requested_max_files != current_max_files
-                projected = {row["key"]:row["value"] for row in service.store.all(
-                    "SELECT key,value FROM system_config ORDER BY key")}
+                projected = {row["key"]:row["value"] for row in service.settings.sealed_configuration(service.store)}
                 projected.update(values)
                 observed_fingerprint = service.settings.configuration_fingerprint(
                     ({"key":key, "value":value} for key, value in sorted(projected.items())))
@@ -2191,6 +2191,25 @@ def make_handler(service: SFSSService, authenticator):
                              "wecom_notify": clean["channels"]["wecom"], "feishu_notify": clean["channels"]["feishu"]}))
                 return self.respond(200, {"workflow": workflow})
 
+            if method in {"GET", "PUT"} and path == ["v1", "admin", "sensitive-keywords"]:
+                # 敏感内容关键词：平台管理员维护，审批通知里“敏感内容”一行按它和内置规则检查。只有计数与行号离开隔离区。
+                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
+                if method == "GET":
+                    self.audit(actor, "admin.sensitive_keywords.read", "success")
+                else:
+                    try:
+                        service.set_sensitive_keywords(
+                            (self.read_json() or {}).get("keywords"), actor,
+                            audit=self.audit_payload(actor, "admin.sensitive_keywords.updated", "success"))
+                    except sensitive.KeywordError as exc:
+                        raise ServiceError(400, str(exc)) from exc
+                # 读取与保存返回同一个形状；说明用的数字都来自这里，前端不写死
+                return self.respond(200, {"keywords": service.sensitive_keywords(), "builtin": sensitive.builtin_rules(),
+                                          "scan_limit": structure.human_size(sensitive.SCAN_BYTES),
+                                          "limits": {"keywords": sensitive.MAX_KEYWORDS,
+                                                     "min_length": sensitive.MIN_KEYWORD_LENGTH,
+                                                     "max_length": sensitive.MAX_KEYWORD_LENGTH}})
+
             if method == "GET" and path == ["v1", "admin", "approval-requests"]:
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 rows = service.store.all("SELECT t.id, t.filename, t.uploader, t.state, t.created_at, t.approval_expires_at, "
@@ -2287,8 +2306,7 @@ def create_runtime(settings: Settings):
     store = Store(settings.data_dir / "sfss.db")
     rebuild_registry(store, settings)
     _validate_deployment_database_scope(settings, store)
-    fingerprint = settings.configuration_fingerprint(
-        store.all("SELECT key,value FROM system_config ORDER BY key"))
+    fingerprint = settings.configuration_fingerprint(settings.sealed_configuration(store))
     if settings.environment == "production" and fingerprint != settings.expected_config_sha256:
         raise ValueError(f"production configuration fingerprint mismatch; observed {fingerprint}")
     bootstrap_admins = {name.strip() for name in settings.bootstrap_admins.split(",") if name.strip()}

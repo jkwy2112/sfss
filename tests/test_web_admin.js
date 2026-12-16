@@ -804,6 +804,43 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.deepEqual(calls.filter(call => call.path === '/v1/admin/users/alice' && call.method === 'PUT').pop(), {path: '/v1/admin/users/alice', method: 'PUT', json: {email: 'alice@example.internal', notify_channel: 'email'}});
   assert.equal(toasts.pop(), '通知设置已保存');
   assert.equal(calls.some(call => call.refreshed === 'admin'), true);                            // 保存后刷新用户列表
+  // ---- 敏感内容关键词（审批流程页）：关键词、内置规则、扫描范围与上限都来自接口；保存经 PUT，拿回规范化后的表 ----
+  replies['/v1/admin/sensitive-keywords'] = {keywords: ['项目代号 A', 'orion-7'],
+    builtin: [{key: 'phone', label: '手机号'}, {key: 'token', label: '口令或令牌'}], scan_limit: '8.0 MiB',
+    limits: {keywords: 200, min_length: 2, max_length: 64}};
+  await ctx.loadSensitiveKeywords();
+  assert.equal(get('#sensitive-keywords').value, '项目代号 A\norion-7');
+  assert.match(get('#sensitive-builtin-rules').textContent,
+    /^始终检查的内置规则：手机号、口令或令牌。只检查文本类文件开头的 8\.0 MiB；最多 200 个关键词，每个 2 到 64 个字符。未命中只说明没撞上规则，不等于内容安全。$/);
+  const keywordsForm = get('#sensitive-keywords-form');
+  get('#sensitive-keywords').value = '  项目代号 A  \n\norion-7\n';
+  const beforeKeywords = calls.length, saveButton = makeNode('button');
+  await keywordsForm.listeners.submit({preventDefault() {}, target: keywordsForm, submitter: saveButton});
+  assert.deepEqual(plain(calls.slice(beforeKeywords)), [{path: '/v1/admin/sensitive-keywords', method: 'PUT', json: {keywords: ['项目代号 A', 'orion-7']}}]);
+  assert.equal([get('#sensitive-keywords').value, get('#sensitive-keywords-status').textContent, toasts.pop(), saveButton.disabled].join('|'),
+               '项目代号 A\norion-7|已保存 2 个关键词，对新发起的审批生效。|敏感内容关键词已保存|false');
+  replies['/v1/admin/sensitive-keywords'] = new Error('关键词“a”太短：至少 2 个字符，单个字符几乎处处命中');   // 后端的原因留在状态行里
+  get('#sensitive-keywords').value = 'a';
+  await keywordsForm.listeners.submit({preventDefault() {}, target: keywordsForm, submitter: saveButton});
+  assert.match(get('#sensitive-keywords-status').textContent, /太短/);
+  assert.equal(saveButton.disabled, false);
+
+  // ---- 审批证据对话框：敏感内容检查的结果接在文件结构之后——只有类别、次数、行号 ----
+  const dialogs = [];
+  const evidenceContext = {outboundStatusNames: {}, scannerDetailNames: {}, formatSize: () => '1 KiB', formatScanDetail: () => '扫描：已通过',
+    openEvidenceDialog: (title, lines) => {                             // 与页面里的一样：标题一段、正文一段
+      const dialog = makeNode('dialog'), content = makeNode('div'); content.textContent = lines.join('\n');
+      dialog.append(makeNode('h3'), content); dialogs.push(dialog); return dialog; },
+    api: async () => ({file_type: '纯文本（text/plain，.txt）', facts: ['12 行文本，最长一行 40 个字符', '像程序源码或配置文本'],
+                       sensitive: ['口令或令牌 2 处（第 3、9 行）', '只检查了文件开头的 8.0 MiB']})};
+  vm.createContext(evidenceContext);
+  vm.runInContext(code.slice(code.indexOf('function showApprovalEvidence('), code.indexOf('async function showOutboundPreview(')), evidenceContext);
+  evidenceContext.showApprovalEvidence({id: 'w-9', filename: 'notes.txt', uploader: 'alice', size: 1024, sha256: 'ab'.repeat(32),
+                                        media_type: 'text/plain', type_conflict: 0, purpose: '测试', approval_expires_at: 1700864000});
+  await new Promise(resolve => setImmediate(resolve));                   // 等证据接口返回
+  const evidenceBody = dialogs[0].children[1].textContent;
+  assert.match(evidenceBody, /^文件：notes.txt\n[\s\S]*SHA-256：ababababab/);
+  assert.match(evidenceBody, /文件结构：纯文本（text\/plain，\.txt）\n· 12 行文本，最长一行 40 个字符\n· 像程序源码或配置文本\n敏感内容：口令或令牌 2 处（第 3、9 行）；只检查了文件开头的 8\.0 MiB$/);
   console.log('Approval UI: to-do list, decision dialog, history, resubmission, workflow configuration and provider options come from backend APIs OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 

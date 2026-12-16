@@ -26,7 +26,7 @@ from .types import (custom_signatures, detect_content,
 from .classifiers import OutboundClassifier
 from .approvals import LocalApprovalProvider, WeComApprovalProvider
 from .approval_connector import ApprovalConnector
-from . import structure
+from . import sensitive, structure
 
 
 ALLOWED_TRANSITIONS = {
@@ -151,8 +151,7 @@ class SFSSService:
         if self.settings.environment != "production":
             return []
         errors = list(self.settings.runtime_secret_errors())
-        fingerprint = self.settings.configuration_fingerprint(
-            self.store.all("SELECT key,value FROM system_config ORDER BY key"))
+        fingerprint = self.settings.configuration_fingerprint(self.settings.sealed_configuration(self.store))
         if fingerprint != self.settings.expected_config_sha256:
             errors.append("effective configuration fingerprint drifted")
         errors.extend(self.security_artifact_errors())
@@ -1512,12 +1511,30 @@ class SFSSService:
     # ---- 文件结构摘要（通知与待办共用；不含文件内容）--------------------------------------------
     STRUCTURE_SPOOL_MAX_BYTES = 256 * 1024 * 1024   # 对象存储上的文件不超过这个大小才落盘解析结构
 
+    # ---- 敏感内容关键词：管理员在管理台维护，保存即生效，不计入配置指纹 ------------------------------------
+    def sensitive_keywords(self) -> list:
+        """管理员维护的敏感内容关键词。存的内容损坏时按空表处理——内置规则照常运行，不让一份坏数据挡住通知；
+        写入接口严格校验，正常情况下存不进坏数据。"""
+        try:
+            return sensitive.normalize_keywords(json.loads(self.store.get_config(sensitive.KEY, "[]")))
+        except (ValueError, TypeError, sensitive.KeywordError):
+            return []
+
+    def set_sensitive_keywords(self, words, actor: str, audit=None) -> list:
+        clean = sensitive.normalize_keywords(words)
+        self.store.set_config(sensitive.KEY, json.dumps(clean, ensure_ascii=False), actor)
+        if audit is not None:
+            # 关键词本身（项目代号、客户名称）不进审计详情，只记条数：审计日志的可见范围比管理台大
+            self.store.audit(**{**audit, "details": {"count": len(clean)}})
+        return clean
+
     def structure_summary(self, transfer: Dict) -> Dict:
-        """审批人判断申请时要看的文件“形状”：类型与结构事实（structure.py），不含正文、单元格或十六进制转储。
+        """审批人判断申请时要看的文件“形状”：类型、结构事实（structure.py）与敏感内容检查结果（sensitive.py），
+        不含正文、单元格或十六进制转储。
 
         文件读不到、或在对象存储上且过大时只报类型并写明原因，绝不因此让通知或待办失败。
         """
-        result = {"file_type": structure.file_type(transfer), "facts": []}
+        result = {"file_type": structure.file_type(transfer), "facts": [], "sensitive": []}
         storage = str(transfer.get("storage_path") or "")
         if not storage:
             result["facts"] = ["文件已按保留策略清除"]
@@ -1531,6 +1548,11 @@ class SFSSService:
                 spooled = self.payload_file(storage)
             with structure.PayloadSource(spooled if spooled is not None else self.payload_file(storage)) as source:
                 result["facts"] = structure.facts(transfer, source)
+                if str(transfer.get("media_type") or "") == "text/plain" and result["facts"][:1] != ["空文件"]:
+                    try:                                   # 检查失败要让人看见，不能悄悄变成“没有这一项”
+                        result["sensitive"] = sensitive.facts(sensitive.scan(source, self.sensitive_keywords()))
+                    except Exception as exc:
+                        result["sensitive"] = [f"敏感内容检查没有完成（{type(exc).__name__}）"]
         except OSError:
             result["facts"] = ["文件暂时读不到，未解析结构"]
         finally:
@@ -1544,7 +1566,8 @@ class SFSSService:
             raise ServiceError(404, "approval request not found")
         transfer = self.get_outbound(transfer_id)
         summary = self.structure_summary(transfer)
-        return {"id": transfer_id, "reference": pending["reference"], "file_type": summary["file_type"], "facts": summary["facts"]}
+        return {"id": transfer_id, "reference": pending["reference"], "file_type": summary["file_type"],
+                "facts": summary["facts"], "sensitive": summary.get("sensitive") or []}
 
     def rescan(self, object_id: str):
         self.require_workflow("inbound")

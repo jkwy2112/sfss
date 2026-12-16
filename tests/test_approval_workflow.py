@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from sfss import approval_workflow, labels, notify_email
+from sfss import sensitive
 from sfss.db import Store
 from sfss.service import ServiceError
 from tests import test_http
@@ -35,6 +36,29 @@ class ApprovalWorkflowTests(unittest.TestCase):
         for token, name in TOKENS.items():
             self.service.store.ensure_user(name)
             self.auth.tokens[token] = name                          # 测试夹具里的静态令牌
+
+    def test_sensitive_keywords_are_maintained_by_platform_administrators_only(self):
+        """敏感内容关键词：审批通知里“敏感内容”一行按它和内置规则检查。普通用户与审批人看不到也改不了；
+        保存即生效、不计入配置指纹（改一次关键词不需要停机重新封存）；关键词本身不进审计详情；被拒绝的修改不落库。"""
+        self.assertEqual(403, self.request("GET", "/v1/admin/sensitive-keywords", headers=bearer("b"))[0])
+        self.assertEqual(403, self.request("PUT", "/v1/admin/sensitive-keywords", b'{"keywords": ["ab"]}', bearer("b"))[0])
+        status, payload = self.admin("GET", "/v1/admin/sensitive-keywords")
+        self.assertEqual((200, [], "8.0 MiB"), (status, payload["keywords"], payload["scan_limit"]))
+        self.assertEqual([key for key, _label, _pattern in sensitive.BUILTIN], [rule["key"] for rule in payload["builtin"]])
+        self.assertEqual({"keywords": 200, "min_length": 2, "max_length": 64}, payload["limits"])
+        settings = self.service.settings
+        sealed = settings.configuration_fingerprint(settings.sealed_configuration(self.service.store))
+        status, payload = self.admin("PUT", "/v1/admin/sensitive-keywords", {"keywords": ["  项目   代号 ", "Orion-7", "orion-7"]})
+        self.assertEqual((200, ["项目 代号", "Orion-7"]), (status, payload["keywords"]))
+        self.assertEqual(sealed, settings.configuration_fingerprint(settings.sealed_configuration(self.service.store)))
+        self.assertNotEqual(sealed, settings.configuration_fingerprint(
+            self.service.store.all("SELECT key,value FROM system_config ORDER BY key")))      # 不排除这个键就算进了指纹：所以五处都用同一个函数
+        event = self.service.store.one("SELECT details FROM audit_events WHERE action='admin.sensitive_keywords.updated' ORDER BY id DESC LIMIT 1")
+        self.assertEqual({"count": 2}, json.loads(event["details"]))
+        self.assertNotIn("Orion", event["details"])
+        status, payload = self.admin("PUT", "/v1/admin/sensitive-keywords", {"keywords": ["项目 代号", "a"]})
+        self.assertEqual((400, "关键词“a”太短：至少 2 个字符，单个字符几乎处处命中"), (status, payload["error"]))
+        self.assertEqual(["项目 代号", "Orion-7"], self.service.sensitive_keywords())
 
     def admin(self, method, path, payload=None):
         body = json.dumps(payload).encode() if payload is not None else b""

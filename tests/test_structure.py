@@ -170,7 +170,35 @@ class StructureTests(unittest.TestCase):
         empty = summarize(b"", filename="empty.txt", media_type="text/plain", classification="GENERAL", type_known=1)
         self.assertEqual("纯文本（text/plain，.txt）；空文件", empty)
 
-    def test_file_type_names_conflicts_and_summary_is_bounded(self):
+    def test_text_says_what_kind_of_text_it_is_without_quoting_a_line(self):
+        """文本的性质（按扩展名是哪种源码、像日志还是像文档）、重复行占比、超长编码串、解码问题。
+        审批人据此判断“这是什么东西”，但看不到任何一行内容。"""
+        def facts(data, name):
+            return structure.facts(transfer(filename=name, size=len(data), media_type="text/plain", classification="GENERAL", type_known=1),
+                                   structure.BytesSource(data))
+        nature = lambda data, name: [fact for fact in facts(data, name) if "按扩展名" in fact or fact.startswith("像") or fact == "日志文件"]
+        self.assertEqual(["按扩展名是 Verilog 源码"], nature(b"module top(input clk);\nendmodule\n", "top.v"))
+        self.assertEqual(["日志文件"], nature(b"2026-12-17 info\n", "app.log"))
+        self.assertEqual(["按扩展名是 YAML 文件"], nature(b"a: 1\nb: 2\n", "conf.yaml"))
+        logs = b"".join(b"2026-12-17 10:00:%02d info ok\n" % index for index in range(30))
+        self.assertEqual(["像日志（多数行以时间开头）"], nature(logs, "notes.txt"))
+        code = b"".join(b"def f%d():\n    return %d\n" % (index, index) for index in range(30))
+        self.assertEqual(["像程序源码或配置文本"], nature(code, "notes.txt"))
+        prose = "这是一份说明。\n我们下周开始评审。\n请各位提前阅读材料。\n".encode() * 8
+        self.assertEqual(["像文档或说明文字"], nature(prose, "notes.txt"))
+        self.assertEqual([], nature(b"too short to tell\n", "notes.txt"))                        # 行数太少，不判断
+        self.assertEqual([], nature(b'{"a": 1, "b": 2}\n', "d.json"))                           # JSON、CSV 自己有形状说明
+        repeated = facts(b"same line again\n" * 100, "data.txt")
+        self.assertIn("约 99% 的行与前面的行重复", repeated)
+        self.assertIn("含 3 行超长编码串（可能是编码过的数据或嵌入的文件）", facts((b"A" * 300 + b"\n") * 3 + b"short\n", "blob.txt"))
+        self.assertIn("含无法按 UTF-8 解码的内容（可能是其它编码，或夹带二进制数据）",
+                      facts("项目说明：下一版发布时间待定。\n".encode("gbk"), "gbk.txt"))
+        self.assertNotIn("与前面的行重复", repeated[:3] + [""] and facts(b"first\nsecond\nthird\n", "x.txt"))   # 行数不够或重复少就不提
+        for secret in ("def f0", "return 0", "same line", "info ok", "这是一份说明", "module top", "AAAA"):
+            for fact in repeated + facts(code, "notes.txt") + facts(logs, "notes.txt") + facts(prose, "notes.txt") + facts(b"module top(input clk);\nendmodule\n", "top.v"):
+                self.assertNotIn(secret, fact)
+
+
         text = structure.file_type(transfer(filename="report.pdf", media_type="text/plain", classification="GENERAL", type_known=1, type_conflict=1))
         self.assertEqual("纯文本（text/plain，.pdf，扩展名与内容不符）", text)
         self.assertEqual(structure.file_type(transfer(filename="x.gds")), "GDSII 版图（application/octet-stream，.gds）")

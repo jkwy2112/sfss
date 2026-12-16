@@ -343,10 +343,13 @@ tbody tr:hover { background: var(--tbl-hover) }
 .check-label input { width: auto }
 .network-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px }
 .network-fields label { display: grid; gap: 7px; font-size: 13px; font-weight: 700 }
-.network-fields textarea { border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard);
+.network-fields textarea, .keyword-fields textarea { border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard);
   padding: 11px; font-family: ui-monospace, "Fira Code", Consolas, monospace; font-size: 13px;
   background: var(--xt-surface); color: var(--xt-text); resize: vertical }
-.network-fields textarea:focus { outline: none; border-color: var(--xt-accent-strong) }
+.network-fields textarea:focus, .keyword-fields textarea:focus { outline: none; border-color: var(--xt-accent-strong) }
+/* 敏感内容关键词（审批流程页）：一栏的文本域，输入框的样式与上传来源白名单相同 */
+.keyword-fields { margin-top: 16px }
+.keyword-fields label { display: grid; gap: 7px; font-size: 13px; font-weight: 700 }
 /* 只启用一个方向时（入站部署隐藏红区外发范围），剩下的一栏占满整行；不支持 :has 的浏览器退回两栏 */
 .network-fields:has(> [hidden]) { grid-template-columns: 1fr }
 .admin-section { margin-top: 0 }

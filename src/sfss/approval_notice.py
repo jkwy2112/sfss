@@ -1,7 +1,7 @@
 """一份审批通知的内容：与渠道无关，邮件、企业微信、飞书和处理页都用同一份。
 
-通知里只有审批人判断申请要看的证据——申请编号、文件名、申请人、大小、SHA-256、文件类型与结构摘要（structure.py 的
-“形状”）、外发用途、级别、时限——以及处理人的决定与意见。文件的正文、单元格、十六进制转储永远不在这里。
+通知里只有审批人判断申请要看的证据——申请编号、文件名、申请人、大小、SHA-256、文件类型、结构摘要（structure.py 的
+“形状”）、敏感内容检查的结果（sensitive.py）、外发用途、级别、时限——以及处理人的决定与意见。文件的正文、单元格、十六进制转储永远不在这里。
 """
 from __future__ import annotations
 
@@ -44,6 +44,9 @@ def build(kind: str, transfer: Dict, detail: Dict) -> Dict:
     lines.append(f"文件类型：{detail.get('file_type') or structure.file_type(transfer)}")
     if detail.get("facts"):
         lines.append("文件结构：" + "；".join(detail["facts"]))
+    if detail.get("sensitive"):
+        # 敏感内容检查的结果：命中了哪类、几处、在第几行（sensitive.py）。命中的文字不在这里。
+        lines.append("敏感内容：" + "；".join(detail["sensitive"]))
     lines.append(f"申请时间：{clock(transfer.get('created_at'))}")
     if transfer.get("purpose"):
         lines.append(f"申请说明：{transfer['purpose']}")

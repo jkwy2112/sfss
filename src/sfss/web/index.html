@@ -477,6 +477,16 @@
             <p class="table-note" id="approval-password-status"></p>
           </form>
           <p id="approval-flow-status" class="table-note" role="status" aria-live="polite"></p>
+          <!-- 敏感内容关键词（仅平台管理员可见）：审批通知里“敏感内容”一行按内置规则和这里的关键词检查文本类文件，
+               只报命中了哪一类、几处、在第几行，不带文件内容。经 /v1/admin/sensitive-keywords 读写，保存即生效。 -->
+          <form id="sensitive-keywords-form" class="card config-form">
+            <div class="config-title"><div><h3>敏感内容关键词</h3><p>审批人在飞书、企业微信的卡片和门户的证据里看到“敏感内容”一行：文本类文件按内置规则和这里的关键词检查，只报告命中了哪一类、几处、在第几行，不带文件内容。保存后对新发起的审批生效，不需要停机，也不改变配置的指纹。</p></div><button class="primary" type="submit">保存关键词</button></div>
+            <div class="keyword-fields">
+              <label>关键词（每行一个；英文不分大小写，只按字面匹配）<textarea id="sensitive-keywords" rows="6" spellcheck="false" autocomplete="off" placeholder="项目代号&#10;客户名称&#10;内部系统名"></textarea></label>
+            </div>
+            <p class="table-note" id="sensitive-builtin-rules"></p>
+            <p class="table-note" id="sensitive-keywords-status" role="status" aria-live="polite"></p>
+          </form>
           <div class="table-card card"><div class="table-heading"><h3>未送到的通知</h3><span>发送失败、没有可用地址或渠道没有配置的通知</span></div>
             <div class="table-wrap"><table><thead><tr><th>文件</th><th>通知</th><th>收件人</th><th>渠道</th><th>投递状态</th><th>尝试次数</th><th>原因</th></tr></thead><tbody id="approval-delivery-rows"></tbody></table></div></div>
           <div class="table-card card"><div class="table-heading"><h3>审批申请</h3><span>最近 200 条，含审批进度与处理结果</span></div>

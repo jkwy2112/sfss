@@ -314,6 +314,15 @@ class Settings:
             except ValueError as exc: errors.append(str(exc))
         return errors
 
+    # system_config 里不计入配置指纹的键：管理台随时可改、保存即生效的运营数据，与上传来源白名单（network_policy 表）
+    # 同类，改它不需要停机重新封存。其余的键都属于封存配置。
+    UNSEALED_KEYS = ("sensitive_keywords",)
+
+    def sealed_configuration(self, store) -> list:
+        """计入配置指纹的 system_config 行。计算指纹的地方都用它：少排除一处，改一次关键词表就会让预检拒绝启动。"""
+        placeholders = ",".join("?" * len(self.UNSEALED_KEYS))
+        return store.all(f"SELECT key,value FROM system_config WHERE key NOT IN ({placeholders}) ORDER BY key", self.UNSEALED_KEYS)
+
     def configuration_fingerprint(self, persisted=()) -> str:
         values = asdict(self)
         for name in ("local_credentials", "manifest_hmac_key",
