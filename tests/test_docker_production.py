@@ -1557,13 +1557,22 @@ class SmokeDirectionTests(unittest.TestCase):
             sys.path.remove(str(SMOKE))
             sys.modules.pop("direction", None)
 
-    def test_the_smoke_profile_names_what_the_kit_renders_for_either_direction(self):
-        for mode, short, upload, download in (("inbound", "in", "green", "red"), ("outbound", "out", "red", "green")):
+    def test_the_smoke_profile_names_what_the_kit_renders_for_every_direction(self):
+        """三个方向（入站、出站、双向）逐一核对：冒烟档案与部署包的方向档案对容器内的目录、蓝区内部主机名、镜像前缀、
+        项目名与备份目录的说法一致，网关模板与代理片段的主机名也一致。双向没有“自己的那一条链路”：上传区、下载区与
+        上传来源的键是 None，各阶段用 legs() 取两条链路。"""
+        for mode, short, upload, download in (("inbound", "in", "green", "red"), ("outbound", "out", "red", "green"),
+                                              ("bidirectional", "bi", None, None)):
             with self.subTest(mode=mode):
                 smoke, kit = SMOKE_DIRECTION.profile(mode), DEPLOY.direction_profile(mode)
-                self.assertEqual((kit["data_dir"], kit["blue_common_name"], kit["image_prefix"], short),
-                                 (smoke["data_dir"], smoke["blue_common_name"], smoke["image_prefix"], smoke["short"]))
-                self.assertEqual((upload, download, mode + "_upload_cidrs", mode + "_upload", mode + "_download"),
+                self.assertEqual((kit["data_dir"], kit["blue_common_name"], kit["image_prefix"], short, kit["project"],
+                                  kit["backup_dir"], f"sfss-{mode}.env.example"),
+                                 (smoke["data_dir"], smoke["blue_common_name"], smoke["image_prefix"], smoke["short"],
+                                  smoke["image_prefix"] + "-production", "/var/backups/" + smoke["image_prefix"],
+                                  kit["env_example"]))
+                single = upload is not None
+                self.assertEqual((upload, download, mode + "_upload_cidrs" if single else None, mode + "_upload" if single else None,
+                                  mode + "_download" if single else None),
                                  (smoke["upload_zone"], smoke["download_zone"], smoke["upload_key"],
                                   smoke["upload_permission"], smoke["download_permission"]))
                 self.assertIn("server_name " + smoke["blue_common_name"] + ";",
@@ -1575,6 +1584,28 @@ class SmokeDirectionTests(unittest.TestCase):
                     self.assertIn("proxy_ssl_name " + smoke["blue_common_name"] + ";",
                                   (ROOT / f"deploy/nginx/sfss-{short}-{zone}-proxy.inc").read_text())
 
+    def test_legs_name_every_transfer_direction_a_deployment_carries(self):
+        """链路是一条传输方向从头到尾。单向部署只有自己那一条，档案上的上传区、下载区与上传来源的键就是它的；双向两条
+        都有（先传入、后外发），门户主机名、蓝区名、数据目录仍是部署方向的。"""
+        for mode, zones in (("inbound", ("green", "red")), ("outbound", ("red", "green"))):
+            profile = SMOKE_DIRECTION.profile(mode)
+            leg = SMOKE_DIRECTION.legs(profile)[0]
+            self.assertEqual([mode], [item["flow"] for item in SMOKE_DIRECTION.legs(profile)])
+            self.assertEqual(zones, (leg["upload_zone"], leg["download_zone"]))
+            self.assertEqual([profile[key] for key in ("upload_zone", "download_zone", "upload_key", "upload_permission", "download_permission")],
+                             [leg[key] for key in ("upload_zone", "download_zone", "upload_key", "upload_permission", "download_permission")])
+        both = SMOKE_DIRECTION.profile("bidirectional")
+        self.assertIsNone(both["upload_zone"])                                    # 档案本身不指明链路：两条都在
+        legs = SMOKE_DIRECTION.legs(both)
+        self.assertEqual([("inbound", "green", "red", "inbound_upload_cidrs", "inbound_upload", "inbound_download"),
+                          ("outbound", "red", "green", "outbound_upload_cidrs", "outbound_upload", "outbound_download")],
+                         [tuple(leg[key] for key in ("flow", "upload_zone", "download_zone", "upload_key", "upload_permission",
+                                                     "download_permission")) for leg in legs])
+        self.assertEqual([True, False], [leg["inbound"] for leg in legs])
+        for leg in legs:                                                          # 部署方向的命名原样带在每条链路上
+            self.assertEqual((both["portal_hosts"], both["blue_common_name"], both["data_dir"], "bidirectional"),
+                             (leg["portal_hosts"], leg["blue_common_name"], leg["data_dir"], leg["mode"]))
+
     def test_the_direction_is_read_from_the_variable_or_the_fixture(self):
         variable = SMOKE_DIRECTION.VARIABLE
         with patch.dict(os.environ, {variable: " Outbound "}):
@@ -1583,7 +1614,7 @@ class SmokeDirectionTests(unittest.TestCase):
         with patch.dict(os.environ):
             os.environ.pop(variable, None)
             self.assertEqual("inbound", SMOKE_DIRECTION.profile()["mode"])
-        with self.assertRaisesRegex(ValueError, "inbound or outbound"):
+        with self.assertRaisesRegex(ValueError, "inbound, outbound or bidirectional"):
             SMOKE_DIRECTION.profile("sideways")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1599,7 +1630,7 @@ class SmokeDirectionTests(unittest.TestCase):
         """夹具的 PKI 按方向起名：蓝区内部证书的 CN 必须就是部署包在该方向下核对的主机名，门户与身份源的证书按各自的
         主机名（真正的 OpenSSL，不需要 Docker）。"""
         prepare = self.smoke_module("prepare")
-        for mode in ("inbound", "outbound"):
+        for mode in ("inbound", "outbound", "bidirectional"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 smoke = SMOKE_DIRECTION.profile(mode)

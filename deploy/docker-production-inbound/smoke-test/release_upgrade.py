@@ -43,7 +43,7 @@ import subprocess
 import sys
 import time
 
-from direction import fixture
+from direction import fixture, legs
 
 KIT = Path(__file__).resolve().parent.parent             # the installed release's own kit
 ACCOUNT = 'qa-release-upgrade'                           # a service identity: platform administrators may not transfer files
@@ -125,11 +125,15 @@ def build_release(root, answers, installed, release_id, broken, record, image_pr
 def verify(root, project, compose, override, env):
     root = Path(root)
     direction = fixture(root)
-    hosts, mode = direction['portal_hosts'], direction['mode']
-    inbound = mode == 'inbound'
+    hosts = direction['portal_hosts']
+    # The probe file takes the inbound leg whenever the deployment has one (green -> red: released without an
+    # approval); an outbound-only deployment has just its outbound leg, where the administrator approves through the
+    # console. A bidirectional deployment lists its inbound leg first.
+    leg = legs(direction)[0]
+    inbound, mode = leg['inbound'], leg['flow']           # mode: the direction named in the upload session
     # Where the probe file is uploaded and downloaded (green -> red inbound, red -> green outbound), where a transfer is
     # read and downloaded, and what the pipeline calls a released transfer.
-    upload_zone, download_zone = direction['upload_zone'], direction['download_zone']
+    upload_zone, download_zone = leg['upload_zone'], leg['download_zone']
     route, released = ('/v1/objects', 'released') if inbound else ('/v1/outbound', 'released_to_green')
     answers = root / 'answers.env'
     values = dict(line.split('=', 1) for line in answers.read_text().splitlines()
@@ -299,7 +303,7 @@ def verify(root, project, compose, override, env):
         status, access = call('GET', '/v1/admin/access-policy')
         status, network = call('GET', '/v1/admin/network-policy')
         status, mail = call('GET', '/v1/admin/approval-workflow')
-        require(status == 200 and access.get('recorded') and network.get(direction['upload_key'])
+        require(status == 200 and access.get('recorded') and network.get(leg['upload_key'])
                 and 'password_file_present' in mail,
                 'an allowlist or the mail password state was not answered', http=status)
         status, payload, _ = https(download_zone, 'GET', f'{route}/{probe}/download',
@@ -319,7 +323,7 @@ def verify(root, project, compose, override, env):
                             for row in events['events']),
             'chain': overview['audit_chain'],
             'access': access,
-            'upload_sources': network[direction['upload_key']],
+            'upload_sources': network[leg['upload_key']],
             'mail_password_file': mail['password_file_present'],
             'names': {action: me['labels']['audit_actions'].get(action) for action in (UPGRADED, ROLLED_BACK)},
             'download': hashlib.sha256(payload).hexdigest(),
@@ -372,7 +376,7 @@ def verify(root, project, compose, override, env):
         """A service identity with a token per zone. The host is admitted as an upload source when the SSO flow
         has not done it: without it nobody has provisioned the upload source networks."""
         settings = json.loads((root / 'qa.json').read_text())
-        key = direction['upload_key']
+        key = leg['upload_key']
         status, policy = call('GET', '/v1/admin/network-policy')
         require(status == 200, 'the upload source networks could not be read', http=status)
         missing = [network for network in settings['upload_cidrs'] if network not in policy[key]]
@@ -384,7 +388,7 @@ def verify(root, project, compose, override, env):
         status, payload = call('POST', '/v1/admin/service-identities', {'username': ACCOUNT})
         require(status == 201, 'the service identity was not created', http=status, reply=payload)
         tokens = {}
-        for zone, permission in ((upload_zone, direction['upload_permission']), (download_zone, direction['download_permission'])):
+        for zone, permission in ((upload_zone, leg['upload_permission']), (download_zone, leg['download_permission'])):
             status, payload = call('POST', '/v1/admin/service-tokens',
                                    {'username': ACCOUNT, 'zone': zone, 'label': 'release upgrade smoke',
                                     'permissions': [permission], 'expires_hours': 2})

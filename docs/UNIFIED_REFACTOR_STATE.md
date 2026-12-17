@@ -94,7 +94,8 @@ PG CHECK 子查询不支持、`-m` 缺 `__main__` 守卫、CSS 自定义属性�
 2. **V2 服务令牌管理面 HTTP 入口**（签发/撤销目前为仓储接口，管理面需独立安全评审）
 3. 双系统→bidirectional 的**生产数据迁移演练**（unify_merge 已实现+测试，未在真实数据上演练）
 4. V2 扫描沙箱与审批执行器的目标环境联调；P1 拓扑在真实多网卡宿主机上的防火墙实测
-5. `docker-unified` 未含 updater/_LDAP 等全部生产配套（与 docker-production-inbound 对齐属迁移期工作）
+5. `docker-unified` 未含 updater/_LDAP 等全部生产配套（与 docker-production-inbound 对齐属迁移期工作）——2026-12-17 反向完成：
+   生产部署包增加了 `bidirectional` 方向（配置封存、预检、verify、原地升级、访问白名单、冒烟齐全），双向走生产包；本目录保留为原型
 
 ## 8. 继续指引
 

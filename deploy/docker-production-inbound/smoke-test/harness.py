@@ -7,8 +7,9 @@ fixture's own CA (standing in for an enterprise CA; the core trusts it through i
 trust bundle). The client secret is handed to the deployment as a private file. The strict
 landing entry routes visitors by source network. S3 storage is not part of this fixture.
 
-The same stages run for either deployment direction (``--direction inbound`` by default, or
-``outbound``): every name that differs lives in direction.py, and each stage takes it from the fixture.
+The same stages run for every deployment direction (``--direction inbound`` by default, ``outbound``, or
+``bidirectional``: one core carrying both): every name that differs lives in direction.py, and each stage takes it
+from the fixture. A bidirectional fixture carries both legs, so the stages run their transfer checks once per leg.
 """
 import argparse
 import http.client
@@ -25,7 +26,7 @@ import sys
 import tempfile
 import time
 
-from direction import LANDING_HOST, MODES, VARIABLE, ZONES, profile
+from direction import LANDING_HOST, MODES, VARIABLE, ZONES, legs, profile
 from prepare import prepare
 
 KEYCLOAK_SOURCE = "quay.io/keycloak/keycloak:26.0"
@@ -136,8 +137,8 @@ def main():
     parser.add_argument("--skip-identity", action="store_true",
                         help="skip the throwaway identity provider and the SSO flow; exercise deployment, offline operations and the access policy only")
     parser.add_argument("--direction", choices=MODES, default="inbound",
-                        help="deployment direction of the fixture: inbound (green uploads, red downloads) or "
-                             "outbound (red uploads, in-platform approval, green downloads)")
+                        help="deployment direction of the fixture: inbound (green uploads, red downloads), "
+                             "outbound (red uploads, in-platform approval, green downloads) or bidirectional (both on one core)")
     args = parser.parse_args()
     direction = profile(args.direction)
     hosts, keycloak_host = direction["portal_hosts"], direction["keycloak_host"]
@@ -214,6 +215,9 @@ def main():
         # default, and an inbound fixture stays exactly as it was); an outbound fixture states it, as the operator does.
         if direction["mode"] != "inbound":
             values["SFSS_DEPLOYMENT_MODE"] = direction["mode"]
+        if direction["mode"] == "bidirectional":
+            # One core for both directions is a trade the answers file must accept explicitly, exactly as in production.
+            values["SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN"] = "yes"
         for cli, key in ((args.python_image,"PYTHON_IMAGE_SOURCE"),(args.nginx_image,"NGINX_IMAGE_SOURCE"),
                          (args.clamav_image,"CLAMAV_IMAGE_SOURCE")):
             if cli:
@@ -223,10 +227,12 @@ def main():
         subnets = {"green": green, "red": red, "admin": mgmt}
         # 门户访问来源白名单（access_policy.py）：夹具客户端在各自网络上的地址固定下来，门户名单里写的就是它们。
         portal_sources = {"green": address(green, 21), "red": address(red, 21)}
-        # Uploads arrive from the upload zone's network; the host and loopback are admitted as well (release_upgrade.py
-        # uploads through the published port when the SSO flow has not provisioned them).
+        # Uploads arrive from each leg's upload zone network; the host and loopback are admitted as well (release_upgrade.py
+        # uploads through the published port when the SSO flow has not provisioned them). A bidirectional fixture admits
+        # both data zones' networks: each leg's allowlist gets the whole list.
+        upload_networks = [subnets[item["upload_zone"]] for item in legs(direction)]
         (fixture / "qa.json").write_text(json.dumps({"direction":direction["mode"],
-                                                      "upload_cidrs":[subnets[direction["upload_zone"]],host_cidr,"127.0.0.1/32"],
+                                                      "upload_cidrs":[*dict.fromkeys(upload_networks), host_cidr, "127.0.0.1/32"],
                                                       "management_cidrs":management, "portal_sources":portal_sources,
                                                       "landing_port":landing_port, "landing":portal}))
         manager = [str(package / "manage.sh"), "--env", str(env)]

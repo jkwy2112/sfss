@@ -18,7 +18,7 @@ SFSS 以 `production + inbound` 运行，保留配置指纹、精确运行时版
 | `answers.production.env.example` | 生产应答文件模板，**每个参数都有功能说明** |
 | `manage.sh` / `manage.py` | 底层受审操作（锁定镜像、prepare、build、初始化、预检、启停、备份），`stack.sh` 的每一步都调用它 |
 | `compose.yaml` | 容器编排定义 |
-| `smoke.sh` / `smoke-test/` | 隔离冒烟测试：用一次性的身份源验证整条链路，入站与出站各按自己的方向跑（`--direction`） |
+| `smoke.sh` / `smoke-test/` | 隔离冒烟测试：用一次性的身份源验证整条链路，入站、出站、双向各按自己的方向跑（`--direction`） |
 | `PRODUCTION-PARAMS.md` | 应答参数的补充约束 |
 
 ## 容器与入口
@@ -86,6 +86,22 @@ ClamAV/YARA、cookie/CSRF、路由隔离、核心重启后的会话保持，宿�
 
 ```bash
 ./smoke.sh --direction outbound --offline-images \
+  --python-image python:3.12.12-slim-bookworm \
+  --nginx-image nginx:1.27-alpine \
+  --clamav-image docker.m.daocloud.io/clamav/clamav:1.5.4
+```
+
+双向部署（一个核心同时承载两个方向）加 `--direction bidirectional`：夹具的应答文件写 `SFSS_DEPLOYMENT_MODE=bidirectional`
+和 `SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN=yes`，主机名是 `-bi.` / `blue-bi-sfss.internal`，容器内的数据目录是不带方向后缀的
+`/srv/sfss`。身份流程那一段把**两条链路各跑一遍**（`direction.py` 的 `legs()`：一条链路就是一个方向的传输从头到尾）——
+先绿区上传 → 扫描 → 红区下载，再红区带用途提交 → 分类 → `qa-bob` 在绿区门户的待办里批准 → `qa-alice` 在绿区下载——外加两项
+只有双向才有的检查：绿区不能提交外发、红区不能上传传入，这两条由核心按区域能力判定（403），两个边缘都有上传路由。
+审批流程配置那一段核对生效策略里两个方向都已部署；`verify` 的路由隔离在双向下是 8 项（两个边缘都转发上传会话接口和
+审批人的待办，管理接口两边都没有，各方向只在文件落地的那一侧有下载接口）。其余阶段与单向相同，原地升级那一段的探测文件
+走传入这条链路。
+
+```bash
+./smoke.sh --direction bidirectional --offline-images \
   --python-image python:3.12.12-slim-bookworm \
   --nginx-image nginx:1.27-alpine \
   --clamav-image docker.m.daocloud.io/clamav/clamav:1.5.4

@@ -17,6 +17,8 @@
 | `HOST_TLS_DIR` | 必填 | 绝对、规范化的 TLS 输入目录。`blue/` 提供 `server.pem`、`server-key.pem`、`client-ca.pem`、`client-ca.crl.pem`；`green/`、`red/`、`admin/` 各自提供这四类内部文件以及企业 CA 签发的 `server.pem`、`server-key.pem`；`landing/` 提供 `server.pem`、`server-key.pem`。工具按运行要求复制并设定所有权/权限。 |
 | `STACK_DIR` | 必填（总入口） | 部署工具的私有工作目录：企业证书私钥、内部 CA 私钥、证书申请与更换的暂存区。绝对路径，与状态目录、秘密目录互不包含，保持 `0700`。 |
 | `SFSS_RELEASE_ID` | 必填 | 此部署的发布标识，禁止保留 `CHANGE-ME`。原地升级（`stack.sh upgrade-release`）由工具把这一行改写成新发布包的编号，其余应答不变。 |
+| `SFSS_DEPLOYMENT_MODE` | 可选；`inbound` | 部署方向：`inbound`（缺省）、`outbound` 或 `bidirectional`（一个核心同时承载两个方向）。决定容器内的路径、蓝区内部主机名、网关模板、默认的项目名、镜像前缀与备份目录（`manage.py` 的 `direction_profile` 一处）。写成别的值直接拒绝。 |
+| `SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN` | 双向必填 | 只有 `bidirectional` 需要：显式接受两个方向共用一个核心、扫描器、队列和数据库（同一个故障域，核心出问题时两个方向同时受影响）。取值 `yes`；属于封存配置，之后随发布包原地升级保留。没有它时部署工具在渲染阶段就拒绝。见 PRODUCTION-DEPLOY.md「双向部署」。 |
 | `SFSS_BOOTSTRAP_ADMINS` | 可选 | 平台引导管理员的身份源用户名（逗号分隔）；列出的账号首次登录即成为平台管理员。留空（推荐）则域用户不会成为管理员，管理员只有主机上创建的本地 `admin`，网页上也不能把域用户设为管理员。 |
 | `SFSS_AUTH_BACKEND` | 固定 `oidc` | 登录只经身份源（授权码 + PKCE）。LDAP 直连认证已移除。 |
 | `SFSS_SSO_ISSUER_URL` | 必填 | 身份源的 HTTPS issuer：`https://<主机名>[:端口]/realms/<realm名>`。浏览器和核心经它访问 Keycloak，核心所在主机必须能出站访问。只接受 HTTPS。 |
@@ -41,7 +43,7 @@
 | `S3_IMAGE_SOURCE` | 启用对象存储时必填 | S3 兼容服务镜像来源；`lock-s3` 锁定摘要。 |
 
 环境文件可包含当前 `deploy/sfss-inbound.env.example` 支持的 `SFSS_` 应用参数，但必须经 `manage.py` 的生产约束校验；
-本部署拒绝 approval relay 参数和原始 manifest HMAC 密钥值。此部署固定为 production、inbound、OIDC、ClamAV+YARA（除非用 `SFSS_ALLOW_CLAMAV_DISABLE` 明确允许
+入站部署拒绝 approval relay 参数（出站与双向可以接审批连接器，见 PRODUCTION-DEPLOY.md「审批连接器」）；任何部署都拒绝原始 manifest HMAC 密钥值。此部署固定为 production、`inbound` / `outbound` / `bidirectional` 之一（`SFSS_DEPLOYMENT_MODE`）、OIDC、ClamAV+YARA（除非用 `SFSS_ALLOW_CLAMAV_DISABLE` 明确允许
 管理台关闭 ClamAV），必要安全开关由工具强制生成，不能通过答案文件覆盖。
 
 ## 地址、端口与网卡边界

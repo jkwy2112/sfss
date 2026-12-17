@@ -10,8 +10,8 @@ What has to work in every deployment is exercised for real:
   untouched (preflight passes with no ``fingerprint`` in between) and the password appears nowhere else;
 * a bad password is refused and leaves the stored one unchanged.
 
-What the zone gateways route follows the deployment direction (direction.py): an inbound-only deployment has no
-approver path at all (404 from the gateways), while an outbound deployment forwards the approver paths to the core,
+What the zone gateways route follows the deployment direction (direction.py): a deployment without outbound has no
+approver path at all (404 from the gateways); an outbound or bidirectional deployment forwards them to the core,
 which asks for a session (401) — that only the current level's approver may decide is the core's rule, exercised by
 flow.py. flow.py also leaves the transfer it had approved and the one-level workflow it was approved under on an
 outbound deployment (nothing with ``--skip-identity``): the console shows them, and the stage puts that workflow
@@ -36,7 +36,9 @@ def verify(root, project, compose, override, env):
     root = Path(root)
     direction = fixture(root)
     hosts = direction['portal_hosts']
-    inbound = direction['mode'] == 'inbound'
+    # Which directions this deployment carries: inbound and outbound each alone, or both on one core.
+    deployed = {'inbound': direction['mode'] in ('inbound', 'bidirectional'),
+                'outbound': direction['mode'] in ('outbound', 'bidirectional')}
     # The approval entrances follow the zone registry's capabilities, whatever the deployment direction: only the portal
     # an approved outbound file lands at may handle approvals (on by default); the portal files are submitted from never
     # may, and the console shows it without a switch.
@@ -47,7 +49,7 @@ def verify(root, project, compose, override, env):
     # one-level workflow it was approved under.
     record = root / 'flow-result.json'
     flown = json.loads(record.read_text()) if record.exists() else None
-    configured = not inbound and flown is not None
+    configured = deployed['outbound'] and flown is not None
     values = dict(line.split('=', 1) for line in (root / 'answers.env').read_text().splitlines()
                   if line and not line.startswith('#'))
     dc = ['docker', 'compose', '--env-file', str(env), '-p', project, '-f', str(compose), '-f', str(override)]
@@ -180,10 +182,10 @@ def verify(root, project, compose, override, env):
     if status != 200 or payload.get('approval_provider_order') != ['local', 'wecom', 'workflow'] \
             or set(payload['approval_providers']) != {'local', 'wecom', 'workflow'}:
         raise RuntimeError(f'the effective policy does not deliver the approval providers: HTTP {status} {payload}')
-    if payload['directions'].get('outbound', {}).get('deployed') is not (not inbound) \
-            or payload['directions'].get('inbound', {}).get('deployed') is not inbound:
-        raise RuntimeError(f'this fixture is an {direction["mode"]}-only deployment; the other direction must not be deployed: '
-                           f'{payload["directions"]}')
+    if any(payload['directions'].get(name, {}).get('deployed') is not carried for name, carried in deployed.items()):
+        # 单引号 f-string 的替换字段里用了双引号时，字面部分不能再出现双引号（3.12 起报 unterminated f-string literal）。
+        raise RuntimeError(f'this fixture is a {direction["mode"]} deployment; exactly the directions it carries must be '
+                           f'deployed: {payload["directions"]}')
     definition = {'enabled': True, 'name': '外发审批', 'remind_after_minutes': 60, 'remind_repeat_minutes': 0,
                   'levels': [{'name': '一级', 'approvers': ['qa-alice']}, {'name': '二级', 'approvers': ['qa-alice']}],
                   'email': {'notify': False, 'host': '', 'port': 587, 'security': 'starttls', 'username': '', 'sender': '',
@@ -222,7 +224,7 @@ def verify(root, project, compose, override, env):
     print('PASS: the console refuses an invalid workflow with every reason and saves a valid one through the admin gateway', flush=True)
 
     # 7. The zone gateways route no management path. The approver paths exist only where the deployment has them:
-    #    an inbound-only deployment has none (404 from the gateways); outbound, both zone gateways forward them to
+    #    a deployment without outbound has none (404 from the gateways); with outbound, both zone gateways forward them to
     #    the core, which answers 401 without a session.
     for zone in ('red', 'green'):
         for method, path in (('GET', '/v1/approvals/pending'),
@@ -230,17 +232,17 @@ def verify(root, project, compose, override, env):
                              ('GET', '/v1/admin/approval-workflow'), ('GET', '/v1/admin/approval-requests')):
             status, _, _ = https(zone, method, path, {} if method == 'POST' else None)
             approver = path.startswith(('/v1/approvals/', '/v1/outbound/'))
-            expected = 401 if approver and not inbound else 404
+            expected = 401 if approver and deployed['outbound'] else 404
             if status != expected:
-                raise RuntimeError(f'the {zone} gateway of an {direction["mode"]}-only deployment answered {method} {path} '
+                raise RuntimeError(f'the {zone} gateway of this {direction["mode"]} deployment answered {method} {path} '
                                    f'with HTTP {status} (expected {expected})')
     print('PASS: the zone gateways of the inbound-only deployment route neither the approver paths nor management paths'
-          if inbound else
-          'PASS: the zone gateways of the outbound deployment route the approver paths to the core (401 without a session) '
+          if not deployed['outbound'] else
+          'PASS: the zone gateways of a deployment that carries outbound route the approver paths to the core (401 without a session) '
           'and no management path', flush=True)
 
     # 8. Leave the workflow as it was found: disabled (inbound; nothing needs it there), or the definition flow.py
-    #    configured (outbound). The mail password is synthetic QA data and stays with the fixture.
+    #    configured (a deployment that carries outbound). The mail password is synthetic QA data and stays with the fixture.
     status, payload = call('PUT', '/v1/admin/approval-workflow', found if configured else {**definition, 'enabled': False})
     if status != 200 or payload['workflow']['enabled'] is not configured:
         raise RuntimeError(f'the workflow could not be left as it was found: HTTP {status} {payload}')
