@@ -3,7 +3,7 @@
 What has to work in every deployment is exercised for real:
 
 * the management console reads and saves the workflow definition through the admin gateway, with a cookie
-  session exactly as a browser does; the approval entrances are at their defaults (the portal an approved
+  session exactly as a browser does; the approval entrances are at their defaults (the portal an approved outbound
   file lands at may handle approvals, the portal it was submitted from may not — flow.py exercises the rule);
 * ``manage.sh smtp-password`` (what ``stack.sh smtp-password`` drives) stores the password through a one-off
   container into the private directory: the core reports the file without a restart, the configuration seal is
@@ -27,7 +27,7 @@ import subprocess
 import sys
 import time
 
-from direction import fixture
+from direction import fixture, profile
 
 PASSWORD = 'qa-mail-secret-7f3a'
 
@@ -36,8 +36,11 @@ def verify(root, project, compose, override, env):
     root = Path(root)
     direction = fixture(root)
     hosts = direction['portal_hosts']
-    upload, download = direction['upload_zone'], direction['download_zone']      # the two zone portals of the deployment
     inbound = direction['mode'] == 'inbound'
+    # The approval entrances default by the zone registry's capabilities, whatever the deployment direction: the portal
+    # an approved outbound file lands at may handle approvals, the portal it is submitted from may not.
+    outbound = profile('outbound')
+    default_portals = {outbound['download_zone']: True, outbound['upload_zone']: False}
     # What flow.py left behind (nothing with --skip-identity): the transfer it had approved and, outbound, the
     # one-level workflow it was approved under.
     record = root / 'flow-result.json'
@@ -122,14 +125,15 @@ def verify(root, project, compose, override, env):
 
     # 1. A fresh deployment has no mail password, and the console says so. The workflow is as flow.py left it:
     #    untouched (disabled), or configured on an outbound deployment with the approver of its transfer. The approval
-    #    entrances are at their defaults: the portal an approved file lands at may handle approvals, the other may not.
+    #    entrances are at their defaults (by the zone registry's capabilities, for either direction).
     status, payload = call('GET', '/v1/admin/approval-workflow')
     found = payload.get('workflow') or {}
     if (status != 200 or payload.get('password_file_present') is not False or found.get('enabled') is not configured
             or [level['approvers'] for level in found.get('levels', [])] != ([['qa-bob']] if configured else [])
-            or found.get('portals') != {download: True, upload: False}):
+            or found.get('portals') != default_portals):
         raise RuntimeError(f'unexpected initial workflow state: HTTP {status} {payload}')
-    print('PASS: the console reports no mail password on a fresh deployment and only the download portal as an approval entrance'
+    print('PASS: the console reports no mail password on a fresh deployment and the default approval entrances '
+          '(the portal approved outbound files land at, not the one they are submitted from)'
           + (' and the workflow the transfer flow configured' if configured else ''), flush=True)
 
     # 2. manage.sh smtp-password: the password travels on stdin only and is stored by a one-off container.
