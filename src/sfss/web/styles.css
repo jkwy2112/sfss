@@ -583,6 +583,8 @@ dialog::backdrop { background: var(--xt-backdrop) }
 .config-group .config-fields { margin-top: 0 }
 /* 一排复选框：不占三栏网格，按内容宽度排开，放不下时折行 */
 .check-row { display: flex; flex-wrap: wrap; gap: 10px 28px }
+/* 永远不能处理审批的门户（提交外发的一侧）：置灰、没有开关，文字说明“不允许” */
+.check-label.config-closed { color: var(--xt-text-muted); cursor: not-allowed }
 /* 保存操作条：贴在可视区底部、随页面滚动，滚过这张表单后跟着离开；保存结果显示在按钮旁边 */
 .config-actions { position: sticky; bottom: 12px; z-index: 5; display: flex; align-items: center; justify-content: space-between;
   gap: 8px 16px; flex-wrap: wrap; padding: 10px 12px 10px 20px; background: var(--xt-surface);

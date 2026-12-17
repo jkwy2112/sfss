@@ -151,7 +151,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
                                            reopened.one("SELECT COUNT(*) AS n FROM approval_level_approvers")["n"]))
         event = self.service.store.one("SELECT details FROM audit_events WHERE action='admin.approval_workflow.update' ORDER BY id DESC LIMIT 1")
         self.assertEqual({"enabled": True, "levels": 2, "email_notify": False, "wecom_notify": False, "feishu_notify": False,
-                         "portals": {"green": True, "red": False}}, json.loads(event["details"]))
+                         "portals": {"green": True}}, json.loads(event["details"]))
         # 整体替换：改成一级后，原来的级别与审批人不再残留
         self.configure(levels=[{"name": "只此一级", "approvers": ["approver3"]}], enabled=False)
         saved = approval_workflow.definition(self.service.store, self.service.settings.zone_registry)
@@ -455,7 +455,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
     def test_zone_portals_may_carry_workflow_decisions_but_not_legacy_local_approvals(self):
         self.use_workflow()
         _, transfer = self.submit()
-        # 审批人在开通为审批入口的门户（默认只有绿区）处理待办；红区要管理员打开，见下一个用例
+        # 审批人在开通为审批入口的门户（只有绿区，默认开着）处理待办；红区永远不是入口，见下一个用例
         self.assertEqual(200, self.decide(transfer["id"], "r1", True, "ok", zone="green")[0])
         self.assertEqual(200, self.decide(transfer["id"], "r3", True, "ok", zone="green")[0])
         self.assertEqual("released_to_green", self.service.get_outbound(transfer["id"])["state"])
@@ -470,15 +470,16 @@ class ApprovalWorkflowTests(unittest.TestCase):
             "Authorization": "Bearer p", "X-SFSS-Gateway-Role": "admin", **JSON, "Content-Length": str(len(body))})
         self.assertEqual(200, status)
 
-    def test_approval_entrances_default_to_the_landing_side_and_follow_the_administrators_setting(self):
-        """审批入口：默认只有外发文件落地的那一侧（绿区门户）能处理审批，提交外发的一侧（红区门户）不能——待办、证据、
-        审批决定和 /v1/me 的审批人标志都按它判定，被拒的请求进审计。平台管理员在流程里改了立即生效：不停机、不计入
-        配置指纹，对进行中的申请同样生效。提交里没有这一项（浏览器里缓存的旧页面）时保持现有设置。"""
+    def test_only_the_landing_side_may_approve_and_the_administrator_may_close_or_reopen_it(self):
+        """审批入口：只有外发文件落地的那一侧（绿区门户）能处理审批，默认开着；提交外发的一侧（红区门户）永远不能——
+        待办、证据、审批决定和 /v1/me 的审批人标志都按它判定，被拒的请求进审计。红区没有开关：提交它就被拒绝并写明原因。
+        没有即时通讯时绿区也关不掉（否则申请发出去没人能处理）；关掉与重新打开的保存即生效、不计入配置指纹，见
+        tests/test_approval_connector.py。提交里没有这一项（浏览器里缓存的旧页面）时保持现有设置。"""
         self.use_workflow()
         _, transfer = self.submit()
         denied = "approvals are handled only at a zone portal enabled as an approval entrance"
         status, payload = self.admin("GET", "/v1/admin/approval-workflow")
-        self.assertEqual({"green": True, "red": False}, payload["workflow"]["portals"])         # 没设置过：按能力算的默认值
+        self.assertEqual(({"green": True}, ["red"]), (payload["workflow"]["portals"], payload["workflow"]["portals_closed"]))
         self.assertEqual(403, self.request("GET", "/v1/approvals/pending", headers=bearer("r1", "red"))[0])
         self.assertEqual(403, self.request("GET", f"/v1/approvals/pending/{transfer['id']}/evidence", headers=bearer("r1", "red"))[0])
         status, payload = self.decide(transfer["id"], "r1", True, zone="red")
@@ -491,57 +492,49 @@ class ApprovalWorkflowTests(unittest.TestCase):
         def me(who, zone):
             return json.loads(self.request("GET", "/v1/me", headers=bearer(who, zone))[2])
         # 审批人标志按所在的门户算：它决定「待我审批」的页面与导航徽标出不出现
-        self.assertEqual((False, True, False, False), (me("r1", "red")["approval_approver"], me("r1", "green")["approval_approver"],
-                                                     me("a", "green")["approval_approver"], me("b", "green")["approval_approver"]))
-        # 打开红区、关掉绿区：保存即生效，对进行中的申请同样生效，不计入配置指纹
-        settings = self.service.settings
-        sealed = settings.configuration_fingerprint(settings.sealed_configuration(self.service.store))
-        saved = self.configure(portals={"green": False, "red": True})
-        self.assertEqual({"green": False, "red": True}, saved["portals"])
-        self.assertEqual(sealed, settings.configuration_fingerprint(settings.sealed_configuration(self.service.store)))
-        self.assertEqual([transfer["id"]], [item["id"] for item in self.pending("r1", zone="red")])
-        self.assertEqual(403, self.request("GET", "/v1/approvals/pending", headers=bearer("r1", "green"))[0])
-        self.assertEqual((True, False), (me("r1", "red")["approval_approver"], me("r1", "green")["approval_approver"]))
-        self.assertEqual(200, self.decide(transfer["id"], "r1", True, "在红区门户处理", zone="red")[0])
-        self.assertEqual(200, self.decide(transfer["id"], "r3", True, zone="red")[0])
-        self.assertEqual("released_to_green", self.service.get_outbound(transfer["id"])["state"])
-        event = self.service.store.one("SELECT details FROM audit_events WHERE action='admin.approval_workflow.update' "
-                                       "ORDER BY id DESC LIMIT 1")
-        self.assertEqual({"green": False, "red": True}, json.loads(event["details"])["portals"])       # 改了入口进审计
-        # 校验：每个区域门户恰好一个开关，不多不少；启用的流程至少留一个入口；停用的流程可以都没有
-        for portals, enabled, error in (
-                ({"green": True}, True, "审批入口必须为每个区域门户给出开关"),
-                ({"green": True, "red": "yes"}, True, "审批入口必须为每个区域门户给出开关"),
-                ({"green": True, "red": False, "lab": True}, True, "审批入口里有不是区域门户的项：lab"),
-                ({"green": False, "red": False}, True, "至少要有一个审批入口：某个区域门户，或企业微信 / 飞书通知")):
-            status, payload = self.admin("PUT", "/v1/admin/approval-workflow", self.workflow_body(portals=portals, enabled=enabled))
+        self.assertEqual((False, True, False), (me("r1", "red")["approval_approver"], me("r1", "green")["approval_approver"],
+                                               me("a", "green")["approval_approver"]))
+        # 红区没有开关；没有即时通讯时绿区也关不掉
+        for portals, error in (({"green": True, "red": True}, "提交外发的一侧不允许处理审批：red"),
+                               ({"red": True}, "提交外发的一侧不允许处理审批：red"),
+                               ({"green": True, "lab": True}, "审批入口里有不是区域门户的项：lab"),
+                               ({}, "审批入口必须为每个可以处理审批的门户给出开关：green"),
+                               ({"green": False}, "至少要有一个审批入口：某个区域门户，或企业微信 / 飞书通知")):
+            status, payload = self.admin("PUT", "/v1/admin/approval-workflow", self.workflow_body(portals=portals))
             self.assertEqual((400, error), (status, payload["error"]), portals)
-        self.assertEqual({"green": False, "red": False},
-                         self.configure(portals={"green": False, "red": False}, enabled=False)["portals"])
+        self.assertEqual({"green": True}, approval_workflow.definition(
+            self.service.store, self.service.settings.zone_registry)["portals"])                  # 被拒的修改不落库
         self.configure(enabled=False)                                                           # 提交里没有这一项：保持现有设置
-        self.assertEqual({"green": False, "red": False}, approval_workflow.definition(
+        self.assertEqual({"green": True}, approval_workflow.definition(
             self.service.store, self.service.settings.zone_registry)["portals"])
+        # 绿区照常处理，在途的申请不受流程停用影响
+        self.assertEqual([transfer["id"]], [item["id"] for item in self.pending("r1")])
+        self.assertEqual(200, self.decide(transfer["id"], "r1", True)[0])
+        self.assertEqual(200, self.decide(transfer["id"], "r3", True)[0])
+        self.assertEqual("released_to_green", self.service.get_outbound(transfer["id"])["state"])
 
     def test_approval_entrances_follow_the_zone_registry(self):
-        """审批入口就是区域注册表里的数据区，不写死名单：默认值按能力算（有 outbound_download 的那一侧开，其余关）；
-        注册表里后来加的数据区不在已保存的设置里，按默认值处理——提交侧的新区域默认是关的。管理面不是门户。"""
+        """审批入口跟着区域注册表走，不写死名单：具备 outbound_download 的数据区（外发文件落地的那一侧）才是入口，
+        其余的数据区永远不是；管理面不是门户。注册表里后来加的区域自动各归其位，不需要改设置。"""
         registry = parse_zones("green:data:inbound_upload+outbound_download,red:data:inbound_download+outbound_upload,"
                                "partner:data:outbound_download,desk:data:outbound_upload,admin:management")
         store = self.service.store
-        self.assertEqual(["green", "red", "partner", "desk"], approval_workflow.portal_ids(registry))
-        self.assertEqual({"green": True, "red": False, "partner": True, "desk": False}, approval_workflow.default_portals(registry))
-        store.set_config(approval_workflow.PORTALS_KEY, json.dumps({"green": False, "red": True}), "admin")   # 注册表里只有两个区域时存的
-        self.assertEqual({"green": False, "red": True, "partner": True, "desk": False}, approval_workflow.portals(store, registry))
-        self.assertEqual((False, True, True, True), tuple(approval_workflow.portal_allowed(store, zone, registry)
-                                                         for zone in ("desk", "partner", "admin", "unknown")))
-        self.assertEqual({"green": False, "red": True, "partner": False, "desk": True},
-                         approval_workflow.validate_portals({"green": False, "red": True, "partner": False, "desk": True}, registry))
-        with self.assertRaisesRegex(approval_workflow.WorkflowError, "审批入口必须为每个区域门户给出开关"):
-            approval_workflow.validate_portals({"green": True, "red": False}, registry)        # 少了后来加的两个区域
-        with self.assertRaisesRegex(approval_workflow.WorkflowError, "审批入口里有不是区域门户的项：admin"):
-            approval_workflow.validate_portals({"green": True, "red": False, "partner": True, "desk": False, "admin": True}, registry)
-        store.set_config(approval_workflow.PORTALS_KEY, "{not json", "admin")                   # 存的内容坏了：全部回到默认值
-        self.assertEqual({"green": True, "red": False, "partner": True, "desk": False}, approval_workflow.portals(store, registry))
+        self.assertEqual((["green", "partner"], ["red", "desk"]),
+                         (approval_workflow.portal_ids(registry), approval_workflow.closed_portal_ids(registry)))
+        self.assertEqual({"green": True, "partner": True}, approval_workflow.default_portals(registry))
+        store.set_config(approval_workflow.PORTALS_KEY, json.dumps({"green": False}), "admin")   # 注册表里只有 green 时存的
+        self.assertEqual({"green": False, "partner": True}, approval_workflow.portals(store, registry))
+        self.assertEqual((True, False, True, True), tuple(approval_workflow.portal_allowed(store, zone, registry)
+                                                         for zone in ("partner", "desk", "admin", "unknown")))
+        self.assertEqual({"green": False, "partner": True}, approval_workflow.validate_portals({"green": False, "partner": True}, registry))
+        for raw, error in (({"green": True}, "审批入口必须为每个可以处理审批的门户给出开关：green、partner"),
+                           ({"green": True, "partner": True, "red": False}, "提交外发的一侧不允许处理审批：red"),
+                           ({"green": True, "partner": True, "admin": True}, "审批入口里有不是区域门户的项：admin")):
+            with self.assertRaisesRegex(approval_workflow.WorkflowError, error):
+                approval_workflow.validate_portals(raw, registry)
+        store.set_config(approval_workflow.PORTALS_KEY, "{not json", "admin")                   # 存的内容坏了：回到默认值
+        self.assertEqual({"green": True, "partner": True}, approval_workflow.portals(store, registry))
+
 
     def test_a_file_never_waits_for_approvers_that_do_not_exist(self):
         self.use_workflow()

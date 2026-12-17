@@ -692,7 +692,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss', sender: 'sfss@example.internal',
             portal_url: 'https://red.example.internal'},
     channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'},
-    portals: {green: true, red: false}};
+    portals: {green: true}, portals_closed: ['red']};
   const connector = {configured: false, errors: ['approval relay URL must be HTTPS', 'approval relay CA file is unavailable']};
   const problems = [{request_id: 'w-1', filename: 'a.txt', kind: 'reminder', recipient: 'bob', channel: 'email', attempts: 3, error: '该账号没有邮箱地址', delivery_state: 'stopped'},
                     {request_id: 'w-2', filename: 'b.txt', kind: 'pending', recipient: 'zs', channel: 'wecom', attempts: 1, error: 'ConnectionRefusedError', delivery_state: 'retrying'}];
@@ -707,10 +707,11 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   replies['/v1/admin/approval-workflow'] = {workflow: definition, delivery_problems: problems, password_file_present: false, connector};
   replies['/v1/admin/approval-requests'] = {requests};
   await ctx.loadApprovalFlow();
-  // 审批入口：每个数据区一个开关，文字用区域目录里的显示名（管理面不在其中），勾选状态来自接口
+  // 审批入口：可以处理审批的门户（接口的 portals）各有开关；提交外发的一侧（接口的 portals_closed）置灰写着“不允许”，没有开关。
+  // 文字用区域目录里的显示名（管理面不在其中），勾选状态来自接口
   const portals = () => get('#approval-portals').children;
-  assert.deepEqual(portals().map(label => [label.textContent, label.children[0].checked]),
-                   [['办公网门户可以处理审批', true], ['内网门户可以处理审批', false]]);
+  assert.deepEqual(portals().map(label => [label.textContent, label.children[0].checked, label.children[0].disabled, label.className]),
+                   [['办公网门户可以处理审批', true, false, 'check-label'], ['内网门户不允许处理审批', false, true, 'check-label config-closed']]);
   assert.deepEqual(['#approval-flow-enabled', '#approval-email-notify', '#approval-wecom-notify', '#approval-feishu-notify'].map(id => get(id).checked), [true, true, true, false]);
   // 邮件服务器的各项只在勾选“发送邮件”时显示：取消勾选就收起，填过的值留着；重新勾选再显示
   assert.deepEqual([get('#approval-smtp-fields').hidden, get('#approval-password-status').hidden], [false, false]);
@@ -755,7 +756,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.equal(selectedName(added), '第三级');
   added.children[2].children[0].children.find(option => option.value === 'carol').selected = true;
   get('#approval-remind-after').value = '90';
-  portals()[1].children[0].checked = true;                                               // 打开红区门户这个入口，随表单一起提交
+  portals()[0].children[0].checked = false;                                             // 关掉绿区门户这个入口，随表单一起提交
   const save = makeNode('button'); save.type = 'submit';
   const flowForm = get('#approval-flow-form'); flowForm.replaceChildren(save);
   await flowForm.listeners.submit({preventDefault() {}, target: flowForm, submitter: save});
@@ -764,7 +765,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     levels: [{name: '部门主管', approvers: ['alice', 'bob']}, {name: '安全负责人', approvers: ['sso-first-login']},
                              {name: '第三级', approvers: ['carol']}],
                     level_names: ['部门主管', '安全负责人', '第三级'],
-                    portals: {green: true, red: true},
+                    portals: {green: false},
                     channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'},
                     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss',
                             sender: 'sfss@example.internal', portal_url: 'https://red.example.internal'}});
@@ -812,7 +813,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   ctx.renderApprovalProviders(null);                                                     // 外发未部署：不留任何写死的选项
   assert.equal(get('#outbound-provider').children.length, 0);
 
-  // ---- 账号的审批通知设置：邮箱与通知方式经管理接口保存；IM 账号靠一次性绑定码 ----
+  // ---- 账号的审批通知设置：邮箱与通知方式经管理接口保存；企业微信靠一次性绑定码，飞书按账号邮箱定位 ----
   replies['/v1/admin/users/alice'] = {status: 'updated'};
   replies['/v1/admin/users/alice/im-binding'] = {code: 'ABCD2345', channel: 'wecom', expires_at: 1700000600};
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -830,14 +831,30 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   await settle();
   assert.deepEqual(calls.filter(call => call.path && call.path.endsWith('/im-binding')).pop(), {path: '/v1/admin/users/alice/im-binding', method: 'POST', json: {channel: 'wecom'}});
   assert.match(textOf(notifyForm.children[1].children[1]), /绑定码 ABCD2345（.+ 前有效）。请 alice 在企业微信里向审批机器人发送：绑定 ABCD2345/);
-  notifyForm.children[2].children[3].onclick();                                                 // 清除飞书绑定
-  await settle();
-  assert.deepEqual(calls.filter(call => call.json && call.json.feishu_userid === '').pop(), {path: '/v1/admin/users/alice', method: 'PUT', json: {feishu_userid: ''}});
-  assert.match(textOf(notifyForm.children[2]), /^飞书账号：未绑定/);
+  // 飞书按账号邮箱定位，不需要绑定码：这一行写明按哪个邮箱定位，没有可点的绑定码或清除；邮箱一改，文字跟着变
+  const feishuStatus = form => form.children[2].children[0].textContent;
+  assert.equal(feishuStatus(notifyForm), '飞书：按邮箱 alice@example.internal 定位');
+  assert.equal(notifyForm.children[2].children[1].hidden, true);                              // “清除”：没有旧绑定时不显示
+  assert.equal(calls.filter(call => call.path && call.path.endsWith('/im-binding') && call.json.channel === 'feishu').length, 0);
+  notifyForm.children[0].children[0].value = 'new@example.internal'; notifyForm.children[0].children[0].listeners.input();
+  assert.equal(feishuStatus(notifyForm), '飞书：按邮箱 new@example.internal 定位');
+  notifyForm.children[0].children[0].value = '  alice@example.internal '; notifyForm.children[0].children[0].listeners.input();
   await notifyForm.listeners.submit({preventDefault() {}, target: notifyForm, submitter: null});
   assert.deepEqual(calls.filter(call => call.path === '/v1/admin/users/alice' && call.method === 'PUT').pop(), {path: '/v1/admin/users/alice', method: 'PUT', json: {email: 'alice@example.internal', notify_channel: 'email'}});
   assert.equal(toasts.pop(), '通知设置已保存');
   assert.equal(calls.some(call => call.refreshed === 'admin'), true);                            // 保存后刷新用户列表
+  // 账号上已经直接指定了飞书账号（旧数据里的绑定）：如实显示并提供清除；清除后改按邮箱定位
+  replies['/v1/admin/users/bob'] = {status: 'updated'};
+  ctx.openUserNotifyDialog({username: 'bob', email: 'bob@example.internal', feishu_userid: 'ou_legacy'});
+  const legacyForm = notifyDialog().children[1];
+  assert.equal(feishuStatus(legacyForm), '飞书账号：已直接指定 ou_legacy（清除后改按邮箱定位）');
+  assert.equal(legacyForm.children[2].children[1].hidden, false);                              // 有旧绑定：可以清除
+  legacyForm.children[0].children[0].value = 'other@example.internal'; legacyForm.children[0].children[0].listeners.input();
+  assert.match(feishuStatus(legacyForm), /^飞书账号：已直接指定 ou_legacy/);                  // 还没清除：仍按指定的账号
+  legacyForm.children[2].children[1].onclick();                                                 // 清除
+  await settle();
+  assert.deepEqual(calls.filter(call => call.json && call.json.feishu_userid === '').pop(), {path: '/v1/admin/users/bob', method: 'PUT', json: {feishu_userid: ''}});
+  assert.deepEqual([feishuStatus(legacyForm), legacyForm.children[2].children[1].hidden], ['飞书：按邮箱 other@example.internal 定位', true]);
   // ---- 敏感内容关键词（审批流程页）：关键词、内置规则、扫描范围与上限都来自接口；保存经 PUT，拿回规范化后的表 ----
   replies['/v1/admin/sensitive-keywords'] = {keywords: ['项目代号 A', 'orion-7'],
     builtin: [{key: 'phone', label: '手机号'}, {key: 'token', label: '口令或令牌'}], scan_limit: '8.0 MiB',

@@ -42,13 +42,16 @@ IM_ADDRESS = re.compile(r"[A-Za-z0-9_@.-]{1,128}")      # 企业微信 userid / 
 DECISION_KINDS = ("pending", "reminder")               # 这两类通知带一次性决定令牌，收到的人可以直接批准或驳回
 
 # 审批入口：哪些区域门户可以处理审批（“待我审批”、证据与审批决定）。参照网闸“批定网审核”的做法——审批在指定的
-# 一侧做，不在每个门户都开着（2026-12-17 定）。入口就是区域注册表里的数据区（zones.py），不写死名单：默认值按能力算——
-# 外发文件放行后落地的那一侧（具备 outbound_download，默认注册表里是绿区）可以处理，提交外发的一侧（红区）不可以。
-# 注册表里后来加的数据区不在已保存的设置里，同样按能力取默认值。即时通讯（企业微信 / 飞书）与处理页不在这里管，它们随通知渠道开启。
-# 设置存在 system_config 的一个不封存的键里（Settings.UNSEALED_KEYS）：管理台改了立刻生效，不需要停机，对进行中的
-# 申请也生效——它管的是谁能进来处理，不是申请本身的规则。判定只在 portal_allowed() 一处：待办列表、证据、审批决定
-# 和 /v1/me 的审批人标志都经过它。
+# 一侧做，不在每个门户都开着（2026-12-17 定）：只有外发文件放行后落地的那一侧（具备 outbound_download 的数据区，
+# 默认注册表里是绿区）可以作为入口，默认开着；提交外发的一侧（默认红区）永远不是入口，管理台里没有打开它的开关——
+# 在不可信的一侧做审批，等于把放行权交到申请方手里。入口随区域注册表走（zones.py），不写死名单。即时通讯（企业微信 /
+# 飞书）与处理页不在这里管，它们随通知渠道开启。设置存在 system_config 的一个不封存的键里（Settings.UNSEALED_KEYS）：
+# 管理台关掉或重新打开落地侧的门户，立即生效、不需要停机，对进行中的申请也生效——它管的是谁能进来处理，不是申请
+# 本身的规则。判定只在 portal_allowed() 一处：待办列表、证据、审批决定和 /v1/me 的审批人标志都经过它。
 PORTALS_KEY = "approval_portals"
+# 靠一次性绑定码对上人的 IM 渠道：只有企业微信——它的智能机器人只能按 userid 发消息，没有按邮箱找人的接口。
+# 飞书按账号邮箱定位（approval_notify.channel_for），不签发绑定码。
+BINDING_CHANNELS = ("wecom",)
 
 
 def reference_code(transfer_id: str, created_at: int = 0) -> str:
@@ -83,6 +86,7 @@ def definition(store, registry) -> Dict:
               "levels": levels, "level_names": level_names(store),
               "email": dict(EMAIL_DEFAULTS), "channels": dict(CHANNEL_DEFAULTS),
               "portals": portals(store, registry),
+              "portals_closed": closed_portal_ids(registry),
               "updated_at": 0, "updated_by": "system"}
     if row:
         result.update({"enabled": bool(row["enabled"]), "name": row["name"],
@@ -98,13 +102,19 @@ def definition(store, registry) -> Dict:
 
 
 def portal_ids(registry) -> List[str]:
-    """可以作为审批入口的区域门户：区域注册表里的数据区，按声明顺序。管理面不是门户（它只读申请，另有关口）。"""
-    return [zone.id for zone in registry.zones if zone.is_data]
+    """可以作为审批入口的区域门户：外发文件放行后落地的那一侧（具备 outbound_download 的数据区），按声明顺序。
+    提交外发的一侧不在其中——它永远不是入口；管理面也不是门户（它只读申请，另有关口）。"""
+    return [zone.id for zone in registry.zones if zone.is_data and "outbound_download" in zone.capabilities]
+
+
+def closed_portal_ids(registry) -> List[str]:
+    """永远不能处理审批的区域门户：其余的数据区，也就是提交外发的那一侧。管理台把它们显示为“不允许”，没有开关。"""
+    return [zone.id for zone in registry.zones if zone.is_data and "outbound_download" not in zone.capabilities]
 
 
 def default_portals(registry) -> Dict[str, bool]:
-    """没设置过时的审批入口：外发文件放行后落地的那一侧可以处理审批，提交外发的一侧不可以。"""
-    return {zone_id: "outbound_download" in registry.capabilities_of(zone_id) for zone_id in portal_ids(registry)}
+    """没设置过时的审批入口：落地的那一侧开着。"""
+    return {zone_id: True for zone_id in portal_ids(registry)}
 
 
 def portals(store, registry) -> Dict[str, bool]:
@@ -122,11 +132,12 @@ def portals(store, registry) -> Dict[str, bool]:
 
 
 def portal_allowed(store, zone_id: str, registry) -> bool:
-    """这个请求所在的区域能不能处理审批。区域门户按审批入口的设置；其它来路——管理面、审批连接器的回传、不经网关的
-    开发模式——不受这项设置限制（它们各自另有关口）。"""
+    """这个请求所在的区域能不能处理审批。区域门户里只有落地的那一侧可以是入口（按设置开关，默认开）；提交外发的一侧
+    永远不可以。其它来路——管理面、审批连接器的回传、不经网关的开发模式——不是区域门户，不受这项设置限制（它们各自
+    另有关口）。"""
     if not registry.is_data(zone_id):
         return True
-    return portals(store, registry)[zone_id]
+    return zone_id in portal_ids(registry) and portals(store, registry)[zone_id]
 
 
 def portal_statement(switches: Dict[str, bool], now: int, actor: str) -> Tuple:
@@ -137,13 +148,16 @@ def portal_statement(switches: Dict[str, bool], now: int, actor: str) -> Tuple:
 
 
 def validate_portals(raw, registry) -> Dict[str, bool]:
-    """管理台提交的审批入口：给出了就必须为每个区域门户给出一个布尔开关，不能多也不能少。"""
+    """管理台提交的审批入口：给出了就必须为每个可以作为入口的门户给出一个布尔开关；提交外发的一侧不在其中，给了就拒绝。"""
     ids = portal_ids(registry)
-    if not isinstance(raw, dict) or any(not isinstance(raw.get(zone_id), bool) for zone_id in ids):
-        raise WorkflowError(["审批入口必须为每个区域门户给出开关"])
-    unknown = sorted(str(zone_id) for zone_id in set(raw) - set(ids))
-    if unknown:
+    unknown = sorted(str(zone_id) for zone_id in set(raw) - set(ids)) if isinstance(raw, dict) else []
+    if unknown:                                    # 先说最具体的原因：提交了不允许处理审批的那一侧
+        refused = [zone_id for zone_id in unknown if zone_id in closed_portal_ids(registry)]
+        if refused:
+            raise WorkflowError([f"提交外发的一侧不允许处理审批：{'、'.join(refused)}"])
         raise WorkflowError([f"审批入口里有不是区域门户的项：{'、'.join(unknown)}"])
+    if not isinstance(raw, dict) or any(not isinstance(raw.get(zone_id), bool) for zone_id in ids):
+        raise WorkflowError([f"审批入口必须为每个可以处理审批的门户给出开关：{'、'.join(ids)}"])
     return {zone_id: raw[zone_id] for zone_id in ids}
 
 
@@ -580,9 +594,9 @@ def validate_notify_profile(store, username: str, changes: Dict) -> Dict:
 
 
 def create_binding(store, username: str, channel: str, now: int = None) -> Dict:
-    """为一个账号生成 IM 账号绑定码；同一账号同一渠道的旧码随之作废。"""
-    if channel not in ("wecom", "feishu"):
-        raise WorkflowError([f"{channel} 不支持账号绑定"])
+    """为一个账号生成 IM 账号绑定码；同一账号同一渠道的旧码随之作废。只有企业微信用绑定码（BINDING_CHANNELS）。"""
+    if channel not in BINDING_CHANNELS:
+        raise WorkflowError([("飞书账号按邮箱定位，不需要绑定码" if channel == "feishu" else f"{channel} 不支持账号绑定")])
     now = int(time.time()) if now is None else now
     code = "".join(secrets.choice(BINDING_ALPHABET) for _ in range(8))
     store.transaction((("DELETE FROM approval_im_bindings WHERE username=? AND channel=? AND used_at=0", (username, channel)),

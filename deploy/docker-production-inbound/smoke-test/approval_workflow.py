@@ -3,8 +3,8 @@
 What has to work in every deployment is exercised for real:
 
 * the management console reads and saves the workflow definition through the admin gateway, with a cookie
-  session exactly as a browser does; the approval entrances are at their defaults (the portal an approved outbound
-  file lands at may handle approvals, the portal it was submitted from may not — flow.py exercises the rule);
+  session exactly as a browser does; the approval entrances are as the core decides them (only the portal an approved
+  outbound file lands at may handle approvals; the submitting portal never may — flow.py exercises the rule);
 * ``manage.sh smtp-password`` (what ``stack.sh smtp-password`` drives) stores the password through a one-off
   container into the private directory: the core reports the file without a restart, the configuration seal is
   untouched (preflight passes with no ``fingerprint`` in between) and the password appears nowhere else;
@@ -37,10 +37,12 @@ def verify(root, project, compose, override, env):
     direction = fixture(root)
     hosts = direction['portal_hosts']
     inbound = direction['mode'] == 'inbound'
-    # The approval entrances default by the zone registry's capabilities, whatever the deployment direction: the portal
-    # an approved outbound file lands at may handle approvals, the portal it is submitted from may not.
+    # The approval entrances follow the zone registry's capabilities, whatever the deployment direction: only the portal
+    # an approved outbound file lands at may handle approvals (on by default); the portal files are submitted from never
+    # may, and the console shows it without a switch.
     outbound = profile('outbound')
-    default_portals = {outbound['download_zone']: True, outbound['upload_zone']: False}
+    default_portals = {outbound['download_zone']: True}
+    closed_portals = [outbound['upload_zone']]
     # What flow.py left behind (nothing with --skip-identity): the transfer it had approved and, outbound, the
     # one-level workflow it was approved under.
     record = root / 'flow-result.json'
@@ -130,10 +132,10 @@ def verify(root, project, compose, override, env):
     found = payload.get('workflow') or {}
     if (status != 200 or payload.get('password_file_present') is not False or found.get('enabled') is not configured
             or [level['approvers'] for level in found.get('levels', [])] != ([['qa-bob']] if configured else [])
-            or found.get('portals') != default_portals):
+            or found.get('portals') != default_portals or found.get('portals_closed') != closed_portals):
         raise RuntimeError(f'unexpected initial workflow state: HTTP {status} {payload}')
     print('PASS: the console reports no mail password on a fresh deployment and the default approval entrances '
-          '(the portal approved outbound files land at, not the one they are submitted from)'
+          '(only the portal approved outbound files land at may handle them; the submitting portal never may)'
           + (' and the workflow the transfer flow configured' if configured else ''), flush=True)
 
     # 2. manage.sh smtp-password: the password travels on stdin only and is stored by a one-off container.

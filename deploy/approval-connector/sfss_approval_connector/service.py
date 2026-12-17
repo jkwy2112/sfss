@@ -25,7 +25,9 @@ MAX_DELIVERY_ATTEMPTS = 6
 MAX_FORWARDED_ATTEMPTS = 48               # 回传最多重试这么多次（约一天）
 BINDING_CODE = re.compile(r"[A-Z0-9]{4,32}")
 HELP = ("这里是 SFSS 外发审批通知机器人。收到待审批的卡片后，点卡片上的“批准”或“驳回”即可；"
-        "首次使用请发送“绑定 <绑定码>”把你的账号和 SFSS 关联起来（绑定码由管理员提供）。")
+        "首次使用请发送“绑定 <绑定码>”把你的账号和 SFSS 关联起来（绑定码由管理员提供）。")     # 企业微信：靠绑定码对上人
+HELP_FEISHU = ("这里是 SFSS 外发审批通知机器人。收到待审批的卡片后，点卡片上的“批准”或“驳回”即可；"
+               "通知按你在 SFSS 账号里的邮箱发送，不需要绑定。")                                   # 飞书：按邮箱定位
 
 
 def backoff(attempts: int) -> int:
@@ -187,6 +189,9 @@ class Connector:
         text = (text or "").strip()
         parts = text.split(None, 1)
         if len(parts) == 2 and parts[0] in ("绑定", "bind") and BINDING_CODE.fullmatch(parts[1].upper()):
+            if channel == "feishu":
+                # 飞书按账号邮箱定位，核心不签发飞书的绑定码：直接说清楚，不去回传一个注定失败的绑定
+                return "飞书不需要绑定：待你审批的通知按你在 SFSS 账号里的邮箱发送。收不到时请管理员核对邮箱。"
             return self._bind(channel, address, parts[1].upper())
         pending = self.store.one("SELECT * FROM pending_rejections WHERE channel=? AND address=? AND expires_at>=?",
                                  (channel, address, int(self.clock())))
@@ -202,7 +207,7 @@ class Connector:
             if row and row["state"] == "failed":
                 return "没有驳回成功：" + failure_text(row["last_error"])
             return "已收到驳回原因，正在处理。"
-        return HELP
+        return HELP if channel == "wecom" else HELP_FEISHU
 
     def _bind(self, channel: str, address: str, code: str) -> str:
         event_id = "bind-" + uuid.uuid4().hex

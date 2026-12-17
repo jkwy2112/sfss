@@ -399,17 +399,17 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual([], core.events)
 
     def test_binding_codes_are_forwarded_and_the_answer_depends_on_the_core(self):
-        connector, core = make_connector(answers=[(200, {"status": "bound", "username": "approver1"}),
-                                                  (404, {"error": "unknown or expired binding code"})])
+        connector, core = make_connector(answers=[(200, {"status": "bound", "username": "approver1"})])
         self.assertEqual("已绑定 SFSS 账号 approver1。之后待你审批的通知会发到这里。", connector.handle_text("wecom", "wm_1", "绑定 ABCD2345"))
         self.assertEqual(("bind", "ABCD2345", "wecom", "wm_1", 2),
                          (core.events[0]["type"], core.events[0]["code"], core.events[0]["channel"], core.events[0]["address"],
                           core.events[0]["version"]))
         self.assertRegex(core.events[0]["event_id"], r"^bind-[0-9a-f]{32}$")
-        self.assertEqual("绑定码无效、已使用或已过期，请向管理员重新索取。", connector.handle_text("feishu", "ou_2", "bind abcd9999"))
-        self.assertEqual(("feishu", "ou_2", "ABCD9999"), (core.events[1]["channel"], core.events[1]["address"], core.events[1]["code"]))
+        # 飞书按账号邮箱定位，核心不签发飞书的绑定码：机器人直接说清楚，不去回传一个注定失败的绑定；帮助文字里也不再提绑定
+        self.assertTrue(connector.handle_text("feishu", "ou_2", "bind abcd9999").startswith("飞书不需要绑定"))
+        self.assertIn("不需要绑定", connector.handle_text("feishu", "ou_2", "你好"))
         self.assertTrue(connector.handle_text("wecom", "wm_3", "绑定 不是码").startswith("这里是 SFSS 外发审批通知机器人"))
-        self.assertEqual(2, len(core.events))
+        self.assertEqual(1, len(core.events))
 
     def test_pages_show_the_notice_escaped_and_refuse_a_rejection_without_a_reason(self):
         connector, core = make_connector()

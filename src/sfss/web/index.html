@@ -471,12 +471,13 @@
 
             <div class="card config-form">
               <div class="config-title"><div><h3>审批入口与通知渠道</h3><p>审批人在哪里处理申请：区域门户的“待我审批”、企业微信 / 飞书的卡片、邮件里的处理链接。启用的流程至少要留一个入口。</p></div></div>
-              <!-- 区域门户：哪些门户可以处理审批（“待我审批”、证据与审批决定）。开关按区域目录里的数据区由 app.js 的 renderApprovalPortals()
-                   生成，名称取自 /v1/me 的 zones，页面里不写死；默认值由后端按区域能力给出。保存即生效，对进行中的申请同样生效。 -->
+              <!-- 区域门户：哪些门户可以处理审批（“待我审批”、证据与审批决定）。可以处理审批的门户（外发文件落地的一侧）各有
+                   一个开关，永远不能处理的门户（提交外发的一侧）显示为“不允许”，名单与当前值都来自接口；名称取自 /v1/me 的
+                   zones，页面里不写死。渲染在 app.js 的 renderApprovalPortals()。 -->
               <div class="config-group" role="group" aria-labelledby="approval-portals-heading">
                 <div class="config-group-head"><h4 id="approval-portals-heading">区域门户</h4><span>审批人在这些门户的“待我审批”里处理</span></div>
                 <div id="approval-portals" class="config-fields check-row"></div>
-                <p class="config-hint">审批人所在的网络要能打开勾选的门户（来源网段见「传输配置」的访问来源）。保存即生效，不需要停机，对进行中的申请同样生效。</p>
+                <p class="config-hint">只有外发文件批准后落地的一侧可以处理审批；提交外发的一侧不允许，这里没有它的开关。审批人所在的网络要能打开这个门户（来源网段见「传输配置」的访问来源）。关掉或重新打开保存即生效，不需要停机，对进行中的申请同样生效。</p>
               </div>
               <!-- 企业微信与飞书经审批连接器投递（连接器只出网、不监听公网端口）；处理页地址写进邮件里的处理链接。 -->
               <div class="config-group" role="group" aria-labelledby="approval-im-heading">

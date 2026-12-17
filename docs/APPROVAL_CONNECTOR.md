@@ -72,8 +72,10 @@ timestamp + "\n" + nonce + "\n" + 原始请求体
  "channel": "wecom | feishu | email", "actor": "连接器看到的操作者（只用于审计）"}
 
 {"version": 2, "type": "bind", "event_id": "bind-<uuid>",
- "code": "绑定码", "channel": "wecom | feishu", "address": "发来绑定码的 IM 账号标识"}
+ "code": "绑定码", "channel": "wecom", "address": "发来绑定码的企业微信账号标识"}
 ```
+
+绑定码只有企业微信在用：飞书按账号邮箱定位，核心不签发飞书的绑定码，对 `"channel": "feishu"` 的绑定回传返回 400。
 
 核心对决定的判定（`service.process_connector_event`）：
 

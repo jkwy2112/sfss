@@ -1777,7 +1777,8 @@ def make_handler(service: SFSSService, authenticator):
             if method == "DELETE" and len(path) == 4 and path[:3] == ["v1", "admin", "users"]:
                 return self._handle_user_delete(path[3])
             if method == "POST" and len(path) == 5 and path[:3] == ["v1", "admin", "users"] and path[4] == "im-binding":
-                # 为一个账号生成 IM 账号绑定码：发给本人后，他用自己的企业微信 / 飞书给审批机器人发“绑定 <码>”即完成绑定。
+                # 为一个账号生成企业微信的账号绑定码：发给本人后，他在自己的企业微信里给审批机器人发“绑定 <码>”即完成绑定。
+                # 飞书按账号邮箱定位，不需要绑定码：对飞书这里返回 400 并说明原因。
                 if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
                 username = path[3]
                 if not service.store.one("SELECT 1 AS ok FROM users WHERE username=?", (username,)):

@@ -1791,19 +1791,29 @@ async function loadApprovalRequests(){
     rows.append(tr);
   });
 }
-/* 审批入口：哪些区域门户可以处理审批。开关按区域目录（/v1/me 的 zones）里的数据区生成，名称用区域当前的显示名，
-   页面里不写死；每个门户的当前值来自接口（workflow.portals）。管理面不是门户，不在这里出现。 */
-function renderApprovalPortals(portals){
+/* 审批入口：哪些区域门户可以处理审批。名单与当前值都来自接口：workflow.portals 是可以作为入口的门户（外发文件落地的
+   那一侧）及各自的开关；workflow.portals_closed 是永远不能处理审批的门户（提交外发的一侧）——只显示“不允许”，没有
+   开关。名称用区域目录（/v1/me 的 zones）里当前的显示名，页面里不写死。管理面不是门户，不在这里出现。 */
+function renderApprovalPortals(portals, closed){
   const container = $("#approval-portals"); if(!container) return;
   container.replaceChildren();
-  const current = portals || {};
-  approvalPortalSwitches = zoneCatalog.filter(zone => zone.kind === "data").map(zone => {
-    const label = document.createElement("label"); label.className = "check-label";
-    label.textContent = `${zone.displayName}门户可以处理审批`;
-    const input = document.createElement("input"); input.type = "checkbox"; input.checked = Boolean(current[zone.id]);
+  const current = portals || {}, refused = closed || [];
+  approvalPortalSwitches = [];
+  zoneCatalog.filter(zone => zone.kind === "data").forEach(zone => {
+    const label = document.createElement("label");
+    const input = document.createElement("input"); input.type = "checkbox";
+    if(refused.includes(zone.id)){
+      label.className = "check-label config-closed";
+      label.textContent = `${zone.displayName}门户不允许处理审批`;
+      input.disabled = true;
+    }else{
+      label.className = "check-label";
+      label.textContent = `${zone.displayName}门户可以处理审批`;
+      input.checked = Boolean(current[zone.id]);
+      approvalPortalSwitches.push({zone: zone.id, input});
+    }
     label.append(input);
     container.append(label);
-    return {zone: zone.id, input};
   });
 }
 /* 邮件服务器的各项只在勾选“发送邮件”时显示：没勾选时用不着，收起来页面短一截。填过的值留在输入框里，提交时照常带上。 */
@@ -1825,7 +1835,7 @@ async function loadApprovalFlow(){
   $("#approval-flow-name").value = workflow.name || "";
   $("#approval-remind-after").value = workflow.remind_after_minutes || 0;
   $("#approval-remind-repeat").value = workflow.remind_repeat_minutes || 0;
-  renderApprovalPortals(workflow.portals);
+  renderApprovalPortals(workflow.portals, workflow.portals_closed);
   const security = $("#approval-smtp-security"); security.replaceChildren();
   Object.entries(smtpSecurity).forEach(([value, text])=>{
     const option = document.createElement("option"); option.value = value; option.textContent = text; security.append(option);
@@ -1844,7 +1854,7 @@ async function loadApprovalFlow(){
   $("#approval-feishu-notify").checked = Boolean(channels.feishu);
   $("#approval-decision-url").value = channels.decision_url || "";
   $("#approval-connector-status").textContent = connector.configured
-    ? "审批连接器链路已配置（地址、证书与两把密钥齐全）。审批人的企业微信 / 飞书账号在「用户管理」的“通知”里绑定。"
+    ? "审批连接器链路已配置（地址、证书与两把密钥齐全）。企业微信账号在「用户管理」的“通知”里绑定；飞书按账号邮箱定位，不需要绑定。"
     : `审批连接器链路尚未配置，不能启用即时通讯通知或处理页：${(connector.errors || []).join("；") || "原因未知"}`;
   // 口令文件在不在由后端如实报告；这里只说明该做什么，不替它下结论。
   $("#approval-password-status").textContent = data.password_file_present
@@ -1858,9 +1868,11 @@ async function loadApprovalFlow(){
   renderApprovalDeliveryProblems(data.delivery_problems || []);
   await loadApprovalRequests();
 }
-/* 账号的审批通知设置：邮箱、企业微信 / 飞书账号、偏好的通知方式。
-   IM 账号靠一次性绑定码对上人：管理员在这里生成绑定码发给本人，本人在自己的企业微信 / 飞书里向审批机器人发
-   “绑定 <码>”，连接器回传后核心把账号记到这个用户上——管理员不必事先知道每个人的账号标识。
+/* 账号的审批通知设置：邮箱、企业微信账号、偏好的通知方式。
+   飞书按邮箱定位（2026-12-17 定）：系统用户和飞书用户靠账号的邮箱对上，核心把飞书通知按这个邮箱发出，不需要绑定；
+   企业 SSO 登录的账号，邮箱来自身份服务。企业微信没有按邮箱找人的接口，仍靠一次性绑定码：管理员在这里生成绑定码
+   发给本人，本人在自己的企业微信里向审批机器人发“绑定 <码>”，连接器回传后核心把账号记到这个用户上。
+   账号上已有直接指定的飞书账号（旧数据里的绑定，或管理员手工填的）优先于邮箱，这里如实显示并提供清除。
    数据来自用户列表（/v1/admin/overview 的 users），保存经 PUT /v1/admin/users/<name>，绑定码经 POST …/im-binding。 */
 function openUserNotifyDialog(user){
   document.querySelectorAll("dialog.report-dialog").forEach(existing=>existing.remove());
@@ -1893,8 +1905,27 @@ function openUserNotifyDialog(user){
     box.append(status,code,generate,clear);
     return box;
   };
-  form.append(field("邮箱（邮件通知；飞书没绑定时按邮箱定位）",email),bindingRow("wecom","wecom_userid","企业微信"),
-              bindingRow("feishu","feishu_userid","飞书"),field("审批通知方式",channel));
+  /* 飞书按账号邮箱定位：这一行写明按哪个邮箱定位，没有绑定码；邮箱一改，文字跟着变。 */
+  const feishuRow=()=>{
+    const box=document.createElement("div");box.className="binding-row";
+    const status=document.createElement("span");
+    const clear=actionButton("清除",async()=>{
+      try{
+        await api(`/v1/admin/users/${encodeURIComponent(user.username)}`,{method:"PUT",json:{feishu_userid:""}});
+        user.feishu_userid="";show();toast("已清除，飞书改按邮箱定位");
+      }catch(err){ toast(err.message); }
+    });
+    const show=()=>{ status.textContent=user.feishu_userid
+      ? `飞书账号：已直接指定 ${user.feishu_userid}（清除后改按邮箱定位）`
+      : `飞书：按邮箱 ${email.value.trim()||"（还没有填写）"} 定位`;
+      clear.hidden=!user.feishu_userid; };                  // 只有存在直接指定的账号时才有“清除”可点
+    show();
+    email.addEventListener("input",()=>{ if(!user.feishu_userid) show(); });
+    box.append(status,clear);
+    return box;
+  };
+  form.append(field("邮箱（飞书通知按它定位到人；邮件通知也发到这里）",email),bindingRow("wecom","wecom_userid","企业微信"),
+              feishuRow(),field("审批通知方式",channel));
   const actions=document.createElement("div");actions.className="report-actions";
   const cancel=document.createElement("button");cancel.type="button";cancel.className="secondary";cancel.textContent="取消";cancel.onclick=()=>dialog.close();
   const save=document.createElement("button");save.type="submit";save.className="primary";save.textContent="保存";

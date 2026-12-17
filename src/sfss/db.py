@@ -345,9 +345,10 @@ class Store:
               created_at INTEGER NOT NULL,
               created_by TEXT NOT NULL DEFAULT 'system'
             );
-            -- 即时通讯账号绑定码（v16）：管理员为某个账号生成一次性绑定码，本人用自己的企业微信 / 飞书向审批
-            -- 连接器的机器人发“绑定 <码>”，连接器把码与来源账号回传，核心据此把 IM 账号记到这个用户上。
-            -- 码只能用一次、十分钟内有效；这样不需要管理员事先知道每个人的 IM 账号标识。
+            -- 企业微信账号绑定码（v16）：管理员为某个账号生成一次性绑定码，本人用自己的企业微信向审批连接器的
+            -- 机器人发“绑定 <码>”，连接器把码与来源账号回传，核心据此把这个企业微信账号记到这个用户上。
+            -- 码只能用一次、十分钟内有效；这样不需要管理员事先知道每个人的企业微信账号标识。
+            -- 飞书不在这里：它按账号邮箱定位（approval_notify.channel_for），不签发绑定码。
             CREATE TABLE IF NOT EXISTS approval_im_bindings (
               code TEXT PRIMARY KEY,
               username TEXT NOT NULL,

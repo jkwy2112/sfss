@@ -1330,17 +1330,18 @@ class SFSSService:
         return {"status": "processed", "transfer": result}
 
     def _bind_im_account(self, event: Dict, event_id: str, payload_hash: str, channel: str) -> Dict:
-        """把一个 IM 账号记到发出绑定码的账号上。连接器只转述“谁发来了这个码”，码本身证明操作者拿到了它。"""
+        """把一个企业微信账号记到发出绑定码的账号上。连接器只转述“谁发来了这个码”，码本身证明操作者拿到了它。
+        只有企业微信用绑定码；飞书按账号邮箱定位，不签发绑定码，所以它的回传到不了这里。"""
         code = str(event.get("code", "")).strip().upper()
         address = str(event.get("address", "")).strip()
-        if (channel not in ("wecom", "feishu") or not 4 <= len(code) <= 32 or
+        if (channel not in approval_workflow.BINDING_CHANNELS or not 4 <= len(code) <= 32 or
                 any(ch not in approval_workflow.BINDING_ALPHABET for ch in code) or
                 not approval_workflow.IM_ADDRESS.fullmatch(address)):
             raise ServiceError(400, "invalid approval connector binding")
         username = approval_workflow.use_binding(self.store, code, channel, event_id)
         if not username:
             raise ServiceError(404, "unknown or expired binding code")
-        column = "wecom_userid" if channel == "wecom" else "feishu_userid"
+        column = f"{channel}_userid"
         previous = (self.store.one(f"SELECT {column} AS address FROM users WHERE username=?", (username,)) or {}).get("address") or ""
         self.store.execute_audited(f"UPDATE users SET {column}=? WHERE username=?", (address, username),
                                    error="the IM account could not be recorded",

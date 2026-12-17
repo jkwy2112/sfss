@@ -4,7 +4,7 @@
 - 发出去的通知只有“形状”——申请编号、文件名、类型、结构摘要、用途、级别——没有文件内容；
 - 决定算不算数全部由核心判定：令牌对应一个审批人与一个级别，申请必须仍停在那一级，其余规则与门户里相同；
 - 签名、时间窗、重放、格式不合规的回传一律拒绝；令牌不进审计日志；
-- IM 账号靠一次性绑定码对上人，管理员不必事先知道每个人的企业微信 / 飞书账号标识。
+- 企业微信账号靠一次性绑定码对上人，管理员不必事先知道每个人的账号标识；飞书按账号邮箱定位，不签发绑定码。
 """
 import json
 import secrets
@@ -207,10 +207,10 @@ class ApprovalConnectorTests(unittest.TestCase):
 
     # ---- 决定：签名校验、令牌与级别、幂等 ----------------------------------------------------------
     def test_approvals_are_handled_only_through_im_when_every_portal_is_closed(self):
-        """审批入口全关、只开即时通讯：流程可以启用（至少有一个入口），门户里的待办与决定一律拒绝，
+        """落地侧的门户全关、只开即时通讯：流程可以启用（至少有一个入口），门户里的待办与决定一律拒绝，
         卡片上的批准经连接器回传照常算数——回传不是区域门户，不受入口设置限制。"""
         self.enable_connector()
-        self.use_workflow(channels={"wecom": True}, portals={"green": False, "red": False})
+        self.use_workflow(channels={"wecom": True}, portals={"green": False})
         self.service.store.execute("UPDATE users SET wecom_userid='zhangsan' WHERE username='approver1'")
         _, transfer = self.submit(content=CONTENT)
         self.assertEqual(1, len(self.deliver()))
@@ -346,14 +346,17 @@ class ApprovalConnectorTests(unittest.TestCase):
                          tuple(self.service.store.one("SELECT actor,action FROM audit_events WHERE action='approval.im.bind'").values()))
         self.assertEqual("bound", json.loads(self.callback(bind)[2])["status"])       # 回传丢失后的重试：结果不变
         self.assertEqual(404, self.callback({**bind, "event_id": "bind-2", "address": "someone_else"})[0])   # 码只能用一次
-        status, binding = self.admin("POST", "/v1/admin/users/approver1/im-binding", {"channel": "feishu"})
-        self.assertEqual(404, self.callback({**bind, "event_id": "bind-3"})[0])        # 用过的码换一个事件号也不行
-        self.assertEqual(200, self.callback({**bind, "event_id": "bind-4", "channel": "feishu", "code": binding["code"],
-                                              "address": "ou_xxx"})[0])
-        self.assertEqual({"wecom_userid": "wm_encrypted", "feishu_userid": "ou_xxx", "notify_channel": "", "email": ""},
+        # 飞书按账号邮箱定位，不签发绑定码：管理接口拒绝并说明原因，连接器的飞书绑定回传也到不了账号
+        status, payload = self.admin("POST", "/v1/admin/users/approver1/im-binding", {"channel": "feishu"})
+        self.assertEqual((400, "飞书账号按邮箱定位，不需要绑定码"), (status, payload["error"]))
+        self.assertEqual(400, self.callback({**bind, "event_id": "bind-4", "channel": "feishu", "address": "ou_xxx"})[0])
+        self.assertEqual({"wecom_userid": "wm_encrypted", "feishu_userid": "", "notify_channel": "", "email": ""},
                          approval_workflow.notify_profile(self.service.store, "approver1"))
-        # 管理员也可以直接填写或清除；不合法的值与不认识的字段都被拒绝
-        self.assertEqual(200, self.admin("PUT", "/v1/admin/users/approver1", {"wecom_userid": "", "notify_channel": "feishu"})[0])
+        self.assertEqual(404, self.callback({**bind, "event_id": "bind-3"})[0])        # 用过的码换一个事件号也不行
+        # 账号上直接指定的飞书账号（旧数据，或管理员手工填的）优先于邮箱定位；管理员也可以直接填写或清除，
+        # 不合法的值与不认识的字段都被拒绝
+        self.assertEqual(200, self.admin("PUT", "/v1/admin/users/approver1", {"wecom_userid": "", "feishu_userid": "ou_xxx"})[0])
+        self.assertEqual(200, self.admin("PUT", "/v1/admin/users/approver1", {"notify_channel": "feishu"})[0])
         self.assertEqual({"wecom_userid": "", "feishu_userid": "ou_xxx", "notify_channel": "feishu", "email": ""},
                          approval_workflow.notify_profile(self.service.store, "approver1"))
         for bad in ({"notify_channel": "sms"}, {"wecom_userid": "has space"}, {"feishu_userid": "x" * 129}, {"email_cc": "x"}):
