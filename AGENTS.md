@@ -80,6 +80,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - **新增静态资源要同步放行网关白名单**：核心提供的文件还须写进 `deploy/nginx/*` 各网关模板的 location 正则，否则请求在网关就被 404（`theme-init.js`、`assets/*` 的 logo 曾因此显示不出来）。
 - **`app.js` 引用的元素必须在 `index.html` 里有对应标记**：2026-11 的导航改版删掉了三块表单/容器而脚本还在——上传来源白名单 `#network-policy-form`（`#inbound-cidrs` / `#outbound-cidrs`，在「传输配置」页内）、外发通道规则 `#outbound-policy-form` 和生效策略表 `#policy-rules-rows`（后两者在「通道策略」页内），结果没有任何页面能设置允许上传的网段。`tests/test_web_admin.js` 末尾的结构守卫按 id 全量比对脚本与页面，改导航或合并页面时保持它通过；新增可选元素要写进允许名单并注明原因。
 - **前端不写死任何数据或显示文字**：区域清单与健康状态、通道、门户标题、状态名、能力名、审计动作名、扫描器名、页面名全部来自接口——`/v1/me` 的 `zones`、`labels`、`portal_titles`，`/v1/admin/effective-policy`（后端按数据库算出的通道策略），登录前经公开的 `/health` 拿所在门户的标题。词汇的唯一来源是 `src/sfss/labels.py`：新增审计动作、状态、页面或扫描器时同步补名称，否则界面显示英文键名。**接口的 JSON 按键名排序输出**，需要顺序的内容必须用列表下发（如 `labels.object_state_order`）。区域的显示名在「区域管理」里改，存 `zone_display_names` 表（不计入配置指纹）。网关心跳经 `GET /v1/gateway/heartbeat` 记录，健康状态以此为准；开发模式没有网关，显示“不适用”。
+- **审批流程页的布局**（2026-12-17）：一张表单（`#approval-flow-form.config-stack`）分两张卡片——“外发审批流程”与“审批入口与通知渠道”，卡片里按组分区（`.config-group`：h4 标题 + `role="group"` + `aria-labelledby`，页头 h1 → 卡片 h3 → 组 h4）；“保存流程”和保存结果在随页面滚动的操作条上（`.config-actions`），整页只有这一个“保存流程”，没保存成时原因用错误色显示在按钮旁；操作条左侧没保存过时是一句说明（带 `is-hint`，手机宽度下不显示，免得挡住内容；脚本在开始保存时把这个类去掉）；邮件服务器的各项只在勾选“邮件通知”时显示（`syncApprovalEmailFields`，填过的值仍随表单提交）。元素 id 不变，脚本和 `tests/test_web_admin.js` 都按 id 取；结构（两张卡片、四个组、操作条）由测试里的断言守着。
 
 ## 部署模式与 V2
 

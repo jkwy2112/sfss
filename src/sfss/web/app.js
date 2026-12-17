@@ -1658,7 +1658,9 @@ function cancelResubmit(){
   resubmitMode(false);
 }
 
-/* ---- 审批流程配置（管理台）：流程定义存在数据库里，经 /v1/admin/approval-workflow 读写 ---- */
+/* ---- 审批流程配置（管理台）：流程定义存在数据库里，经 /v1/admin/approval-workflow 读写 ----
+   页面布局：一张表单（#approval-flow-form）分两张卡片——“外发审批流程”与“审批入口与通知渠道”，卡片里按组分区
+   （.config-group）；“保存流程”和保存结果在随页面滚动的操作条上（.config-actions）。样式见 styles.css 末尾“审批流程页的布局”。 */
 function approverLabel(user){
   // 选项里带上邮箱和状态：选了没有邮箱的人，审批通知就送不到他。
   const notes = [user.enabled === 0 || user.enabled === false ? "已停用" : "", user.email ? "" : "未设邮箱"].filter(Boolean);
@@ -1804,6 +1806,14 @@ function renderApprovalPortals(portals){
     return {zone: zone.id, input};
   });
 }
+/* 邮件服务器的各项只在勾选“发送邮件”时显示：没勾选时用不着，收起来页面短一截。填过的值留在输入框里，提交时照常带上。 */
+function syncApprovalEmailFields(){
+  const on = Boolean($("#approval-email-notify")?.checked);
+  for(const id of ["#approval-smtp-fields", "#approval-password-status"]){
+    const element = $(id); if(element) element.hidden = !on;
+  }
+}
+$("#approval-email-notify")?.addEventListener("change", syncApprovalEmailFields);
 async function loadApprovalFlow(){
   if(!$("#approval-flow-form")) return;
   let data;
@@ -1821,6 +1831,7 @@ async function loadApprovalFlow(){
     const option = document.createElement("option"); option.value = value; option.textContent = text; security.append(option);
   });
   $("#approval-email-notify").checked = Boolean(email.notify);
+  syncApprovalEmailFields();
   $("#approval-smtp-host").value = email.host || "";
   $("#approval-smtp-port").value = email.port || 587;
   security.value = email.security || "starttls";
@@ -1957,6 +1968,7 @@ $("#approval-flow-form")?.addEventListener("submit", async event=>{
   };
   const status = $("#approval-flow-status");
   status.textContent = "正在保存…";
+  status.className = "";
   const button = event.submitter || event.target.querySelector('button[type="submit"]');
   button.disabled = true;
   try{
@@ -1967,8 +1979,9 @@ $("#approval-flow-form")?.addEventListener("submit", async event=>{
     await loadAdmin();
     await loadApprovalFlow();
   }catch(err){
-    // 后端一次给出全部原因；逐条显示，不靠一闪而过的提示。
+    // 后端一次给出全部原因；逐条显示在保存按钮旁边，不靠一闪而过的提示。没保存成时用错误色，和“已保存”区分开。
     status.textContent = `没有保存：${err.message}`;
+    status.className = "is-error";
     toast(err.message);
   }finally{ button.disabled = false; }
 });

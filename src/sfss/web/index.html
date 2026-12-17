@@ -435,53 +435,85 @@
           <div class="card info" id="clamav-database-panel"><div class="config-title"><div><h3>ClamAV 病毒库管理</h3><p>手动检查并更新病毒库。扫描器加载的新版本会在下方显示。</p></div><div><button id="clamav-version-refresh" class="secondary" type="button">刷新版本</button><button id="clamav-database-update" class="primary" type="button" disabled>检查并更新病毒库</button></div></div><form id="clamav-database-upload-form"><label>离线病毒库文件（官方签名 CVD）<input id="clamav-database-file" type="file" accept=".cvd" required></label><label>病毒库类型<select id="clamav-database-kind"><option value="daily.cvd">daily.cvd（日更新库）</option><option value="main.cvd">main.cvd（基础库）</option><option value="bytecode.cvd">bytecode.cvd（字节码库）</option></select></label><button id="clamav-database-upload" class="secondary" type="submit" disabled>上传并验证更新</button><p>单个文件上限 512 MiB。验证官方签名、库类型和版本后才安装；上传失败保留原库。</p><p id="clamav-upload-status" role="status" aria-live="polite"></p></form><p id="clamav-database-version">正在查询版本…</p><p id="clamav-update-status" role="status" aria-live="polite"></p><details><summary>更新日志</summary><pre id="clamav-update-log" class="report-body"></pre></details></div>
         </section>
 
-<!-- 审批流程（管理台）：流程定义存在数据库里，经 /v1/admin/approval-workflow 读写（app.js 末尾“审批流程配置”一节）。 -->
+<!-- 审批流程（管理台）：流程定义存在数据库里，经 /v1/admin/approval-workflow 读写（app.js 末尾“审批流程配置”一节）。
+     布局：一张表单（#approval-flow-form）分两张卡片——“外发审批流程”和“审批入口与通知渠道”，卡片里按“组”分区（.config-group）；
+     “保存流程”和保存结果在随页面滚动的操作条上（.config-actions），改到哪里都能保存。元素 id 不改：脚本和
+     tests/test_web_admin.js 按 id 取元素。 -->
         <section id="page-approval-flow" class="page admin-page" hidden>
-          <form id="approval-flow-form" class="card config-form">
-            <div class="config-title"><div><h3>外发审批流程</h3><p>逐级审批：每一级由指定的审批人处理，同级多人任一人处理即通过，最后一级批准后放行。申请发起时保存当时的流程，之后修改不影响进行中的申请。</p></div><button class="primary" type="submit">保存流程</button></div>
-            <div class="config-fields">
-              <label class="check-label"><input id="approval-flow-enabled" type="checkbox"> 启用审批流程</label>
-              <label>流程名称<input id="approval-flow-name" maxlength="64" placeholder="外发审批" autocomplete="off"></label>
-              <label>进入某级多久后提醒（分钟，0 表示不提醒）<input id="approval-remind-after" type="number" min="0" max="43200"></label>
-              <label>提醒重复间隔（分钟，0 表示每级只提醒一次）<input id="approval-remind-repeat" type="number" min="0" max="43200"></label>
+          <form id="approval-flow-form" class="config-stack">
+            <div class="card config-form">
+              <div class="config-title">
+                <div><h3>外发审批流程</h3><p>逐级审批：每一级由指定的审批人处理，同级多人任一人处理即通过，最后一级批准后放行。申请发起时保存当时的流程，之后修改不影响进行中的申请。</p></div>
+                <label class="check-label config-switch"><input id="approval-flow-enabled" type="checkbox"> 启用审批流程</label>
+              </div>
+              <div class="config-fields">
+                <label>流程名称<input id="approval-flow-name" maxlength="64" placeholder="外发审批" autocomplete="off"></label>
+                <label>进入某级多久后提醒（分钟，0 表示不提醒）<input id="approval-remind-after" type="number" min="0" max="43200"></label>
+                <label>提醒重复间隔（分钟，0 表示每级只提醒一次）<input id="approval-remind-repeat" type="number" min="0" max="43200"></label>
+              </div>
+              <div class="config-group" role="group" aria-labelledby="approval-levels-heading">
+                <div class="config-group-head">
+                  <h4 id="approval-levels-heading">审批级别</h4>
+                  <button class="secondary" type="button" id="approval-level-add">添加级别</button>
+                </div>
+                <p class="config-hint">按从上到下的顺序逐级审批。每级至少一名审批人；同一人不能出现在两个级别；服务账号不能作为审批人。</p>
+                <!-- 级别名称是管理台维护的一份可自定义的列表：各级别从下拉框里选，不再手写（app.js 的 addApprovalLevelName 等）。 -->
+                <div class="level-names">
+                  <span class="level-names-label">级别名称</span>
+                  <span id="approval-level-name-list"></span>
+                  <input id="approval-level-name-new" maxlength="32" placeholder="新级别名称" autocomplete="off">
+                  <button class="secondary small-action" type="button" id="approval-level-name-add">添加名称</button>
+                </div>
+                <p class="config-hint">各级别从这里选名称，不用手写。名称可以先定义、留到以后用；同一个名称在一份流程里只用一次。增减名称不影响进行中的申请（它们用的是发起时的流程）。</p>
+                <div id="approval-levels" class="approval-levels"></div>
+              </div>
             </div>
-            <div class="table-heading"><h3>审批入口</h3></div>
-            <!-- 哪些区域门户可以处理审批（“待我审批”、证据与审批决定）。开关按区域目录里的数据区由 app.js 的 renderApprovalPortals()
-                 生成，名称取自 /v1/me 的 zones，页面里不写死；默认值由后端按区域能力给出。保存即生效，不需要停机，对进行中的申请同样生效。 -->
-            <div id="approval-portals" class="config-fields"></div>
-            <p class="table-note">审批人只能在勾选的区域门户里看到并处理“待我审批”，所以审批人的网络要能打开那个门户。企业微信 / 飞书的通知与卡片是另外的入口，在下方“通知渠道”里开启。启用流程时至少保留一个入口，否则申请发出去之后没有地方能处理。</p>
-            <div class="table-heading"><h3>审批级别</h3><button class="secondary" type="button" id="approval-level-add">添加级别</button></div>
-            <p class="table-note">按从上到下的顺序逐级审批。每级至少一名审批人；同一人不能出现在两个级别；服务账号不能作为审批人。</p>
-            <!-- 级别名称是管理台维护的一份可自定义的列表：各级别从下拉框里选，不再手写（app.js 的 addApprovalLevelName 等）。 -->
-            <div class="level-names">
-              <span class="level-names-label">级别名称</span>
-              <span id="approval-level-name-list"></span>
-              <input id="approval-level-name-new" maxlength="32" placeholder="新级别名称" autocomplete="off">
-              <button class="secondary small-action" type="button" id="approval-level-name-add">添加名称</button>
+
+            <div class="card config-form">
+              <div class="config-title"><div><h3>审批入口与通知渠道</h3><p>审批人在哪里处理申请：区域门户的“待我审批”、企业微信 / 飞书的卡片、邮件里的处理链接。启用的流程至少要留一个入口。</p></div></div>
+              <!-- 区域门户：哪些门户可以处理审批（“待我审批”、证据与审批决定）。开关按区域目录里的数据区由 app.js 的 renderApprovalPortals()
+                   生成，名称取自 /v1/me 的 zones，页面里不写死；默认值由后端按区域能力给出。保存即生效，对进行中的申请同样生效。 -->
+              <div class="config-group" role="group" aria-labelledby="approval-portals-heading">
+                <div class="config-group-head"><h4 id="approval-portals-heading">区域门户</h4><span>审批人在这些门户的“待我审批”里处理</span></div>
+                <div id="approval-portals" class="config-fields check-row"></div>
+                <p class="config-hint">审批人所在的网络要能打开勾选的门户（来源网段见「传输配置」的访问来源）。保存即生效，不需要停机，对进行中的申请同样生效。</p>
+              </div>
+              <!-- 企业微信与飞书经审批连接器投递（连接器只出网、不监听公网端口）；处理页地址写进邮件里的处理链接。 -->
+              <div class="config-group" role="group" aria-labelledby="approval-im-heading">
+                <div class="config-group-head"><h4 id="approval-im-heading">企业微信 / 飞书</h4><span>经审批连接器投递；连接器只出网，不开放端口</span></div>
+                <div class="config-fields check-row">
+                  <label class="check-label"><input id="approval-wecom-notify" type="checkbox"> 经企业微信通知</label>
+                  <label class="check-label"><input id="approval-feishu-notify" type="checkbox"> 经飞书通知</label>
+                </div>
+                <div class="config-fields">
+                  <label>处理页地址（邮件里的处理链接指向它，审批人不必进门户）<input id="approval-decision-url" maxlength="200" placeholder="https://approve.example.com" autocomplete="off"></label>
+                </div>
+                <p class="config-hint" id="approval-connector-status"></p>
+              </div>
+              <!-- 邮件通知：没勾选时收起邮件服务器的各项（app.js 的 syncApprovalEmailFields）；填过的值留在输入框里，提交时照常带上。 -->
+              <div class="config-group" role="group" aria-labelledby="approval-email-heading">
+                <div class="config-group-head"><h4 id="approval-email-heading">邮件通知</h4><span>审批人与申请人收到待办、超时提醒和结果邮件</span></div>
+                <div class="config-fields check-row">
+                  <label class="check-label"><input id="approval-email-notify" type="checkbox"> 向审批人和申请人发送邮件</label>
+                </div>
+                <div id="approval-smtp-fields" class="config-fields" hidden>
+                  <label>邮件服务器（主机名）<input id="approval-smtp-host" maxlength="253" placeholder="smtp.example.internal" autocomplete="off"></label>
+                  <label>端口<input id="approval-smtp-port" type="number" min="1" max="65535"></label>
+                  <label>加密方式<select id="approval-smtp-security"></select></label>
+                  <label>邮件账号（可选）<input id="approval-smtp-username" maxlength="128" autocomplete="off"></label>
+                  <label>发件人<input id="approval-smtp-sender" maxlength="254" placeholder="sfss@example.internal" autocomplete="off"></label>
+                  <label>审批人门户地址（写进邮件）<input id="approval-portal-url" maxlength="200" placeholder="https://red.example.internal:8444" autocomplete="off"></label>
+                </div>
+                <p class="config-hint" id="approval-password-status" hidden></p>
+              </div>
             </div>
-            <p class="table-note">各级别从这里选名称，不用手写。名称可以先定义、留到以后用；同一个名称在一份流程里只用一次。增减名称不影响进行中的申请（它们用的是发起时的流程）。</p>
-            <div id="approval-levels" class="approval-levels"></div>
-            <div class="table-heading"><h3>通知渠道</h3></div>
-            <!-- 企业微信与飞书经审批连接器投递（连接器只出网、不监听公网端口）；处理页地址写进邮件里的处理链接。 -->
-            <div class="config-fields">
-              <label class="check-label"><input id="approval-wecom-notify" type="checkbox"> 经企业微信通知（需要审批连接器）</label>
-              <label class="check-label"><input id="approval-feishu-notify" type="checkbox"> 经飞书通知（需要审批连接器）</label>
-              <label>处理页地址（邮件里的处理链接指向它，审批人不必进门户）<input id="approval-decision-url" maxlength="200" placeholder="https://approve.example.com" autocomplete="off"></label>
+
+            <!-- 保存：随页面滚动的操作条。左侧先是一句说明，保存后换成保存结果（含后端一次给出的全部原因），显示在按钮旁边。 -->
+            <div class="config-actions">
+              <p id="approval-flow-status" class="is-hint" role="status" aria-live="polite">流程、审批入口与通知渠道保存后立即生效，不需要停机；进行中的申请按发起时的流程办完。</p>
+              <button class="primary" type="submit">保存流程</button>
             </div>
-            <p class="table-note" id="approval-connector-status"></p>
-            <div class="table-heading"><h3>邮件通知</h3></div>
-            <div class="config-fields">
-              <label class="check-label"><input id="approval-email-notify" type="checkbox"> 向审批人和申请人发送邮件</label>
-              <label>邮件服务器（主机名）<input id="approval-smtp-host" maxlength="253" placeholder="smtp.example.internal" autocomplete="off"></label>
-              <label>端口<input id="approval-smtp-port" type="number" min="1" max="65535"></label>
-              <label>加密方式<select id="approval-smtp-security"></select></label>
-              <label>邮件账号（可选）<input id="approval-smtp-username" maxlength="128" autocomplete="off"></label>
-              <label>发件人<input id="approval-smtp-sender" maxlength="254" placeholder="sfss@example.internal" autocomplete="off"></label>
-              <label>审批人门户地址（写进邮件）<input id="approval-portal-url" maxlength="200" placeholder="https://red.example.internal:8444" autocomplete="off"></label>
-            </div>
-            <p class="table-note" id="approval-password-status"></p>
           </form>
-          <p id="approval-flow-status" class="table-note" role="status" aria-live="polite"></p>
           <!-- 敏感内容关键词（仅平台管理员可见）：审批通知里“敏感内容”一行按内置规则和这里的关键词检查文本类文件，
                只报命中了哪一类、几处、在第几行，不带文件内容。经 /v1/admin/sensitive-keywords 读写，保存即生效。 -->
           <form id="sensitive-keywords-form" class="card config-form">

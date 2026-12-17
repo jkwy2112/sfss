@@ -432,13 +432,29 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     'approval-email-notify', 'approval-smtp-host', 'approval-smtp-port',
                     'approval-smtp-security', 'approval-smtp-username', 'approval-smtp-sender', 'approval-portal-url', 'approval-password-status',
                     'approval-wecom-notify', 'approval-feishu-notify', 'approval-decision-url', 'approval-connector-status',
-                    'approval-flow-status', 'approval-delivery-rows', 'approval-request-rows', 'approval-portals'])
+                    'approval-flow-status', 'approval-delivery-rows', 'approval-request-rows', 'approval-portals', 'approval-smtp-fields'])
     assert.ok(flowSection.includes(`id="${id}"`), id);
   for (const id of ['outbound-supersedes', 'outbound-resubmit-note', 'outbound-resubmit-cancel'])
     assert.ok(section('page-transfer-submit').includes(`id="${id}"`), `${id} lives in 提交外发, where a rejected request is resubmitted`);
   assert.ok(section('page-policy-mgmt').includes('id="outbound-provider-note"'), 'the approval provider is chosen in 通道策略');
   // 页面里不再写死审批方式、加密方式和审批人：两个下拉框是空的，选项全部由接口下发
   assert.match(flowSection, /<select id="approval-smtp-security"><\/select>/);
+  // 布局（2026-12-17）：一张表单分两张卡片，卡片里按组分区（标题 h4，带 role=group 与 aria-labelledby）；“保存流程”只在
+  // 随页面滚动的操作条里，保存结果也在那里——此前它只在卡片最上面，改到下面要滚回去找；四段内容用的是与卡片标题同样大的 h3。
+  const flowMarkup = pages.slice(pages.indexOf('<form id="approval-flow-form"'), pages.indexOf('</form>', pages.indexOf('<form id="approval-flow-form"')));
+  assert.deepEqual([...flowMarkup.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]), ['外发审批流程', '审批入口与通知渠道']);
+  assert.deepEqual([...flowMarkup.matchAll(/<h4 id="([^"]+)">([^<]+)<\/h4>/g)].map(match => [match[1], match[2]]),
+                   [['approval-levels-heading', '审批级别'], ['approval-portals-heading', '区域门户'],
+                    ['approval-im-heading', '企业微信 / 飞书'], ['approval-email-heading', '邮件通知']]);
+  for (const match of flowMarkup.matchAll(/<div class="config-group" role="group" aria-labelledby="([^"]+)">/g))
+    assert.ok(flowMarkup.includes(`<h4 id="${match[1]}">`), `${match[1]} names its group`);
+  assert.equal((flowMarkup.match(/class="card config-form"/g) || []).length, 2, 'the form holds two cards');
+  assert.equal((flowSection.match(/>保存流程<\/button>/g) || []).length, 1, 'exactly one button saves the workflow');
+  assert.match(flowSection, /<div class="config-actions">\s*<p id="approval-flow-status" class="is-hint" role="status" aria-live="polite">[^<]*<\/p>\s*<button class="primary" type="submit">保存流程<\/button>\s*<\/div>/,
+               'the save button and its result share the action bar; the initial sentence carries is-hint, hidden on phones');
+  assert.doesNotMatch(flowSection, /table-heading"><h3>(审批入口|审批级别|通知渠道|邮件通知)/, 'sections inside the form are groups, not table headings');
+  assert.match(flowSection, /<label class="check-label config-switch"><input id="approval-flow-enabled" type="checkbox"> 启用审批流程<\/label>/,
+               'the enable switch sits in the title row of the workflow card');
   assert.match(pages, /<select id="outbound-provider"><\/select>/);
   // 页面顶部不显示“病毒扫描已关闭”的提示（2026-12-10 明确决定去掉，不要加回）；“扫描器组合”下面由接口文字填充说明
   assert.doesNotMatch(pages, /virus-scan-banner/);
@@ -696,6 +712,13 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.deepEqual(portals().map(label => [label.textContent, label.children[0].checked]),
                    [['办公网门户可以处理审批', true], ['内网门户可以处理审批', false]]);
   assert.deepEqual(['#approval-flow-enabled', '#approval-email-notify', '#approval-wecom-notify', '#approval-feishu-notify'].map(id => get(id).checked), [true, true, true, false]);
+  // 邮件服务器的各项只在勾选“发送邮件”时显示：取消勾选就收起，填过的值留着；重新勾选再显示
+  assert.deepEqual([get('#approval-smtp-fields').hidden, get('#approval-password-status').hidden], [false, false]);
+  get('#approval-email-notify').checked = false; get('#approval-email-notify').listeners.change();
+  assert.deepEqual([get('#approval-smtp-fields').hidden, get('#approval-password-status').hidden], [true, true], 'unchecking email collapses its fields');
+  assert.equal(get('#approval-smtp-host').value, 'smtp.example.internal');
+  get('#approval-email-notify').checked = true; get('#approval-email-notify').listeners.change();
+  assert.deepEqual([get('#approval-smtp-fields').hidden, get('#approval-password-status').hidden], [false, false]);
   assert.equal(get('#approval-decision-url').value, 'https://approve.example.com');
   assert.match(get('#approval-connector-status').textContent, /尚未配置[\s\S]*approval relay URL must be HTTPS；approval relay CA file is unavailable/);   // 缺什么如实列出
   assert.deepEqual(['#approval-flow-name', '#approval-remind-after', '#approval-remind-repeat', '#approval-smtp-host', '#approval-smtp-port',
@@ -745,7 +768,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
                     channels: {wecom: true, feishu: false, decision_url: 'https://approve.example.com'},
                     email: {notify: true, host: 'smtp.example.internal', port: 465, security: 'ssl', username: 'sfss',
                             sender: 'sfss@example.internal', portal_url: 'https://red.example.internal'}});
-  assert.deepEqual([save.disabled, get('#approval-flow-status').textContent.slice(0, 7)], [false, '审批流程已保存']);
+  assert.deepEqual([save.disabled, get('#approval-flow-status').textContent.slice(0, 7), get('#approval-flow-status').className], [false, '审批流程已保存', '']);
   assert.equal(calls.some(call => call.refreshed === 'admin'), true);
   assert.equal(levels().length, 2);                                                      // 保存后按接口返回的内容重新渲染
   // 删除级别后重新编号，并可移除不再使用的名称
@@ -759,6 +782,7 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   replies['/v1/admin/approval-workflow'] = new Error('第 3 级的审批人“bad name!”不是合法的账号名; 启用的流程至少需要一个审批级别');
   await flowForm.listeners.submit({preventDefault() {}, target: flowForm, submitter: save});
   assert.equal(get('#approval-flow-status').textContent, '没有保存：第 3 级的审批人“bad name!”不是合法的账号名; 启用的流程至少需要一个审批级别');
+  assert.equal(get('#approval-flow-status').className, 'is-error', 'a refused save is shown in the error colour, next to the button');
   assert.equal(toasts.pop().includes('bad name!'), true);
   assert.deepEqual([save.disabled, levels().length, calls.slice(before).some(call => call.refreshed === 'admin')], [false, 1, false]);
   // 口令文件就绪、没有未送到的邮件

@@ -531,7 +531,7 @@ dialog::backdrop { background: var(--xt-backdrop) }
   color: var(--xt-text-inverse); background: var(--xt-brand); font-variant-numeric: tabular-nums }
 .approval-progress { display: block; margin-top: 4px; color: var(--xt-text-muted); max-width: 320px; white-space: normal }
 .provider-note { font-weight: 400; color: var(--xt-text-muted) }
-.approval-levels { display: grid; gap: 12px; padding: 4px 20px 16px }
+.approval-levels { display: grid; gap: 12px; padding: 0 }
 .approval-level { display: grid; grid-template-columns: 28px minmax(140px, 1fr) minmax(220px, 2fr) auto; gap: 12px;
   align-items: end; padding: 12px; border: 1px solid var(--xt-divider); border-radius: var(--xt-radius-standard);
   background: var(--xt-bg) }
@@ -541,7 +541,7 @@ dialog::backdrop { background: var(--xt-backdrop) }
 .approval-level-order { font-size: 16px; font-weight: 800; color: var(--xt-text-muted); align-self: center }
 .approval-level .small-action { margin-right: 0 }
 /* 级别名称：管理台维护的可自定义列表，各级别的下拉框从这里取选项。 */
-.level-names { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 20px 0 }
+.level-names { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 }
 .level-names-label { font-size: 13px; font-weight: 700; color: var(--xt-text) }
 .level-names input { border: 1px solid var(--xt-border); border-radius: var(--xt-radius-standard); padding: 8px 10px;
   font-size: 13px; background: var(--xt-surface); color: var(--xt-text); min-height: var(--xt-touch); width: 180px }
@@ -565,3 +565,33 @@ dialog::backdrop { background: var(--xt-backdrop) }
 .decision-comment textarea:focus-visible { outline: none; border-color: var(--xt-accent-strong) }
 .decision-actions { gap: 10px }
 @media (max-width: 767px) { .approval-level { grid-template-columns: 1fr } }
+
+/* ---------- 审批流程页的布局（2026-12-17）：一张表单、两张卡片，卡片里按“组”分区；保存在随页面滚动的操作条上 ----------
+   此前整页是一张长卡片：四段内容用与卡片标题同样大的标题隔开，分不出层次；“保存流程”只在最上面，改到下面要滚回去找。 */
+.config-stack { display: grid; gap: 16px }
+/* 标题行右侧的开关（启用审批流程）：与按钮占同一个位置，一眼看得出这张卡片的总开关 */
+.config-switch { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 14px; font-weight: 700;
+  white-space: nowrap; cursor: pointer; color: var(--xt-text); background: var(--xt-bg);
+  border: 1px solid var(--xt-divider); border-radius: 999px }
+.config-switch input[type=checkbox] { width: 18px; height: 18px; min-height: unset; accent-color: var(--xt-accent-strong); flex: none }
+/* 卡片里的一个组：标题行（h4 + 右侧的说明或按钮）与内容之间用一条分隔线隔开上一组 */
+.config-group { display: grid; gap: 12px; margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--xt-divider) }
+.config-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap }
+.config-group-head h4 { margin: 0; font-size: 14px; font-weight: 800; color: var(--xt-text) }
+.config-group-head span { font-size: 13px; color: var(--xt-text-muted) }
+.config-hint { margin: 0; font-size: 13px; line-height: 1.6; color: var(--xt-text-muted) }
+.config-group .config-fields { margin-top: 0 }
+/* 一排复选框：不占三栏网格，按内容宽度排开，放不下时折行 */
+.check-row { display: flex; flex-wrap: wrap; gap: 10px 28px }
+/* 保存操作条：贴在可视区底部、随页面滚动，滚过这张表单后跟着离开；保存结果显示在按钮旁边 */
+.config-actions { position: sticky; bottom: 12px; z-index: 5; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 16px; flex-wrap: wrap; padding: 10px 12px 10px 20px; background: var(--xt-surface);
+  border: 1px solid var(--xt-card-border); border-radius: var(--xt-radius-card); box-shadow: var(--shadow) }
+.config-actions p { margin: 0; min-width: 0; font-size: 13px; line-height: 1.6; color: var(--xt-text-muted); overflow-wrap: anywhere }
+.config-actions p.is-error { color: var(--xt-error-text) }
+@media (max-width: 767px) {
+  .config-actions { bottom: 8px; padding: 10px 12px }
+  .config-actions .primary { flex: 1 0 100% }        /* 手机上保存结果往往有好几行：按钮另起一行占满宽度，好点按 */
+  .config-actions p.is-hint { display: none }        /* 手机上不显示那句初始说明：操作条只留按钮，少挡内容；保存结果照常显示 */
+  .config-switch { white-space: normal }
+}
