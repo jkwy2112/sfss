@@ -5,10 +5,12 @@ round trip are exercised for real. The Keycloak admin API is emulated by a local
 which drives the client-provisioning logic end to end.
 """
 import base64
+import contextlib
 import datetime
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import re
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 import uuid
 from unittest.mock import patch
 from pathlib import Path
@@ -435,6 +438,83 @@ class StackTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def verify_with_probes(self, stack, probes):
+        """在什么都没起的环境里跑 verify：容器、证书链、身份源发现按“正常”应答，门户与接口的应答由 probes 给出
+        （(角色, 路径) → 状态码；没有列出的探测让测试失败）。返回 (打印出的 PASS / FAIL 行, 抛出的错误信息)。"""
+        issuer = stack.values["SFSS_SSO_ISSUER_URL"]
+        def get(_method_self, role, path):                    # 替换的是类上的方法：按绑定方法调用，多一个 self
+            host = stack.hostnames[role] if stack.ports[role] == 443 else f"{stack.hostnames[role]}:{stack.ports[role]}"
+            fixed = {("admin", "/ready"): (200, {}, json.dumps({"status": "ready"}).encode()),
+                     ("admin", "/metrics"): (200, {}, b"sfss_runtime_accepted 1"),
+                     ("landing", "/"): (403, {}, b""), ("landing", "/admin"): (302, {"location": "/"}, b"")}
+            if (role, path) in fixed:
+                status, headers, body = fixed[(role, path)]
+            elif path == "/":
+                status, headers, body = 200, {"strict-transport-security": "max-age=31536000"}, b""
+            elif path == "/v1/auth/sso/login?probe=1":
+                status, headers, body = 200, {}, b'{"sso": true}'
+            elif path == "/v1/auth/sso/login":
+                callback = urllib.parse.urlencode({"redirect_uri": f"https://{host}/v1/auth/sso/callback"})
+                status, headers, body = 302, {"location": issuer + "/protocol/openid-connect/auth?" + callback}, b""
+            elif path == f"/{role}":
+                status, headers, body = 404, {}, b""
+            elif (role, path) in probes:
+                status, headers, body = probes[(role, path)], {}, b""
+            else:
+                raise AssertionError(f"verify probed {role} {path}, which the test did not expect")
+            return status, headers, body, None
+        running = {name: {"Service": name, "State": "running", "Status": "Up"} for name in stack.expected_services()}
+        output = io.StringIO()
+        with patch.object(STACK.Stack, "containers", return_value=running), \
+             patch.object(STACK.COMMON, "https_request", return_value=(200, {}, b"", None)), \
+             patch.object(STACK.COMMON, "days_left", return_value=400), \
+             patch.object(STACK.Stack, "identity_discovery",
+                          return_value=(200, {}, json.dumps({"issuer": issuer}).encode(), None)), \
+             patch.object(STACK.Stack, "get", get), contextlib.redirect_stdout(output):
+            error = ""
+            try:
+                stack.verify()
+            except STACK.DeployError as exc:
+                error = str(exc)
+        return [line for line in output.getvalue().splitlines() if line.startswith(("PASS:", "FAIL:"))], error
+
+    def test_verify_of_a_bidirectional_deployment_expects_both_directions_at_both_edges(self):
+        """双向部署的 verify：两个数据区边缘都被转发上传会话接口和审批人的待办（未登录 401），管理接口在两个边缘都没有；
+        各方向只在文件落地的那一侧有下载接口（绿区没有传入下载、红区没有外发下载）。任一项不成立就整体失败并点名。"""
+        zeros = "00000000-0000-0000-0000-000000000000"
+        probes = {("green", "/v1/admin/audit"): 404, ("red", "/v1/admin/audit"): 404,
+                  ("green", f"/v1/uploads/{zeros}"): 401, ("red", f"/v1/uploads/{zeros}"): 401,
+                  ("green", f"/v1/objects/{zeros}/download"): 404, ("red", f"/v1/outbound/{zeros}/download"): 404,
+                  ("red", f"/v1/objects/{zeros}/download"): 401, ("green", f"/v1/outbound/{zeros}/download"): 401,
+                  ("green", "/v1/approvals/pending"): 401, ("red", "/v1/approvals/pending"): 401}
+        stack = stack_fixture(self.root, SFSS_DEPLOYMENT_MODE="bidirectional", SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN="yes")
+        lines, error = self.verify_with_probes(stack, probes)
+        expected = len(stack.expected_services()) + 4 + 2 + 3 + 7 + 2 + 8         # 路由隔离在双向下是 8 项
+        self.assertEqual((expected, [], ""), (len(lines), [line for line in lines if line.startswith("FAIL")], error))
+        for message in ("upload session API is routed at the green edge (inbound uploads", "upload session API is routed at the red edge (outbound submissions",
+                        "inbound download API is absent at the green edge", "outbound download API is absent at the red edge",
+                        "each direction downloads where its files land", "approver to-do list is routed at both data edges",
+                        "admin API is absent at the red edge"):
+            self.assertTrue(any(message in line for line in lines), message)
+        # 回归：红区网关上审批人的路径丢了（变回 404）——verify 必须抓住它
+        lines, error = self.verify_with_probes(stack, {**probes, ("red", "/v1/approvals/pending"): 404})
+        self.assertEqual(f"verify failed: 1 of {expected} checks did not pass", error)
+        self.assertEqual(["FAIL: approver to-do list is routed at both data edges (who may handle approvals is the core's rule)"],
+                         [line for line in lines if line.startswith("FAIL")])
+
+    def test_verify_of_a_single_direction_deployment_still_expects_one_sided_routes(self):
+        """单向部署的 verify 不变：上传接口只在提交的那一侧（入站绿区、出站红区），下载接口只在另一侧。"""
+        zeros = "00000000-0000-0000-0000-000000000000"
+        for mode, absent in (("inbound", (("red", "/v1/uploads"), ("green", f"/v1/objects/{zeros}/download"))),
+                             ("outbound", (("green", "/v1/uploads"), ("red", f"/v1/objects/{zeros}/download")))):
+            with self.subTest(mode=mode):
+                (self.root / mode).mkdir()
+                stack = stack_fixture(self.root / mode, SFSS_DEPLOYMENT_MODE=mode)
+                lines, error = self.verify_with_probes(stack, {("green", "/v1/admin/audit"): 404, **{probe: 404 for probe in absent}})
+                self.assertEqual((len(stack.expected_services()) + 4 + 2 + 3 + 7 + 2 + 3, ""),
+                                 (len(lines), error))
+                self.assertFalse(any(line.startswith("FAIL") for line in lines))
 
     def test_internal_pki_issues_a_usable_mtls_chain_and_installs_once(self):
         stack = stack_fixture(self.root)

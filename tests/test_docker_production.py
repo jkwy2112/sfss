@@ -274,12 +274,23 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertNotRegex(compose, r"target: /srv/sfss-inbound\n")
         entrypoint = (ROOT / "deploy/docker-production-inbound/core-entrypoint.py").read_text()
         self.assertIn('os.environ.get("SFSS_DEPLOYMENT_MODE", "inbound")', entrypoint)
-        self.assertIn('f"/run/sfss-{MODE}/core.sock"', entrypoint)
+        # 入口脚本与方向档案对容器内目录的约定必须一致：双向不带方向后缀（核心要求套接字直接位于 /run/sfss）。
+        self.assertIn('SUFFIX = "" if MODE == "bidirectional" else f"-{MODE}"', entrypoint)
+        self.assertIn('f"/run/sfss{SUFFIX}/core.sock"', entrypoint)
+        self.assertIn('Path(f"/run/credentials/sfss{SUFFIX}")', entrypoint)
+        self.assertIn('Path(f"/run/sfss{SUFFIX}")', entrypoint)
+        self.assertIn('os.environ.get("SFSS_DATA_DIR", f"/srv/sfss{SUFFIX}")', entrypoint)
+        self.assertEqual(1, entrypoint.count("{MODE}"))                       # 模式只用来拼这个后缀，别处不再直接拼路径
+        for mode in ("inbound", "outbound", "bidirectional"):
+            suffix = "" if mode == "bidirectional" else f"-{mode}"
+            profile = DEPLOY.direction_profile(mode)
+            self.assertEqual((f"/srv/sfss{suffix}", f"/run/sfss{suffix}", f"/run/credentials/sfss{suffix}"),
+                             (profile["data_dir"], profile["run_dir"], profile["secrets_dir"]), mode)
         # 方向写错直接拒绝；缺省是入站；默认项目名随方向
         self.values.pop("COMPOSE_PROJECT_NAME")
         self.values["SFSS_DEPLOYMENT_MODE"] = "sideways"
         self.write_answers()
-        with self.assertRaisesRegex(ValueError, "SFSS_DEPLOYMENT_MODE must be inbound or outbound"):
+        with self.assertRaisesRegex(ValueError, "SFSS_DEPLOYMENT_MODE must be inbound, outbound or bidirectional"):
             DEPLOY.Deployment(self.answers)
         self.values["SFSS_DEPLOYMENT_MODE"] = "outbound"
         self.write_answers()
@@ -289,6 +300,76 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.write_answers()
         self.assertEqual(("sfss-inbound-production", "inbound"),
                          (DEPLOY.Deployment(self.answers).values["COMPOSE_PROJECT_NAME"], DEPLOY.Deployment(self.answers).direction))
+
+    def test_the_same_kit_renders_a_bidirectional_deployment_with_both_directions_on_one_core(self):
+        """双向：一个核心承载两个方向（方案见 docs/BIDIRECTIONAL_DEPLOYMENT_PLAN.md）。容器内的目录不带方向后缀
+        （核心要求套接字直接位于 /run/sfss）；三份区域网关配置是入站与出站两套路由的并集；管理台多两个回传路径；
+        必须在应答文件里显式接受统一故障域，否则渲染时就拒绝。"""
+        deployment, lock, fake, _base, _tls = self.prepare_fixture(SFSS_DEPLOYMENT_MODE="bidirectional",
+                                                                    SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN="yes")
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            self.assertEqual("ok", deployment.prepare()["status"])
+        config = deployment.config
+        core_env = dict(line.split("=", 1) for line in (config / "core.env").read_text().splitlines())
+        self.assertEqual(("bidirectional", "/srv/sfss", "/run/credentials/sfss/manifest-hmac",
+                          "/run/credentials/sfss/smtp-password", "yes"),
+                         (core_env["SFSS_DEPLOYMENT_MODE"], core_env["SFSS_DATA_DIR"], core_env["SFSS_MANIFEST_HMAC_KEY_FILE"],
+                          core_env["SFSS_SMTP_PASSWORD_FILE"], core_env["SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN"]))
+        joined = "\n".join(core_env.values())
+        self.assertNotIn("sfss-inbound", joined)
+        self.assertNotIn("sfss-outbound", joined)
+        self.assertNotIn("sfss-in-", joined)
+        self.assertNotIn("sfss-out-", joined)
+        for role in ("green", "red", "admin"):
+            rendered = (config / f"{role}.conf").read_text()
+            self.assertEqual(1, rendered.count(f"server_name {role}.test.internal;"))
+            self.assertIn(f"location = / {{ limit_except GET {{ deny all; }} include /etc/nginx/sfss-bi-{role}-proxy.inc; }}", rendered)
+            self.assertIn("location = /__heartbeat {", rendered)                      # 区域网关心跳：双向网关同样要有
+            forwarded = (config / f"sfss-bi-{role}-proxy.inc").read_text()
+            self.assertIn("proxy_pass https://172.29.10.10:8443;", forwarded)
+            self.assertIn("proxy_set_header X-Forwarded-Host $http_host;", forwarded)  # 发布端口不丢，SSO 回调才对得上
+            self.assertFalse((config / f"sfss-in-{role}-proxy.inc").exists())
+            self.assertFalse((config / f"sfss-out-{role}-proxy.inc").exists())
+        green, red, admin = ((config / f"{role}.conf").read_text() for role in ("green", "red", "admin"))
+        # 绿区：传入的上传路由，加外发的下载与待我审批（绿区是外发文件落地的一侧）
+        for route in ("location ~ ^/v1/uploads$", "location ~ ^/v1/uploads/[^/]+/complete$", "location ~ ^/v1/objects/[^/]+$",
+                      "location ~ ^/v1/objects/[^/]+/cancel-scan$", "location ~ ^/v1/outbound/[^/]+/download$",
+                      "location ~ ^/v1/approvals/pending$", "location ~ ^/v1/outbound/[^/]+/decision$"):
+            self.assertIn(route, green)
+        self.assertNotIn("location ~ ^/v1/objects/[^/]+/download$", green)             # 传入的文件在红区下载
+        # 红区：传入的下载路由，加外发的提交路由；审批路径照出站系统放行，能不能处理由核心判定
+        for route in ("location ~ ^/v1/objects/[^/]+/download$", "location ~ ^/v1/uploads$",
+                      "location ~ ^/v1/outbound/[^/]+/cancel-scan$", "location ~ ^/v1/approvals/pending$"):
+            self.assertIn(route, red)
+        self.assertNotIn("location ~ ^/v1/outbound/[^/]+/download$", red)              # 外发的文件在绿区下载
+        for callback in ("approval-connector", "wecom"):
+            self.assertIn(f"location = /v1/integrations/{callback}/callback", admin)   # 两个回传路径都在管理面
+        blue = (config / "blue.conf").read_text()
+        self.assertIn("server unix:/run/sfss/core.sock;", blue)
+        self.assertIn("location = /v1/admin/clamav/database {", blue)                 # 离线病毒库上传与单向部署一致
+        items = deployment.compose_items(lock)
+        self.assertEqual(("/srv/sfss", "/run/sfss", "/run/credentials/sfss", "blue-bi-sfss.internal", "sfss-bi"),
+                         tuple(items[name] for name in ("CONTAINER_DATA_DIR", "CONTAINER_RUN_DIR", "CONTAINER_SECRETS_DIR",
+                                                         "BLUE_COMMON_NAME", "PROXY_INC_PREFIX")))
+        profile = deployment.profile
+        self.assertEqual(("sfss-bidirectional-production", "/var/backups/sfss-bidirectional", "blue-core-bidirectional.conf",
+                          "sfss-bidirectional.env.example", "bi"),
+                         (profile["project"], profile["backup_dir"], profile["blue_template"], profile["env_example"], profile["short"]))
+        self.assertTrue((DEPLOY.REPO / "deploy" / profile["env_example"]).is_file())
+        self.assertTrue(all((DEPLOY.REPO / "deploy/nginx" / (role + profile["template_suffix"])).is_file()
+                            for role in ("green", "red", "admin")))
+        # 没有显式接受统一故障域：渲染时就说清楚，不等到核心启动后才拒绝
+        self.values.pop("SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN")
+        deployment, lock, fake, _base, _tls = self.prepare_fixture(SFSS_DEPLOYMENT_MODE="bidirectional")
+        self.assertFalse(deployment.accepts_unified_fault_domain())
+        # 夹具的目录在上一次 prepare 之后已经存在（prepare 只在全新的目录上跑），所以这里只跑渲染。
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "must accept that explicitly"):
+                deployment.render(lock)
+        for accepted in ("1", "true", "YES", " yes "):                              # 与核心的判断同一套写法
+            self.values["SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN"] = accepted
+            self.write_answers()
+            self.assertTrue(DEPLOY.Deployment(self.answers).accepts_unified_fault_domain(), accepted)
 
     def test_an_outbound_deployment_provisions_the_approval_connector_link_from_the_answers(self):
         """接了审批连接器的出站部署：三个 PEM 取自应答文件、放进秘密目录（核心本来就只读挂载它，不新增挂载），
@@ -334,10 +415,12 @@ class ProductionDeploymentTests(unittest.TestCase):
             deployment.render(lock)
         self.assertNotIn("SFSS_APPROVAL_RELAY_", (deployment.config / "core.env").read_text())
         self.assertFalse(any("dst=/approval-relay/" in str(item) for call in run.call_args_list for item in call.args[0]))   # 不挂 PEM
-        # 入站不允许接；三个 PEM 与地址必须一起给；应答里自带的路径不能覆盖部署包的决定
+        # 入站不允许接（没有外发申请就没有审批通知）；双向可以接。三个 PEM 与地址必须一起给；应答里自带的路径不能覆盖部署包的决定
         self.sso_answers(SFSS_DEPLOYMENT_MODE="inbound", **relay)
-        with self.assertRaisesRegex(ValueError, "outbound deployment setting"):
+        with self.assertRaisesRegex(ValueError, "outbound or bidirectional deployment"):
             DEPLOY.Deployment(self.answers).relay_enabled()
+        self.sso_answers(SFSS_DEPLOYMENT_MODE="bidirectional", SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN="yes", **relay)
+        self.assertTrue(DEPLOY.Deployment(self.answers).relay_enabled())
         self.values.pop("APPROVAL_RELAY_CLIENT_KEY")                                  # 夹具的应答值是累积的：这里去掉一个再写
         self.sso_answers(SFSS_DEPLOYMENT_MODE="outbound")
         with self.assertRaisesRegex(ValueError, "APPROVAL_RELAY_CLIENT_KEY and SFSS_APPROVAL_RELAY_URL together"):
@@ -894,11 +977,12 @@ class ProductionDeploymentTests(unittest.TestCase):
 
     def test_zone_portals_carry_the_approver_to_do_and_decisions(self):
         """平台内审批的审批人是域用户，在绿区、红区门户处理待办：带外发的区域网关模板（独立部署包的
-        *-outbound.conf 与合并部署的 red.conf / green.conf）都放行待办列表（只读）与审批决定（只写）。
+        *-outbound.conf、*-bidirectional.conf 与合并部署的 red.conf / green.conf）都放行待办列表（只读）与审批决定（只写）。
         谁能决定由核心判定（申请人、非当前级别审批人一律 403；旧的本地审批仍只接受管理面），
         网关这一层只限定方法与路径；管理接口不经区域门户，纯入站部署包的模板没有外发、不放行这两个路径。"""
         nginx = ROOT / "deploy" / "nginx"
-        for name in ("red-outbound.conf", "green-outbound.conf", "red.conf", "green.conf"):
+        for name in ("red-outbound.conf", "green-outbound.conf", "red-bidirectional.conf", "green-bidirectional.conf",
+                     "red.conf", "green.conf"):
             template = (nginx / name).read_text(encoding="utf-8")
             with self.subTest(gateway=name):
                 self.assertIn("location ~ ^/v1/approvals/pending$ { limit_except GET { deny all; }", template)
@@ -909,6 +993,36 @@ class ProductionDeploymentTests(unittest.TestCase):
             with self.subTest(gateway=name):
                 self.assertNotIn("/v1/approvals/", template)
                 self.assertNotIn("/decision$", template)
+
+    def test_bidirectional_gateway_templates_are_exactly_the_union_of_both_directions(self):
+        """双向模板是入站与出站两套模板的并集（比较 location 行，方向字样归一后）：任一方向以后新增、删除或改动
+        一条路由而没有同步双向模板，这里就失败。蓝区模板只差上游套接字（双向不带方向后缀）；代理片段只差蓝区主机名。"""
+        nginx = ROOT / "deploy" / "nginx"
+        short = {"inbound": "in", "outbound": "out", "bidirectional": "bi"}
+        def lines(name, mode):
+            content = (nginx / name).read_text(encoding="utf-8").replace(f"sfss-{short[mode]}-", "sfss-X-")
+            content = content.replace(f"blue-{short[mode]}-sfss.internal", "blue-X-sfss.internal")
+            # 三个门户共有的列表接口在各方向列出的资源不同：/v1/me 加上本方向读的那一种
+            return {re.sub(r"\^/v1/\(me\|[^)]+\)", "^/v1/(me|LIST)", line.strip())
+                    for line in content.splitlines() if line.strip().startswith("location ")}
+        for role in ("green", "red", "admin"):
+            inbound, outbound, both = (lines(f"{role}-{mode}.conf", mode) for mode in ("inbound", "outbound", "bidirectional"))
+            self.assertTrue(inbound and outbound, role)                                   # 两边都确实读到了路由
+            self.assertEqual(inbound | outbound, both, role)
+            self.assertEqual(lines(f"{role}-inbound.conf", "inbound") - lines(f"{role}-outbound.conf", "outbound"),
+                             both - lines(f"{role}-outbound.conf", "outbound"), role)       # 双向没有多出任何一方向没有的路由
+        def blue(mode):
+            content = (nginx / f"blue-core-{mode}.conf").read_text(encoding="utf-8")
+            content = content.replace(f"blue-{short[mode]}-sfss.internal", "blue-X").replace(f"sfss_{mode}_core", "sfss_X_core")
+            return {line.strip().replace(f"/run/sfss-{mode}/", "/run/sfss-X/").replace("/run/sfss/", "/run/sfss-X/")
+                    for line in content.splitlines() if line.strip()}
+        self.assertEqual(blue("inbound"), blue("bidirectional"))
+        self.assertEqual(blue("outbound"), blue("bidirectional"))
+        for role in ("green", "red", "admin"):
+            include = lambda mode: (nginx / f"sfss-{short[mode]}-{role}-proxy.inc").read_text(encoding="utf-8").replace(
+                f"blue-{short[mode]}-sfss.internal", "blue-X")
+            self.assertEqual(include("inbound"), include("bidirectional"), role)
+            self.assertEqual(set(include("outbound").splitlines()), set(include("bidirectional").splitlines()), role)
 
     def test_smtp_password_is_stored_by_a_one_off_container_and_left_out_of_the_seal(self):
         """审批邮件的 SMTP 口令只经标准输入进入一次性容器（服务账号、只读根文件系统、无网络、无额外能力），

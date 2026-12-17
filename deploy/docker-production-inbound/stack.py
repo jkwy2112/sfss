@@ -493,12 +493,30 @@ class Stack:
         record("set-cookie" not in root[1] and "set-cookie" not in admin[1], "landing entry sets no cookie")
         step("路由隔离（未登录探测）")
         record(self.get("green", "/v1/admin/audit")[0] == 404, "admin API is absent at the green edge")
-        # 上传只发生在上传区（入站是绿区、出站是红区），下载只发生在下载区（相反）：另一侧的边缘必须没有这个接口
-        inbound = self.deployment.direction == "inbound"
-        upload_zone, download_zone = ("green", "red") if inbound else ("red", "green")
-        record(self.get(download_zone, "/v1/uploads")[0] in (404, 405), f"upload API is absent at the {download_zone} edge")
-        record(self.get(upload_zone, "/v1/objects/00000000-0000-0000-0000-000000000000/download")[0] == 404,
-               f"download API is absent at the {upload_zone} edge")
+        direction = self.deployment.direction
+        if direction == "bidirectional":
+            # 双向：两个数据区边缘都有上传接口（绿区提交传入、红区提交外发），审批人的路径在两个网关都被转发——
+            # 谁能处理由核心判定（红区登录后是 403）。各方向只在落地的那一侧下载：绿区没有传入下载，红区没有外发下载。
+            record(self.get("red", "/v1/admin/audit")[0] == 404, "admin API is absent at the red edge")
+            # 探测用方法门允许 GET 的路径：网关对未登录请求放行到核心，核心答 401；网关没有这个 location 时是 404。
+            for zone, what in (("green", "inbound uploads"), ("red", "outbound submissions")):
+                record(self.get(zone, "/v1/uploads/00000000-0000-0000-0000-000000000000")[0] == 401,
+                       f"upload session API is routed at the {zone} edge ({what}; sign-in required)")
+            record(self.get("green", "/v1/objects/00000000-0000-0000-0000-000000000000/download")[0] == 404,
+                   "inbound download API is absent at the green edge")
+            record(self.get("red", "/v1/outbound/00000000-0000-0000-0000-000000000000/download")[0] == 404,
+                   "outbound download API is absent at the red edge")
+            record(self.get("red", "/v1/objects/00000000-0000-0000-0000-000000000000/download")[0] == 401 and
+                   self.get("green", "/v1/outbound/00000000-0000-0000-0000-000000000000/download")[0] == 401,
+                   "each direction downloads where its files land (red: inbound, green: outbound; sign-in required)")
+            record(self.get("green", "/v1/approvals/pending")[0] == 401 and self.get("red", "/v1/approvals/pending")[0] == 401,
+                   "approver to-do list is routed at both data edges (who may handle approvals is the core's rule)")
+        else:
+            # 单向：上传只发生在上传区（入站是绿区、出站是红区），下载只发生在下载区（相反）：另一侧的边缘必须没有这个接口
+            upload_zone, download_zone = ("green", "red") if direction == "inbound" else ("red", "green")
+            record(self.get(download_zone, "/v1/uploads")[0] in (404, 405), f"upload API is absent at the {download_zone} edge")
+            record(self.get(upload_zone, "/v1/objects/00000000-0000-0000-0000-000000000000/download")[0] == 404,
+                   f"download API is absent at the {upload_zone} edge")
         step("结果")
         require(all(results), f"verify failed: {results.count(False)} of {len(results)} checks did not pass")
         log(f"verify passed: {len(results)} checks")
@@ -829,7 +847,7 @@ COMMANDS = {
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="SFSS V1 production deployment (inbound or outbound)",
+    parser = argparse.ArgumentParser(description="SFSS V1 production deployment (inbound, outbound or bidirectional)",
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--env", required=True, help="literal answers file (see answers.production.env.example)")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")

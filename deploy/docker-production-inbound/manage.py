@@ -244,7 +244,7 @@ def outside(path, root):
     return path != root and root not in path.parents
 
 
-DIRECTIONS = {"inbound": "in", "outbound": "out"}
+DIRECTIONS = {"inbound": "in", "outbound": "out", "bidirectional": "bi"}
 
 
 def direction_profile(mode):
@@ -253,13 +253,18 @@ def direction_profile(mode):
     同一个部署包按方向渲染：容器内的数据、套接字与秘密目录，蓝区内部主机名，网关模板与代理片段的
     前缀，默认的项目名、镜像前缀与备份目录。核心在生产模式下要求套接字目录是 /run/sfss-<方向>，
     所以这些不能沿用另一个方向的名字。
+
+    bidirectional 是单核心同时承载两个方向（2026-12-17 起，方案见 docs/BIDIRECTIONAL_DEPLOYMENT_PLAN.md）：
+    核心要求它的套接字直接位于 /run/sfss，数据与秘密目录同样不带方向后缀（路线图
+    docs/SINGLE_CORE_ZONE_GATEWAY_REFACTOR_EVALUATION.md 的 P2）；其余命名沿用同一个规律，简写是 bi。
     """
     mode = str(mode or "inbound").strip().lower()
     if mode not in DIRECTIONS:
-        raise ValueError("SFSS_DEPLOYMENT_MODE must be inbound or outbound")
+        raise ValueError("SFSS_DEPLOYMENT_MODE must be inbound, outbound or bidirectional")
     short = DIRECTIONS[mode]
+    suffix = "" if mode == "bidirectional" else f"-{mode}"
     return {"mode": mode, "short": short,
-            "data_dir": f"/srv/sfss-{mode}", "run_dir": f"/run/sfss-{mode}", "secrets_dir": f"/run/credentials/sfss-{mode}",
+            "data_dir": f"/srv/sfss{suffix}", "run_dir": f"/run/sfss{suffix}", "secrets_dir": f"/run/credentials/sfss{suffix}",
             "blue_common_name": f"blue-{short}-sfss.internal", "proxy_prefix": f"sfss-{short}",
             "blue_template": f"blue-core-{mode}.conf", "template_suffix": f"-{mode}.conf",
             "portal_suffix": f"-{short}.sfss.example.internal", "env_example": f"sfss-{mode}.env.example",
@@ -344,17 +349,23 @@ class Deployment:
         return bool(self.values.get("LANDING_DOMAIN", "").strip())
 
     def relay_enabled(self):
-        """是否接了审批连接器：三个 PEM 的主机路径与连接器地址要么都给，要么都不给；只给出站部署。"""
+        """是否接了审批连接器：三个 PEM 的主机路径与连接器地址要么都给，要么都不给。只给承载外发方向的部署——
+        没有外发申请就没有审批通知；出站和双向可以接，入站不行。"""
         given = [key for key in RELAY_FILES if self.values.get(key, "").strip()]
         url = self.values.get("SFSS_APPROVAL_RELAY_URL", "").strip()
         if not given and not url:
             return False
-        if self.direction != "outbound":
-            raise ValueError("the approval connector is an outbound deployment setting (SFSS_DEPLOYMENT_MODE=outbound)")
+        if self.direction not in ("outbound", "bidirectional"):
+            raise ValueError("the approval connector carries approval notices of outbound transfers: it is set on an "
+                             "outbound or bidirectional deployment (SFSS_DEPLOYMENT_MODE)")
         if len(given) != len(RELAY_FILES) or not url:
             raise ValueError("the approval connector needs APPROVAL_RELAY_CA_FILE, APPROVAL_RELAY_CLIENT_CERT, "
                              "APPROVAL_RELAY_CLIENT_KEY and SFSS_APPROVAL_RELAY_URL together")
         return True
+
+    def accepts_unified_fault_domain(self):
+        """应答文件是否显式接受了统一故障域（与核心的判断一致：1 / true / yes）。只有双向部署需要。"""
+        return self.values.get("SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN", "").strip().lower() in {"1", "true", "yes"}
 
     def relay_settings(self):
         """核心容器里连接器链路的设置。PEM 在秘密目录里（核心本来就只读挂载它，不新增挂载），两把 HMAC 密钥由
@@ -922,6 +933,11 @@ for name in ('server.pem','server-key.pem'):
             # LDAP 认证已移除：生产登录统一经 Keycloak SSO
             raise ValueError("SFSS_AUTH_BACKEND must be oidc (Keycloak SSO); LDAP authentication was removed")
         relay = self.relay_enabled()
+        if self.direction == "bidirectional" and not self.accepts_unified_fault_domain():
+            # 两个方向共用一个核心、扫描器、队列和数据库：放弃双系统的故障域隔离必须是一个显式的决定，
+            # 写在经过审阅的应答文件里（随配置封存）。核心启动时还会再查一遍；这里让它在渲染时就报清楚。
+            raise ValueError("a bidirectional deployment merges both transfer directions into one fault domain; the answers "
+                             "file must accept that explicitly (SFSS_ACCEPT_UNIFIED_FAULT_DOMAIN=yes)")
         fixed = {"SFSS_ENVIRONMENT":"production", "SFSS_DEPLOYMENT_MODE":self.direction,
                  "SFSS_AUTH_BACKEND":backend,
                  "SFSS_DEV_TOKENS_ENABLED":"false", "SFSS_LOCAL_CREDENTIALS":"", "SFSS_ALLOW_LOCAL_APPROVAL":"false",
@@ -1953,12 +1969,14 @@ print(json.dumps(result,sort_keys=True))
             try:
                 verification = json.loads(self.compose(
                     "run", "--rm", "--no-deps", "--volume", f"{destination}:/restore:ro", "--entrypoint", "sfss-admin",
-                    "core", "verify", "--data-dir", "/restore/sfss-" + self.direction, capture=True))
+                    "core", "verify", "--data-dir", "/restore/" + Path(self.data_dir).name, capture=True))
             finally:
                 self.compose("stop", "minio")
         else:
             verification = json.loads(run([*args, "verify", "--data-dir", self.data_dir], capture=True))
-        return {**result, "output":str(destination / ("sfss-" + self.direction)), "verification":verification,
+        # 恢复的目标是容器里的数据目录（/srv/sfss-<方向>，双向是不带后缀的 /srv/sfss）；destination 挂在容器的 /srv，
+        # 所以数据树在主机上是 destination 下以数据目录的名字命名的目录，校验时把同一个目录挂在 /restore 下再读一遍。
+        return {**result, "output":str(destination / Path(self.data_dir).name), "verification":verification,
                 "source_data_preserved":True, "source_archive_sha256":sha(source)}
 
     def operate(self, command, output=None, offline_images=False, compose_override=None):
