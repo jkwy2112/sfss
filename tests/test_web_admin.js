@@ -930,6 +930,96 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   console.log('Access policy card: row titles come from labels.access_policy and an empty portal list reads as unrestricted OK');
 })();
 
+// ---- 存储空间（存储管理页）：占用比例、明细、提醒横幅与提醒阈值 ----
+// 占用比例按“总容量 − 安全余量”算，数字全部来自 /v1/admin/storage-config 的 space；提醒阈值经 PUT /v1/admin/storage-alert
+// 保存并立即生效。横幅的数据来自 /v1/me（只有平台管理员拿到）和仪表盘的总览，退出登录时收起。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const start = html.indexOf('<section id="page-storage-mgmt"');
+  const section = html.slice(start, html.indexOf('</section>', start));
+  for (const id of ['storage-space-card', 'storage-usage-fill', 'storage-space-percent', 'storage-total', 'storage-consumed',
+                    'storage-free', 'storage-available', 'storage-space-detail', 'storage-alert-form', 'storage-alert-percent', 'storage-alert-status'])
+    assert.ok(section.includes(`id="${id}"`), id);
+  assert.ok(section.indexOf('id="storage-space-card"') < section.indexOf('id="storage-bucket-rows"'), 'the space card comes before the bucket table');
+  assert.match(section, /role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="storage-space-percent"/,
+    'the bar tells assistive technology its value');
+  assert.match(section, /<input id="storage-alert-percent" type="number" min="1" max="99" step="1" required>/);
+  assert.match(section, /<button class="secondary" type="submit">保存提醒阈值<\/button>/, 'one primary button per area: the page already has 保存存储配置');
+  const bannerAt = html.indexOf('<div id="storage-alert-banner"');
+  const banner = html.slice(bannerAt, html.indexOf('</div>', bannerAt) + 6);
+  assert.match(banner, /class="storage-alert-banner" role="alert" hidden/, 'hidden until the data says otherwise; announces itself as an alert');
+  assert.ok(bannerAt < html.indexOf('class="page-head"'), 'the banner sits above the page head, outside every .page section');
+  assert.match(banner, /<button id="storage-alert-open" class="secondary" type="button">查看存储管理<\/button>/);
+  assert.doesNotMatch(section + banner, /\sstyle="/, 'no inline style attribute: the CSP forbids it (the bar is filled through the element’s style property)');
+  assert.match(code, /applyStorageAlert\(me\.storage_alert\)/);                       // /v1/me
+  assert.match(code, /applyStorageAlert\(data\.storage\);/);                          // 仪表盘的总览
+  assert.match(code, /const data=await api\("\/v1\/admin\/storage-config"\);\s*renderStorageSpace\(data\.space\);/,
+    'the storage page renders the space data it loads');
+  assert.match(code.slice(code.indexOf('function logout(){'), code.indexOf('\n', code.indexOf('function logout(){'))), /banner\.hidden=true/,
+    'the banner goes away when the administrator signs out');
+
+  // ---- 行为：假 DOM 里执行真实的渲染函数与表单处理器 ----
+  const makeNode = () => { const node = {hidden: false, value: '', textContent: '', className: '', style: {}, attributes: {}, listeners: {},
+    classList: {toggle(name, on) { const names = new Set(node.className.split(' ').filter(Boolean)); on ? names.add(name) : names.delete(name); node.className = [...names].join(' '); }},
+    setAttribute(name, value) { node.attributes[name] = value; },
+    addEventListener(type, listener) { node.listeners[type] = listener; }};
+    return node; };
+  const els = new Map(); const get = id => { if (!els.has(id)) els.set(id, makeNode()); return els.get(id); };
+  const calls = [], shown = []; let reply;
+  const plain = value => JSON.parse(JSON.stringify(value));   // vm 是另一个 realm，先归一化再比较
+  const ctx = {$: get, state: {}, showPage: page => shown.push(page),
+    api: async (path, options = {}) => { calls.push({path, method: options.method || 'GET', json: options.json});
+      if (reply instanceof Error) throw reply; return reply; }};
+  const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
+  vm.createContext(ctx);
+  vm.runInContext(line('function applyStorageAlert(') + '\n' + line('function formatCapacity(') + '\n' +
+    code.slice(code.indexOf('/* ---- 存储空间（存储管理页）'), code.indexOf('// Refresh the visible page while visible')), ctx);
+
+  const GiB = 1024 ** 3;
+  const space = (used, threshold, alert) => ({total_bytes: 200 * GiB, used_bytes: used * GiB, free_bytes: (200 - used) * GiB,
+    reserve_bytes: 100 * GiB, available_bytes: Math.max(0, 100 - used) * GiB, capacity_bytes: 100 * GiB,
+    consumed_bytes: used * GiB, used_percent: used, alert_percent: threshold, alert});
+  const texts = () => ['#storage-total', '#storage-consumed', '#storage-free', '#storage-available'].map(id => get(id).textContent);
+  get('#storage-usage-fill').className = 'storage-usage-fill';                     // 页面里这个元素自带的类
+  ctx.renderStorageSpace(space(100, 80, true));
+  const fill = get('#storage-usage-fill');
+  assert.deepEqual([fill.style.width, fill.attributes['aria-valuenow'], fill.className.split(' ').sort()], ['100%', '100', ['is-alert', 'storage-usage-fill']]);
+  assert.deepEqual([get('#storage-space-percent').textContent, get('#storage-space-percent').className], ['100%', 'is-alert'], 'text and colour both mark the alert');
+  assert.deepEqual(texts(), ['200.0 GB', '100.0 GB', '100.0 GB', '0 B']);
+  assert.equal(get('#storage-space-detail').textContent, '安全余量 100.0 GB 不用来放文件（空余低于它时上传被拒）；文件可用空间 100.0 GB，已占用 100%，已达到提醒阈值');
+  assert.equal(get('#storage-alert-percent').value, 80);
+  assert.deepEqual([get('#storage-alert-banner').hidden, get('#storage-alert-text').textContent, ctx.state.storageAlert.used_percent],
+    [false, '文件所在磁盘已占用 100%（提醒阈值 80%），到 100% 时上传会被拒绝。', 100]);
+  ctx.renderStorageSpace(space(42, 80, false));                                       // 低于阈值：不再标红，横幅收起
+  assert.deepEqual([fill.style.width, fill.className, get('#storage-space-percent').className, get('#storage-alert-banner').hidden], ['42%', 'storage-usage-fill', '', true]);
+  assert.deepEqual(texts(), ['200.0 GB', '42.0 GB', '158.0 GB', '58.0 GB']);
+  assert.equal(get('#storage-space-detail').textContent, '安全余量 100.0 GB 不用来放文件（空余低于它时上传被拒）；文件可用空间 100.0 GB，已占用 42%，提醒阈值 80%');
+  ctx.renderStorageSpace(undefined);                                                  // 接口没给：保持上一次的内容，不报错
+  assert.equal(get('#storage-space-percent').textContent, '42%');
+
+  ctx.applyStorageAlert(null);                                                        // /v1/me：普通用户拿不到这一项
+  assert.deepEqual([get('#storage-alert-banner').hidden, ctx.state.storageAlert], [true, null]);
+  ctx.applyStorageAlert({alert: true, used_percent: 91, alert_percent: 85});
+  assert.equal(get('#storage-alert-text').textContent, '文件所在磁盘已占用 91%（提醒阈值 85%），到 100% 时上传会被拒绝。');
+  get('#storage-alert-open').listeners.click();
+  assert.deepEqual(shown, ['storage-mgmt']);
+
+  // ---- 提醒阈值：保存走 PUT，拿回的空间数据重新渲染；被拒绝的原因留在按钮旁 ----
+  reply = {percent: 85, space: space(91, 85, true)};
+  get('#storage-alert-percent').value = '85';
+  await get('#storage-alert-form').listeners.submit({preventDefault() {}});
+  assert.deepEqual(plain(calls.pop()), {path: '/v1/admin/storage-alert', method: 'PUT', json: {percent: 85}});
+  assert.deepEqual([get('#storage-alert-status').textContent, get('#storage-alert-status').className, get('#storage-alert-percent').value,
+                    get('#storage-alert-banner').hidden], ['提醒阈值已保存为 85%，立即生效。', '', 85, false]);
+  reply = new Error('storage alert threshold must be between 1 and 99');
+  get('#storage-alert-percent').value = '';                                           // 空着提交：交给后端拒绝，页面把原因说出来
+  await get('#storage-alert-form').listeners.submit({preventDefault() {}});
+  assert.deepEqual([plain(calls.pop().json), get('#storage-alert-status').textContent, get('#storage-alert-status').className],
+    [{percent: 0}, 'storage alert threshold must be between 1 and 99', 'is-error']);
+  assert.deepEqual([get('#storage-space-percent').textContent, get('#storage-alert-banner').hidden], ['91%', false], 'a refused save leaves the page as it was');
+  console.log('Storage space: usage against the capacity left after the reserve, alert banner and threshold saving come from backend APIs OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----
 
 // 2026-11 的导航改版删掉了三块表单/容器而脚本还在（上传来源白名单、外发通道规则、生效策略表），

@@ -364,11 +364,18 @@ def make_handler(service: SFSSService, authenticator):
             lines.append("# TYPE sfss_scan_jobs gauge")
             for state in ("queued", "running", "completed", "failed"):
                 lines.append(f'sfss_scan_jobs{{state="{state}"}} {int(queue.get(state, 0))}')
-            storage = service.storage_status()
+            storage = service.storage_space()
             lines += ["# TYPE sfss_storage_bytes gauge",
+                      f'sfss_storage_bytes{{kind="total"}} {storage["total_bytes"]}',
                       f'sfss_storage_bytes{{kind="free"}} {storage["free_bytes"]}',
                       f'sfss_storage_bytes{{kind="reserve"}} {storage["reserve_bytes"]}',
-                      f'sfss_storage_bytes{{kind="available_after_reserve"}} {storage["available_bytes"]}']
+                      f'sfss_storage_bytes{{kind="available_after_reserve"}} {storage["available_bytes"]}',
+                      f'sfss_storage_bytes{{kind="capacity"}} {storage["capacity_bytes"]}',
+                      f'sfss_storage_bytes{{kind="consumed"}} {storage["consumed_bytes"]}',
+                      "# TYPE sfss_storage_used_percent gauge",
+                      f'sfss_storage_used_percent {storage["used_percent"]}',
+                      "# TYPE sfss_storage_alert gauge",
+                      f'sfss_storage_alert {int(storage["alert"])}']
             active_uploads = service.store.one(
                 "SELECT COUNT(*) AS value FROM upload_sessions WHERE state IN ('uploading','completing')")["value"]
             lines += ["# TYPE sfss_active_upload_sessions gauge", f"sfss_active_upload_sessions {active_uploads}"]
@@ -914,6 +921,25 @@ def make_handler(service: SFSSService, authenticator):
             return (self._is_emergency_administrator(username)
                     or username in getattr(authenticator, "bootstrap_admins", set()))
 
+        def _handle_storage_alert(self, service, actor):
+            """保存存储空间的占用提醒阈值（PUT /v1/admin/storage-alert，仅平台管理员）。
+
+            阈值不计入配置指纹：保存即生效，后台维护任务下一轮就按新阈值判断，不用停机重新封存。
+            """
+            if not service.store.is_global_admin(actor):
+                raise ServiceError(403, "platform administrator required")
+            data = self.read_json()
+            try:
+                percent = int(str(data.get("percent", "")).strip())
+            except (AttributeError, TypeError, ValueError):
+                raise ServiceError(400, "storage alert threshold must be a whole number of percent") from None
+            if not 1 <= percent <= 99:
+                raise ServiceError(400, "storage alert threshold must be between 1 and 99")
+            before = service.storage_alert_percent()
+            service.store.set_config("storage_alert_percent", str(percent), actor)
+            self.audit(actor, "admin.storage_alert.update", "success", details={"before": before, "after": percent})
+            return self.respond(200, {"percent": percent, "space": service.storage_space()})
+
         def _handle_user_delete(self, username):
             import json as _json
             actor = self.identity()
@@ -1131,8 +1157,9 @@ def make_handler(service: SFSSService, authenticator):
             if method == "GET" and path == ["v1", "me"]:
                 user_role = self._get_user_role(actor)
                 _role = get_role(service.store, user_role) or {}
+                platform_admin = _role_is_admin(service.store, user_role) or service.store.is_global_admin(actor)
                 return self.respond(200, {"username": actor,
-                                          "global_admin": _role_is_admin(service.store, user_role) or service.store.is_global_admin(actor),
+                                          "global_admin": platform_admin,
                                           "approver": _role_can_approve(service.store, user_role) or service.store.is_approver(actor),
                                           "role": user_role,
                                           "role_permissions": {
@@ -1148,6 +1175,8 @@ def make_handler(service: SFSSService, authenticator):
                                           approval_workflow.portal_allowed(service.store, self.zone(), service.settings.zone_registry),
                                           # 病毒扫描是否在扫描链里：关闭时页面顶部显示醒目提示（下载方需要知道）。
                                           "virus_scanning": service.virus_scanning_state(),
+                                          # 存储空间占用达到提醒阈值时，管理台顶部显示提醒横幅：只有平台管理员拿到这一项。
+                                          "storage_alert": service.storage_space() if platform_admin else None,
                                           # 区域目录、显示文字与门户标题都由后端下发：前端不再自带这些数据。
                                           "zones": service.effective_zones(),
                                           "labels": labels.vocabulary(),
@@ -1277,6 +1306,8 @@ def make_handler(service: SFSSService, authenticator):
                         "s3_secret_file": settings.s3_secret_file or "",
                         "archive_enabled": settings.s3_archive_enabled,
                         "inventory": inventory,
+                        # 磁盘空间、占用比例与提醒阈值：存储管理页的“存储空间”卡片。
+                        "space": service.storage_space(),
                     })
                 if method == "PUT" and len(path) == 3:
                     data = self.read_json()
@@ -1305,6 +1336,9 @@ def make_handler(service: SFSSService, authenticator):
                     return self.respond(200, {"restart_required": restart_required,
                                               "backend": backend, "prefix": prefix})
 
+            if path == ["v1", "admin", "storage-alert"] and method == "PUT":
+                return self._handle_storage_alert(service, actor)
+
             if method == "GET" and path == ["v1", "admin", "overview"]:
                 if not service.store.is_global_admin(actor):
                     raise ServiceError(403, "platform administrator required")
@@ -1317,7 +1351,7 @@ def make_handler(service: SFSSService, authenticator):
                     "active_uploads": service.store.one("SELECT COUNT(*) AS value FROM upload_sessions WHERE state IN ('uploading','completing')")["value"],
                     "staged_bytes": service.store.one("SELECT COALESCE(SUM(size),0) AS value FROM upload_parts p JOIN upload_sessions s ON s.id=p.upload_id WHERE s.state IN ('uploading','completing')")["value"],
                 }
-                storage = service.storage_status()
+                storage = service.storage_space()
                 states = {row["state"]: row["count"] for row in service.store.all(
                     "SELECT state,COUNT(*) AS count FROM objects GROUP BY state"
                 )} if inbound_enabled else {}

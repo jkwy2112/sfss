@@ -52,8 +52,11 @@ def _tls_context():
     return _CONTEXT
 
 
-def send(settings: Dict, secret: str, sender: str, recipient: str, subject: str, body: str) -> None:
-    """发送一封纯文本邮件。传输必须加密：starttls（587 等端口）或 ssl（465 等端口）。"""
+def send(settings: Dict, secret: str, sender: str, recipient: str, subject: str, body: str, kind: str = "approval") -> None:
+    """发送一封纯文本邮件。传输必须加密：starttls（587 等端口）或 ssl（465 等端口）。
+
+    kind 是邮件类别，写进 X-SFSS-Notify 头：审批通知是 approval，存储空间提醒是 storage。
+    """
     # local_hostname 显式给出：标准库默认会先反查本机域名，在没有反向解析的网络里每次都要等到超时。
     if settings["security"] == "ssl":
         client = smtplib.SMTP_SSL(settings["host"], int(settings["port"]), local_hostname="localhost",
@@ -73,7 +76,7 @@ def send(settings: Dict, secret: str, sender: str, recipient: str, subject: str,
         message["From"] = sender
         message["To"] = recipient
         message["Date"] = formatdate(localtime=False)
-        message["X-SFSS-Notify"] = "approval"
+        message["X-SFSS-Notify"] = kind
         message.set_content(body, subtype="plain", charset="utf-8")
         client.send_message(message)
     finally:
@@ -81,6 +84,15 @@ def send(settings: Dict, secret: str, sender: str, recipient: str, subject: str,
             client.quit()
         except Exception:
             pass
+
+
+def format_bytes(count: int) -> str:
+    """容量的人话写法（B、KB、MB、GB、TB，按 1024 进位）：存储空间提醒的邮件里用。"""
+    value = float(max(0, int(count)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":          # 到 TB 为止：更大的数也用 TB 显示
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
 
 
 def compose(settings: Dict, kind: str, transfer: Dict, detail: Dict) -> tuple:

@@ -193,6 +193,112 @@ class SFSSService:
         return {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free,
                 "reserve_bytes": reserve, "available_bytes": max(0, usage.free - reserve)}
 
+    STORAGE_ALERT_DEFAULT_PERCENT = 80
+    STORAGE_ALERT_REPEAT_SECONDS = 24 * 3600
+    STORAGE_ALERT_ACTIONS = ("storage.alert_raised", "storage.alert_reminded", "storage.alert_cleared")
+
+    def storage_alert_percent(self) -> int:
+        """占用提醒阈值（百分比，1 到 99）：平台管理员在「存储管理」里设置，保存即生效（不计入配置指纹）。"""
+        try:
+            value = int(self.store.get_config("storage_alert_percent", str(self.STORAGE_ALERT_DEFAULT_PERCENT)))
+        except (TypeError, ValueError):
+            value = self.STORAGE_ALERT_DEFAULT_PERCENT
+        return value if 1 <= value <= 99 else self.STORAGE_ALERT_DEFAULT_PERCENT
+
+    def storage_space(self) -> Dict:
+        """磁盘空间与占用比例（存储管理页、/v1/me 的提醒横幅和指标接口用）。
+
+        比例按“总容量 − 安全余量”算：到 100% 时空余正好等于安全余量，上传开始被拒。按整块盘算的话，安全余量大时
+        占满整块盘的一半多上传就已经被拒，提醒阈值永远到不了。已占用 = 总容量 − 空余，包括文件、数据库、日志，
+        以及文件系统自己保留、服务账号用不了的那部分。
+        """
+        status = self.storage_status()
+        capacity = max(0, status["total_bytes"] - status["reserve_bytes"])
+        consumed = max(0, status["total_bytes"] - status["free_bytes"])
+        percent = min(100, 100 * consumed // capacity) if capacity else 100
+        threshold = self.storage_alert_percent()
+        return {**status, "capacity_bytes": capacity, "consumed_bytes": consumed,
+                "used_percent": int(percent), "alert_percent": threshold, "alert": percent >= threshold}
+
+    def storage_alert_check(self, now: int) -> Dict[str, int]:
+        """存储空间提醒，后台维护任务每轮调用一次。
+
+        占用达到阈值：记审计，并给带邮箱地址的平台管理员发邮件；一直高于阈值时每天再提醒一次；回落到阈值以下时记一条
+        解除。当前处在哪种状态直接从审计日志里最近的一条提醒事件读出来，不另存。邮件发不发得出去不影响这里的状态：
+        原因留在审计详情里。
+        """
+        space = self.storage_space()
+        percent, threshold = space["used_percent"], space["alert_percent"]
+        # 上一条提醒事件说明现在处在哪种状态；再次提醒的间隔按事件详情里的检查时刻算（只用传入的时间，不读时钟）。
+        last = self.store.one("SELECT action, details FROM audit_events WHERE action IN (?,?,?) ORDER BY id DESC LIMIT 1",
+                              self.STORAGE_ALERT_ACTIONS)
+        if space["alert"]:
+            if not last or last["action"] == "storage.alert_cleared":
+                action = "storage.alert_raised"
+            elif now - int(json.loads(last["details"]).get("checked_at", now)) >= self.STORAGE_ALERT_REPEAT_SECONDS:
+                action = "storage.alert_reminded"
+            else:
+                return {}
+        elif last and last["action"] != "storage.alert_cleared":
+            self.store.audit(request_id=f"storage-alert-cleared-{now}", actor="system", action="storage.alert_cleared",
+                             object_id=None, outcome="success", source_zone="maintenance", remote_addr="local",
+                             details={"used_percent": percent, "alert_percent": threshold, "checked_at": now})
+            return {"storage_alert_cleared": 1}
+        else:
+            return {}
+        mail = self._storage_alert_mail(space)
+        self.store.audit(request_id=f"storage-alert-{action.rsplit('.', 1)[-1]}-{now}", actor="system", action=action,
+                         object_id=None, outcome="success", source_zone="maintenance", remote_addr="local",
+                         details={"used_percent": percent, "alert_percent": threshold, "checked_at": now,
+                                  "total_bytes": space["total_bytes"], "consumed_bytes": space["consumed_bytes"],
+                                  "free_bytes": space["free_bytes"], "reserve_bytes": space["reserve_bytes"],
+                                  "available_bytes": space["available_bytes"], "mail": mail})
+        return {"storage_alert_raised": int(action == "storage.alert_raised"),
+                "storage_alert_reminded": int(action == "storage.alert_reminded"),
+                "storage_alert_mail_sent": len(mail.get("sent") or []),
+                "storage_alert_mail_failed": len(mail.get("failed") or [])}
+
+    def _storage_alert_mail(self, space: Dict) -> Dict:
+        """给带邮箱地址的平台管理员发存储空间提醒。
+
+        邮件服务器沿用「审批流程」页的设置：那里没有启用邮件通知时不发，如实记下原因（提醒横幅和审计记录不受影响）。
+        发不出去不抛出：失败原因写进返回值，由调用方记入审计详情。
+        """
+        from . import approval_workflow, notify_email
+        try:
+            email = approval_workflow.definition(self.store, self.settings.zone_registry)["email"]
+            if not email["notify"] or not email["host"]:
+                return {"skipped": "邮件通知未启用"}
+            recipients = [row["email"] for row in self.store.all(
+                "SELECT email FROM users WHERE global_admin=1 AND enabled=1 AND principal_type='human' AND email!='' "
+                "ORDER BY username")]
+            if not recipients:
+                return {"skipped": "没有带邮箱地址的平台管理员"}
+            secret = notify_email._password(self.settings.smtp_password_file)
+            percent, threshold = space["used_percent"], space["alert_percent"]
+            subject = f"【SFSS】存储空间提醒：已占用 {percent}%（提醒阈值 {threshold}%）"
+            body = "\n".join([
+                "存放文件的磁盘空间已达到提醒阈值。",
+                "",
+                f"占用比例：{percent}%（提醒阈值 {threshold}%）。这个比例按“总容量 − 安全余量”计算，到 100% 时上传会被拒绝。",
+                f"总容量 {notify_email.format_bytes(space['total_bytes'])}，已占用 {notify_email.format_bytes(space['consumed_bytes'])}，"
+                f"空余 {notify_email.format_bytes(space['free_bytes'])}，其中安全余量 {notify_email.format_bytes(space['reserve_bytes'])}，"
+                f"还能放 {notify_email.format_bytes(space['available_bytes'])}。",
+                "",
+                "请及时处理：清理不再需要的文件，或扩大存储空间。明细见管理台「存储管理」。",
+                "",
+                notify_email.FOOTER])
+            sent, failed = [], []
+            for recipient in recipients:
+                try:
+                    notify_email.send(email, secret, email["sender"], recipient, subject, body, kind="storage")
+                    sent.append(recipient)
+                except Exception as exc:
+                    failed.append(f"{recipient}: {type(exc).__name__}: {exc}"[:200])
+            return {"sent": sent, "failed": failed}
+        except Exception as exc:  # 口令文件、邮件设置自身的问题
+            return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+
     def custom_content_types(self):
         """当前生效的自定义内容类型清单（admin API 管理，DB 持久化，带缓存）。"""
         if self._custom_type_entries is None:
@@ -1947,6 +2053,8 @@ class SFSSService:
                  "service_tokens_expired": 0, "approved_release_retried": 0,
                  "approved_release_errors": 0, "integration_nonces_purged": 0,
                  "scan_jobs_purged": 0}
+        # 存储空间提醒与两个方向是否启用无关，放在最前面：后面的任何一步出错都不会漏掉它。
+        stats.update(self.storage_alert_check(now))
         stats["auth_sessions_purged"] = self.store.execute_audited_counted(
             "DELETE FROM auth_sessions WHERE revoked=1 OR expires_at<=?", (now,),
             audit_factory=lambda count: {

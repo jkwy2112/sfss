@@ -49,10 +49,13 @@ function applyVirusScanning(me){
   // 页面上不显示“病毒扫描已关闭”的提示（2026-12-10 明确决定去掉，不要加回）；管理台「扫描器」页据此说明病毒库更新不可用。
   state.virusScanning=!(me.virus_scanning&&me.virus_scanning.enabled===false);
 }
+// 存储空间提醒横幅：/v1/me 的 storage_alert（只有平台管理员拿到；占用达到提醒阈值时 alert 为 true）。
+function applyStorageAlert(alert){ const banner=$("#storage-alert-banner"), text=$("#storage-alert-text"); if(!banner) return; const on=Boolean(alert&&alert.alert===true&&typeof alert.used_percent==="number"); banner.hidden=!on; if(text) text.textContent=on?`文件所在磁盘已占用 ${alert.used_percent}%（提醒阈值 ${alert.alert_percent}%），到 100% 时上传会被拒绝。`:""; state.storageAlert=on?alert:null; }
 function applyServerDirectory(me){
   applyLabels(me.labels); applyServerZones(me.zones);
   state.portalTitles=me.portal_titles||{}; applyPortalLayout();
   applyVirusScanning(me);
+  applyStorageAlert(me.storage_alert);
 }
 function zoneName(id){ return zoneNames[id] || id; }
 const currentZone = portal === "combined" ? "development" : portal;
@@ -78,7 +81,7 @@ const PAGES = {
   "user-mgmt":          { eyebrow:"SYSTEM",     title:"用户管理",         subtitle:"用户增删改查，角色分配" },
   "role-mgmt":          { eyebrow:"SYSTEM",     title:"角色管理",         subtitle:"内置角色 + 自定义角色增删改查" },
   "system-tokens":      { eyebrow:"SYSTEM",     title:"服务令牌",         subtitle:"Agent 自动化传输令牌" },
-  "storage-mgmt":       { eyebrow:"SYSTEM",     title:"存储管理",         subtitle:"S3 载荷存储配置" },
+  "storage-mgmt":       { eyebrow:"SYSTEM",     title:"存储管理",         subtitle:"存储空间占用、提醒阈值与后端配置" },
   "approval-flow":      { eyebrow:"SYSTEM",     title:"审批流程",         subtitle:"外发的逐级审批：级别、审批人、提醒与邮件通知" },
 };
 const ADMIN_PAGES = new Set(["zone-mgmt","policy-mgmt","wecom-mgmt","governance-objects","governance-sessions","governance-audit","governance-scanners","system-config","user-mgmt","role-mgmt","system-tokens","storage-mgmt"]);
@@ -210,7 +213,7 @@ document.addEventListener("DOMContentLoaded",async()=>{
 });
 $("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
-function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); showLogin(); }
+function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; state.storageAlert=null; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); const banner=$("#storage-alert-banner");if(banner)banner.hidden=true; showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
   // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。
@@ -590,6 +593,7 @@ function renderPendingApprovals(list){
 
 async function loadAdmin(){
   try{const [data,config,serviceTokens,humanSessions,rolesData]=await Promise.all([api("/v1/admin/overview"),api("/v1/admin/config"),api("/v1/admin/service-tokens"),api("/v1/admin/sessions"),api("/v1/admin/roles").catch(()=>({roles:[]}))]);
+  applyStorageAlert(data.storage);
     rolesCache=rolesData.roles||[];syncRoleOptions();
     const roleMap=Object.fromEntries(rolesCache.map(r=>[r.id,r.label]));
     const rolePages=Object.fromEntries(rolesCache.map(r=>[r.id,r.admin_pages||[]]));$("#metric-users").textContent=data.counts.users;$("#metric-objects").textContent=data.counts.objects;$("#metric-bytes").textContent=formatSize(data.counts.bytes);$("#metric-storage-available").textContent=formatSize(data.storage?.available_bytes||0);$("#metric-active-uploads").textContent=data.counts.active_uploads||0;$("#metric-staged-bytes").textContent=formatSize(data.counts.staged_bytes||0);$("#metric-scan-jobs").textContent=(data.queue?.queued||0)+(data.queue?.running||0);$("#metric-audit-chain").textContent=`已验证 ${data.audit_chain?.events||0} 条`;const metricsTime=$("#metrics-time"); if(metricsTime) metricsTime.textContent=`数据时间 ${new Date().toLocaleTimeString()}`;
@@ -1208,6 +1212,7 @@ $("#content-type-save")?.addEventListener("click",async()=>{
 async function loadStorageMgmt(){
   try{
     const data=await api("/v1/admin/storage-config");
+    renderStorageSpace(data.space);
     $("#storage-backend-value").textContent=data.backend||"local";
     $("#storage-endpoint-value").textContent=data.s3_endpoint_url||"—";
     $("#storage-prefix-value").textContent=data.s3_bucket_prefix||"sfss";
@@ -1253,6 +1258,32 @@ $("#storage-form")?.addEventListener("submit",async e=>{e.preventDefault();
     toast(result.restart_required?"配置已暂存，需重启生效":"配置已保存");
     await loadStorageMgmt();
   }catch(err){ toast(err.message); }});
+
+/* ---- 存储空间（存储管理页）：占用比例、明细与提醒阈值 ----
+ * 数字全部来自 /v1/admin/storage-config 的 space。占用比例按“总容量 − 安全余量”算，到 100% 时上传被拒；
+ * 提醒阈值经 PUT /v1/admin/storage-alert 保存，不计入配置指纹，立即生效。 */
+function formatCapacity(bytes){const units=["B","KB","MB","GB","TB"];let value=Math.max(0,Number(bytes)||0);for(const unit of units){if(value<1024||unit==="TB")return unit==="B"?`${value.toFixed(0)} ${unit}`:`${value.toFixed(1)} ${unit}`;value/=1024;}return "";}
+function renderStorageSpace(space){
+  const fill=$("#storage-usage-fill");if(!fill||!space)return;
+  const percent=Math.max(0,Math.min(100,Number(space.used_percent)||0)),alert=space.alert===true,threshold=Number(space.alert_percent);
+  fill.style.width=`${percent}%`;fill.setAttribute("aria-valuenow",String(percent));fill.classList.toggle("is-alert",alert);
+  const big=$("#storage-space-percent");big.textContent=`${percent}%`;big.classList.toggle("is-alert",alert);
+  $("#storage-total").textContent=formatCapacity(space.total_bytes);
+  $("#storage-consumed").textContent=formatCapacity(space.consumed_bytes);
+  $("#storage-free").textContent=formatCapacity(space.free_bytes);
+  $("#storage-available").textContent=formatCapacity(space.available_bytes);
+  $("#storage-space-detail").textContent=`安全余量 ${formatCapacity(space.reserve_bytes)} 不用来放文件（空余低于它时上传被拒）；文件可用空间 ${formatCapacity(space.capacity_bytes)}，已占用 ${percent}%`+(alert?"，已达到提醒阈值":"，提醒阈值 "+threshold+"%");
+  $("#storage-alert-percent").value=threshold;
+  applyStorageAlert(space);
+}
+$("#storage-alert-open")?.addEventListener("click",()=>{ void showPage("storage-mgmt"); });
+$("#storage-alert-form")?.addEventListener("submit",async e=>{e.preventDefault();
+  const status=$("#storage-alert-status");status.textContent="";status.className="";
+  try{
+    const result=await api("/v1/admin/storage-alert",{method:"PUT",json:{percent:Number($("#storage-alert-percent").value)}});
+    renderStorageSpace(result.space);
+    status.textContent=`提醒阈值已保存为 ${result.percent}%，立即生效。`;
+  }catch(err){ status.textContent=err.message;status.className="is-error"; }});
 
 // Refresh the visible page while visible so asynchronous scan verdicts appear after upload.
 setInterval(()=>{

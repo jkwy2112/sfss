@@ -364,6 +364,23 @@ tbody tr:hover { background: var(--tbl-hover) }
               display: flex; justify-content: space-between; font-size: 13px; gap: 10px }
 .state-item strong { font-size: 15px }
 
+/* ---------- 存储空间（存储管理页）与占用提醒横幅 ---------- */
+.storage-usage { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px 20px; padding: 18px 20px 4px }
+.storage-usage-track { height: 12px; border-radius: var(--xt-radius-standard); background: var(--xt-bg);
+                       border: 1px solid var(--xt-divider); overflow: hidden }
+.storage-usage-fill { height: 100%; width: 0; background: var(--xt-info); transition: width .3s ease }
+.storage-usage-fill.is-alert { background: var(--xt-error) }
+.storage-usage strong { font-size: 26px; font-variant-numeric: tabular-nums; color: var(--xt-text) }
+.storage-usage strong.is-alert { color: var(--xt-error-text) }
+.storage-metrics { padding: 10px 20px 0 }
+.storage-alert-fields { grid-template-columns: minmax(180px, 240px) auto 1fr; align-items: end; padding: 4px 20px 20px; margin-top: 4px }
+.storage-alert-fields p { margin: 0; font-size: 13px; color: var(--xt-text-muted); overflow-wrap: anywhere }
+.storage-alert-fields p.is-error { color: var(--xt-error-text) }
+.storage-alert-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 16px; padding: 14px 18px;
+                        border: 1px solid var(--xt-error); border-radius: var(--xt-radius-card);
+                        background: var(--xt-error-tint); color: var(--xt-error-text) }
+.storage-alert-banner span { flex: 1 1 320px }
+
 
 dialog { border: 0; border-radius: var(--xt-radius-card); padding: 0;
          background: var(--xt-surface); color: var(--xt-text);

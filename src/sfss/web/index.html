@@ -113,6 +113,12 @@
 
       <!-- 内容区 -->
       <main class="content" id="content">
+        <!-- 存储空间提醒：文件所在磁盘的占用达到提醒阈值时显示（app.js: applyStorageAlert），数据来自 /v1/me，只有平台管理员拿到 -->
+        <div id="storage-alert-banner" class="storage-alert-banner" role="alert" hidden>
+          <strong>存储空间提醒</strong>
+          <span id="storage-alert-text"></span>
+          <button id="storage-alert-open" class="secondary" type="button">查看存储管理</button>
+        </div>
         <div class="page-head">
           <div><p class="eyebrow" id="page-eyebrow">DASHBOARD</p><h1 id="page-title">仪表盘</h1><p id="page-subtitle" class="subtle"></p></div>
           <button id="page-refresh" class="secondary" type="button">刷新本页</button>
@@ -399,6 +405,26 @@
 
         <!-- 存储管理（F5）：后端只读展示 + S3 切换表单；切换需重启生效 -->
         <section id="page-storage-mgmt" class="page admin-page" hidden>
+          <!-- 存储空间（2026-12-19）：占用比例按“总容量 − 安全余量”算，到 100% 时上传被拒；提醒阈值保存即生效（app.js: renderStorageSpace）。 -->
+          <div class="card" id="storage-space-card">
+            <div class="config-title"><div><h3>存储空间</h3><p>文件所在磁盘的占用情况。占用比例按“总容量 − 安全余量”计算，到 100% 时上传会被拒绝。</p></div></div>
+            <div class="storage-usage">
+              <div class="storage-usage-track"><div id="storage-usage-fill" class="storage-usage-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="storage-space-percent"></div></div>
+              <strong id="storage-space-percent">—</strong>
+            </div>
+            <div class="metric-grid storage-metrics">
+              <div class="metric"><span>总容量</span><strong id="storage-total">—</strong></div>
+              <div class="metric"><span>已占用</span><strong id="storage-consumed">—</strong></div>
+              <div class="metric"><span>空余</span><strong id="storage-free">—</strong></div>
+              <div class="metric"><span>还能放</span><strong id="storage-available">—</strong></div>
+            </div>
+            <p class="table-note" id="storage-space-detail">—</p>
+            <form id="storage-alert-form" class="config-fields storage-alert-fields">
+              <label>占用提醒阈值（%）<input id="storage-alert-percent" type="number" min="1" max="99" step="1" required></label>
+              <button class="secondary" type="submit">保存提醒阈值</button>
+              <p id="storage-alert-status" role="status" aria-live="polite"></p>
+            </form>
+          </div>
           <div class="card info"><h3>当前生效后端</h3><p><strong id="storage-current-backend">本地文件系统</strong></p>
             <p>本地模式：隔离/放行桶对应数据目录 objects/isolation、objects/released、outbound/isolation、outbound/released-green。S3 模式按功能分桶（见下表），凭据只从受控文件读取，不在任何界面回显密钥。</p></div>
           <div class="table-card card"><div class="table-heading"><h3>隔离区功能桶</h3><span id="storage-backend-value">—</span></div>
