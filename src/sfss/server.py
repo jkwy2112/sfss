@@ -403,7 +403,7 @@ def make_handler(service: SFSSService, authenticator):
                       f'sfss_approval_callback_events{{outcome="error"}} {callback_counts["errors"] or 0}']
             return "\n".join(lines) + "\n"
 
-        def respond_download(self, record, source: Path, method="GET"):
+        def respond_download(self, record, source: Path, method="GET", storage: str = None):
             if service.settings.runtime_secret_errors():
                 raise ServiceError(503, "download signing secret is not in the accepted state")
             size = int(record["size"]); start, end = 0, size - 1; status = 200
@@ -430,10 +430,16 @@ def make_handler(service: SFSSService, authenticator):
                                  {"Content-Range": f"bytes */{size}"})
                     return False
                 status = 206
-            try:
-                descriptor = os.open(str(source), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            except OSError as exc:
-                raise ServiceError(409, "released payload is unavailable") from exc
+            for attempt in (1, 2):
+                try:
+                    descriptor = os.open(str(source), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    break
+                except OSError as exc:
+                    # S3 的暂存副本可能刚好在 payload_file() 与这里之间被维护任务清掉（它闲置已满一小时，这次请求正好再用它）：
+                    # 再落一次盘、重试一次；仍然打不开才报不可用。
+                    if attempt == 1 and storage and isinstance(exc, FileNotFoundError):
+                        source = service.payload_file(storage); continue
+                    raise ServiceError(409, "released payload is unavailable") from exc
             try:
                 opened = os.fstat(descriptor)
                 if not stat.S_ISREG(opened.st_mode) or opened.st_size != size:
@@ -1993,7 +1999,7 @@ def make_handler(service: SFSSService, authenticator):
                 self.reject_admin_transfer(actor)
                 obj = service.object_for_download(path[2], actor)
                 source = service.payload_file(obj["storage_path"])
-                if not self.respond_download(obj, source, method): return
+                if not self.respond_download(obj, source, method, storage=obj["storage_path"]): return
                 self.audit(actor, "object.download", "success", path[2],
                            {"sha256": obj["sha256"], "size": obj["size"], "range": self.headers.get("Range")})
                 return
@@ -2082,7 +2088,7 @@ def make_handler(service: SFSSService, authenticator):
                 self.reject_admin_transfer(actor)
                 transfer = service.outbound_for_download(path[2], actor)
                 source = service.payload_file(transfer["storage_path"])
-                if not self.respond_download(transfer, source, method): return
+                if not self.respond_download(transfer, source, method, storage=transfer["storage_path"]): return
                 self.audit(actor, "outbound.download", "success", path[2],
                            {"sha256":transfer["sha256"],"size":transfer["size"],"range":self.headers.get("Range")})
                 return

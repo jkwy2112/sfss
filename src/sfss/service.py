@@ -1017,18 +1017,52 @@ class SFSSService:
     def _payload_key(object_id: str) -> str:
         return f"{object_id}/payload"
 
+    SPOOL_IDLE_SECONDS = 3600           # S3 暂存副本这么久没人用，就由维护任务删掉
+
     def payload_file(self, storage_path: str) -> Path:
-        """本地存储直接返回路径；S3 载荷按需落盘到受控临时目录（扫描器/下载需要真实文件）。"""
+        """本地存储直接返回路径；S3 载荷按需落盘到受控临时目录（扫描器/下载需要真实文件）。
+
+        同一份载荷的暂存副本只有一个文件（按存储路径的摘要命名），浏览器的分段下载可以复用。先写到临时文件再原子换名：
+        别处看到这个文件时它一定是完整的——直接往最终路径写的话，并发的第二个请求会读到写了一半的副本。
+        复用已有副本时刷新它的修改时间：维护任务按“多久没人用”清理（sweep_spool）。
+        """
         if not storage_path.startswith("s3://"):
             return Path(storage_path)
         spool = self.upload_staging / "s3-spool" / hashlib.sha256(storage_path.encode()).hexdigest()
         spool.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not spool.exists():
-            with self.payload_store.open_read(storage_path) as src:
-                descriptor = os.open(spool, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(descriptor, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+            temporary = spool.with_name(f"{spool.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with self.payload_store.open_read(storage_path) as src:
+                    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(descriptor, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                os.replace(temporary, spool)
+            finally:
+                temporary.unlink(missing_ok=True)
+        else:
+            os.utime(spool, None)
         return spool
+
+    def sweep_spool(self, now: int = None) -> int:
+        """删掉很久没人用的 S3 暂存副本，返回删掉的个数。
+
+        下载（以及审批证据预览）用过的副本此前没有人删：只有核心重启时才清一次，两次重启之间每下载一次就在数据目录里
+        多留一份与原文件同样大的副本（2026-12-19 在生产上发现：一个 114 MB 的安装包下载后暂存目录里就多了一个 114 MB
+        的文件）。正在进行的下载不受影响：它已经打开了文件，删除后照样读到末尾；之后到达的分段请求会重新落盘。
+        """
+        spool_root = self.upload_staging / "s3-spool"
+        if not spool_root.exists():
+            return 0
+        cutoff = (int(time.time()) if now is None else int(now)) - self.SPOOL_IDLE_SECONDS
+        removed = 0
+        for spooled in spool_root.iterdir():
+            try:
+                if spooled.is_file() and spooled.stat().st_mtime < cutoff:
+                    spooled.unlink(missing_ok=True); removed += 1
+            except OSError:
+                continue
+        return removed
 
     def _discard_spool(self, path, storage_path: str):
         if storage_path.startswith("s3://") and path:
@@ -2082,6 +2116,8 @@ class SFSSService:
                  "scan_jobs_purged": 0}
         # 存储空间提醒与两个方向是否启用无关，放在最前面：后面的任何一步出错都不会漏掉它。
         stats.update(self.storage_alert_check(now))
+        # 下载留下的 S3 暂存副本：超过闲置时间的删掉，不然每下载一次数据目录就多一份同样大的文件。
+        stats["spool_removed"] = self.sweep_spool(now)
         stats["auth_sessions_purged"] = self.store.execute_audited_counted(
             "DELETE FROM auth_sessions WHERE revoked=1 OR expires_at<=?", (now,),
             audit_factory=lambda count: {
