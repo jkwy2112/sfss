@@ -1177,6 +1177,8 @@ def make_handler(service: SFSSService, authenticator):
                                           "virus_scanning": service.virus_scanning_state(),
                                           # 存储空间占用达到提醒阈值时，管理台顶部显示提醒横幅：只有平台管理员拿到这一项。
                                           "storage_alert": service.storage_space() if platform_admin else None,
+                                          # 封存配置改过但还没停服重新封存时，管理台顶部说明原因和要在主机上做的事（同样只给平台管理员）。
+                                          "configuration_state": service.configuration_state() if platform_admin else None,
                                           # 区域目录、显示文字与门户标题都由后端下发：前端不再自带这些数据。
                                           "zones": service.effective_zones(),
                                           "labels": labels.vocabulary(),

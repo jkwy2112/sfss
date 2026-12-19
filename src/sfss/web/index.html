@@ -113,6 +113,16 @@
 
       <!-- 内容区 -->
       <main class="content" id="content">
+        <!-- 配置待应用：封存配置改过、还没停服重新封存时显示（app.js: applyConfigurationState），数据来自 /v1/me 的 configuration_state，
+             文字来自 labels.configuration_state。这期间数据面的请求被拒绝，管理台的查看和修改不受影响。 -->
+        <div id="config-state-banner" class="config-state-banner" role="alert" hidden>
+          <strong id="config-state-title"></strong>
+          <p id="config-state-impact"></p>
+          <ul id="config-state-reasons"></ul>
+          <p id="config-state-changes"></p>
+          <p id="config-state-fix"></p>
+          <ol id="config-state-commands" class="config-state-commands"></ol>
+        </div>
         <!-- 存储空间提醒：文件所在磁盘的占用达到提醒阈值时显示（app.js: applyStorageAlert），数据来自 /v1/me，只有平台管理员拿到 -->
         <div id="storage-alert-banner" class="storage-alert-banner" role="alert" hidden>
           <strong>存储空间提醒</strong>

@@ -85,6 +85,7 @@ class SFSSService:
         self._custom_type_entries = None   # 缓存；为 None 时在下次检测时重新加载
         self.outbound_classifier = OutboundClassifier()
         self.last_maintenance_at = 0
+        self.started_at = time.time()        # 本次启动的时刻：之后保存的封存配置都还没有生效（要停服、重新封存、启动）
         self.last_maintenance_error = ""
         self._upload_session_lock = threading.Lock()
         self._upload_locks = {}
@@ -146,18 +147,44 @@ class SFSSService:
             errors.append("accepted security artifact identity drifted")
         return errors
 
-    def runtime_acceptance_errors(self):
-        """Return production runtime drift that must stop data-plane progress."""
+    SEALED_CHANGE_ACTIONS = ("admin.config.update", "admin.content_types.update", "admin.storage_config.update")
+
+    def runtime_acceptance_problems(self) -> list:
+        """生产模式下必须让数据面停下来的运行时问题：[(类别, 说明)]。
+
+        类别有四种：fingerprint（封存配置改过，还没停服重新封存）、scanner_policy（病毒扫描的文件数上限待应用）、
+        secret（运行时秘密文件的校验没过）、artifact（受信的运行时文件变了）。前两类靠停服 → 重新封存 → 启动解决，
+        后两类要主机运维排查——管理台顶部的提示按类别给出不同的说法。
+        """
         if self.settings.environment != "production":
             return []
-        errors = list(self.settings.runtime_secret_errors())
+        problems = [("secret", error) for error in self.settings.runtime_secret_errors()]
         fingerprint = self.settings.configuration_fingerprint(self.settings.sealed_configuration(self.store))
         if fingerprint != self.settings.expected_config_sha256:
-            errors.append("effective configuration fingerprint drifted")
-        errors.extend(self.security_artifact_errors())
+            problems.append(("fingerprint", "effective configuration fingerprint drifted"))
+        problems.extend(("artifact", error) for error in self.security_artifact_errors())
         from .scanner_policy import pending_policy_errors
-        errors.extend(pending_policy_errors(self.settings, self.store))
-        return errors
+        problems.extend(("scanner_policy", error) for error in pending_policy_errors(self.settings, self.store))
+        return problems
+
+    def runtime_acceptance_errors(self):
+        """Return production runtime drift that must stop data-plane progress."""
+        return [detail for _kind, detail in self.runtime_acceptance_problems()]
+
+    def configuration_state(self) -> Dict:
+        """运行时配置是不是处于“已接受”的状态；不是时列出原因，以及本次启动以来管理台做过的封存配置修改。
+
+        /v1/me 把它下发给平台管理员：管理台顶部据此显示持续的提示，写明要在服务器上停服 → 重新封存 → 启动。
+        保存之后的几分钟提示会消失、页面上再没有别的说明，运维直到用户报告传不了文件才发现还没生效。
+        """
+        problems = self.runtime_acceptance_problems()
+        changes = []
+        if problems:
+            changes = [{"action": row["action"], "actor": row["actor"], "timestamp": row["timestamp"]} for row in self.store.all(
+                "SELECT action, actor, timestamp FROM audit_events WHERE action IN (?,?,?) AND timestamp>=? "
+                "ORDER BY id DESC LIMIT 5", (*self.SEALED_CHANGE_ACTIONS, int(self.started_at)))]
+        return {"accepted": not problems, "started_at": int(self.started_at),
+                "reasons": [{"kind": kind, "detail": detail} for kind, detail in problems], "changes": changes}
 
     def require_runtime_acceptance(self):
         if self.runtime_acceptance_errors():

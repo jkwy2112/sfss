@@ -56,6 +56,28 @@ function applyServerDirectory(me){
   state.portalTitles=me.portal_titles||{}; applyPortalLayout();
   applyVirusScanning(me);
   applyStorageAlert(me.storage_alert);
+  applyConfigurationState(me.configuration_state);
+}
+// 配置待应用的提示条：/v1/me 的 configuration_state（只有平台管理员拿到）。封存配置改过之后数据面被拒绝，这里写明原因、
+// 本次启动以来的配置修改，以及要在服务器上做的三步；文字全部来自 labels.configuration_state。
+function applyConfigurationState(current){
+  const banner=$("#config-state-banner"); if(!banner) return;
+  const on=Boolean(current&&current.accepted===false), words=(state.labels&&state.labels.configuration_state)||{};
+  banner.hidden=!on; state.configurationState=on?current:null; if(!on) return;
+  const reasons=$("#config-state-reasons"), commands=$("#config-state-commands"); reasons.replaceChildren(); commands.replaceChildren();
+  const items=current.reasons||[], kinds=[...new Set(items.map(item=>item.kind))];
+  kinds.forEach(kind=>{ const item=document.createElement("li"); item.append(document.createTextNode(words[kind]||kind));
+    const detail=document.createElement("small"); detail.textContent=items.filter(entry=>entry.kind===kind).map(entry=>entry.detail).join("；");
+    item.append(detail); reasons.append(item); });
+  $("#config-state-title").textContent=words.title||""; $("#config-state-impact").textContent=words.impact||"";
+  const changes=current.changes||[];
+  $("#config-state-changes").textContent=(changes.length?(words.changes||"")+"：":"")+(changes.length
+    ?changes.map(entry=>`${actionNames[entry.action]||entry.action}（${entry.actor}，${new Date(entry.timestamp*1000).toLocaleString()}）`).join("；")
+    :(words.no_change_record||""));
+  const reseal=kinds.some(kind=>kind==="fingerprint"||kind==="scanner_policy");       // 这两类靠停服 → 重新封存 → 启动解决
+  $("#config-state-fix").textContent=reseal?(words.fix_by_reseal||""):(words.fix_by_operator||"");
+  commands.hidden=!reseal;
+  if(reseal) (words.commands||[]).forEach(line=>{ const step=document.createElement("li"), code=document.createElement("code"); code.textContent=line; step.append(code); commands.append(step); });
 }
 function zoneName(id){ return zoneNames[id] || id; }
 const currentZone = portal === "combined" ? "development" : portal;
@@ -143,9 +165,15 @@ async function api(path, options={}){
     const error=new Error(message||"用户名或密码错误");
     error.ssoRequired=Boolean(message); logout(); throw error;
   }
-  if(!response.ok){ let data={}; try{data=await response.json()}catch{} throw new Error(data.error || `请求失败 (${response.status})`); }
-  return response.status===204 ? null : response.json();
+  if(!response.ok){ let data={}; try{data=await response.json()}catch{} throw new Error(runtimeMessage(data.error)||data.error||`请求失败 (${response.status})`); }
+  const data=response.status===204 ? null : await response.json();
+  if(data&&data.restart_required===true) void refreshRuntimeState();     // 保存了要停服才生效的配置：管理台顶部的提示条立即出现
+  return data;
 }
+// 数据面因“配置待应用”被拒绝时，把后端那句英文换成给人看的说法（文字来自 labels；还没拿到词汇时保留原样）。
+function runtimeMessage(error){ return error==="production runtime configuration is not in the accepted state"?(state.labels?.configuration_state?.user_message||error):""; }
+// 重新读取 /v1/me：管理台顶部的提示条（配置待应用、存储空间提醒）随之更新。
+async function refreshRuntimeState(){ try{ applyServerDirectory(await api("/v1/me")); }catch{} }
 async function findSessionEntrance(){
   if(!state.token) return null;
   const probes=[
@@ -213,7 +241,7 @@ document.addEventListener("DOMContentLoaded",async()=>{
 });
 $("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
-function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; state.storageAlert=null; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); const banner=$("#storage-alert-banner");if(banner)banner.hidden=true; showLogin(); }
+function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; state.storageAlert=null; state.configurationState=null; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); const banner=$("#storage-alert-banner");if(banner)banner.hidden=true; const configBanner=$("#config-state-banner");if(configBanner)configBanner.hidden=true; showLogin(); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
   // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。

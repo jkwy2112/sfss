@@ -380,6 +380,15 @@ tbody tr:hover { background: var(--tbl-hover) }
                         border: 1px solid var(--xt-error); border-radius: var(--xt-radius-card);
                         background: var(--xt-error-tint); color: var(--xt-error-text) }
 .storage-alert-banner span { flex: 1 1 320px }
+/* 配置待应用的提示条：需要管理员做一件事（警示），用品牌色；存储提醒用的是错误色 */
+.config-state-banner { margin-bottom: 16px; padding: 14px 18px; border: 1px solid var(--xt-brand);
+                       border-radius: var(--xt-radius-card); background: var(--xt-brand-tint); color: var(--xt-text) }
+.config-state-banner > strong { display: block; font-size: 16px; color: var(--xt-brand-text) }
+.config-state-banner p { margin: 8px 0 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere }
+.config-state-banner ul, .config-state-banner ol { margin: 8px 0 0; padding-left: 22px; font-size: 13px; line-height: 1.6 }
+.config-state-banner li small { display: block; color: var(--xt-text-muted); font-size: 13px; overflow-wrap: anywhere }
+.config-state-commands code { display: inline-block; padding: 2px 8px; border: 1px solid var(--xt-divider); font-size: 13px;
+                              border-radius: var(--xt-radius-standard); background: var(--xt-surface) }
 
 
 dialog { border: 0; border-radius: var(--xt-radius-card); padding: 0;

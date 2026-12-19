@@ -288,6 +288,24 @@ DATA_PORTAL_BRAND = "SFSS {name}文件门户"
 DATA_PORTAL_LOGIN = "登录{name}文件门户"
 
 
+# 运行时配置不在“已接受”状态时管理台顶部的提示（/v1/me 的 configuration_state，只有平台管理员拿到）。
+# 这期间数据面的请求被拒绝（503），管理台的查看和回滚通道仍然可用。前两类原因靠停服 → 重新封存 → 启动解决。
+CONFIGURATION_STATE: Dict[str, Dict[str, str]] = {
+    'title': '配置已修改，尚未生效',
+    'impact': '在生效之前，上传、下载等传输操作都会被拒绝；管理台的查看和修改不受影响。',
+    'fingerprint': '封存配置改过了（传输配置、内容类型白名单、扫描器组合、存储后端都属于这一类），还没有停服重新封存。',
+    'scanner_policy': '病毒扫描的文件数上限改过了，还没有应用到扫描器。',
+    'secret': '运行时秘密文件的校验没有通过。',
+    'artifact': '受信的运行时文件发生了变化。',
+    'fix_by_reseal': '请在服务器上依次执行下面三步（约 1 分钟中断）；启动时的预检通过后，配置才生效：',
+    'fix_by_operator': '这类问题不是重新封存能解决的：请把上面的原因交给主机运维排查，排除之前系统会保持这个状态。',
+    'changes': '本次启动以来的配置修改',
+    'no_change_record': '本次启动以来没有管理台的修改记录：请核对主机上的操作，或查看审计日志。',
+    'commands': ['./stack.sh --env <应答文件> stop', './manage.sh --env <应答文件> fingerprint', './stack.sh --env <应答文件> start'],
+    'user_message': '系统配置正在更新，暂时无法传输，请稍后再试；持续出现时请联系管理员。',
+}
+
+
 def vocabulary() -> Dict[str, dict]:
     """下发给前端的全部显示文字。"""
     return {
@@ -299,6 +317,7 @@ def vocabulary() -> Dict[str, dict]:
         "file_types": FILE_TYPES, "notify_channels": NOTIFY_CHANNELS,
         "virus_scanning": VIRUS_SCANNING,
         "access_policy": ACCESS_POLICY,
+        "configuration_state": CONFIGURATION_STATE,
         "portal_titles": {**PORTAL_TITLES, **{
             zone_id: {"brand": DATA_PORTAL_BRAND.format(name=name), "login": DATA_PORTAL_LOGIN.format(name=name)}
             for zone_id, name in ZONES.items() if zone_id not in PORTAL_TITLES and zone_id != "development"}},

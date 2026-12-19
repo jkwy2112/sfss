@@ -1020,6 +1020,87 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   console.log('Storage space: usage against the capacity left after the reserve, alert banner and threshold saving come from backend APIs OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
+// ---- 配置待应用的提示条：封存配置改过后，管理台顶部持续写明原因和要在服务器上做的三步 ----
+// 数据来自 /v1/me 的 configuration_state（只有平台管理员拿到），文字来自 labels.configuration_state。保存了要停服才生效的
+// 配置（接口返回 restart_required）后立即重新读取 /v1/me；数据区门户把那句英文报错换成中文。此前只有一个几秒就消失的提示。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const at = html.indexOf('<div id="config-state-banner"');
+  assert.ok(at > 0, 'the page has the banner');
+  const banner = html.slice(at, html.indexOf('</div>', at) + 6);
+  assert.match(banner, /class="config-state-banner" role="alert" hidden/, 'hidden until the data says otherwise; announces itself as an alert');
+  for (const id of ['config-state-title', 'config-state-impact', 'config-state-reasons', 'config-state-changes', 'config-state-fix', 'config-state-commands'])
+    assert.ok(banner.includes(`id="${id}"`), id);
+  assert.ok(at < html.indexOf('<div id="storage-alert-banner"') && at < html.indexOf('class="page-head"'),
+    'above the storage alert and the page head, outside every .page section');
+  assert.doesNotMatch(banner, /\sstyle="/, 'no inline style attribute');
+  assert.match(code, /applyConfigurationState\(me\.configuration_state\)/);
+  const apiCode = code.slice(code.indexOf('async function api(path, options={}){'), code.indexOf('async function findSessionEntrance('));
+  assert.match(apiCode, /data\.restart_required===true\) void refreshRuntimeState\(\)/);
+  assert.match(code.slice(code.indexOf('function logout(){'), code.indexOf('\n', code.indexOf('function logout(){'))), /configBanner\.hidden=true/, 'it goes away when the administrator signs out');
+
+  // ---- 行为：假 DOM 里执行真实的渲染函数 ----
+  const makeNode = () => ({hidden: false, value: '', textContent: '', className: '', children: [],
+    append(...items) { this.children.push(...items); }, replaceChildren() { this.children = []; }});
+  const els = new Map(); const get = id => { if (!els.has(id)) els.set(id, makeNode()); return els.get(id); };
+  const textOf = el => el.children.length ? el.children.map(textOf).join('') : (el.textContent || '');
+  const words = {title: '配置已修改，尚未生效', impact: '在生效之前，上传、下载等传输操作都会被拒绝；管理台的查看和修改不受影响。',
+    fingerprint: '封存配置改过了，还没有停服重新封存。', scanner_policy: '病毒扫描的文件数上限改过了。', secret: '运行时秘密文件的校验没有通过。',
+    artifact: '受信的运行时文件发生了变化。', fix_by_reseal: '请在服务器上依次执行下面三步：', fix_by_operator: '请交给主机运维排查。',
+    changes: '本次启动以来的配置修改', no_change_record: '没有管理台的修改记录。', commands: ['./stack.sh stop', './manage.sh fingerprint', './stack.sh start'],
+    user_message: '系统配置正在更新，暂时无法传输，请稍后再试；持续出现时请联系管理员。'};
+  const ctx = {$: get, state: {labels: {configuration_state: words}}, actionNames: {'admin.content_types.update': '修改内容类型白名单'},
+    document: {createElement: () => makeNode(), createTextNode: text => Object.assign(makeNode(), {textContent: text})}};
+  vm.createContext(ctx);
+  const from = code.indexOf('function applyConfigurationState(');
+  vm.runInContext(code.slice(from, code.indexOf('\n}\n', from) + 3), ctx);
+  const pending = {accepted: false, started_at: 1797660000, reasons: [{kind: 'fingerprint', detail: 'effective configuration fingerprint drifted'}],
+                   changes: [{action: 'admin.content_types.update', actor: 'wangwei1', timestamp: 1797668709}]};
+  ctx.applyConfigurationState(pending);                                       // 保存了内容类型白名单，还没停服重新封存
+  assert.deepEqual([get('#config-state-banner').hidden, get('#config-state-title').textContent, get('#config-state-impact').textContent],
+    [false, words.title, words.impact]);
+  const reasons = get('#config-state-reasons').children;
+  assert.deepEqual([reasons.length, textOf(reasons[0].children[0]), reasons[0].children[1].textContent],
+    [1, words.fingerprint, 'effective configuration fingerprint drifted'], 'the reason in people’s words, the technical detail in small print');
+  assert.equal(get('#config-state-changes').textContent, `${words.changes}：修改内容类型白名单（wangwei1，${new Date(1797668709 * 1000).toLocaleString()}）`);
+  assert.deepEqual([get('#config-state-fix').textContent, get('#config-state-commands').hidden, get('#config-state-commands').children.map(textOf)],
+    [words.fix_by_reseal, false, words.commands]);
+  assert.equal(ctx.state.configurationState, pending);
+  ctx.applyConfigurationState({accepted: false, reasons: [{kind: 'secret', detail: 'manifest HMAC secret binding does not match'}], changes: []});
+  assert.deepEqual([textOf(get('#config-state-reasons').children[0].children[0]), get('#config-state-fix').textContent,
+                    get('#config-state-commands').hidden, get('#config-state-commands').children.length, get('#config-state-changes').textContent],
+    [words.secret, words.fix_by_operator, true, 0, words.no_change_record], 'a problem a reseal cannot fix does not offer the three steps');
+  ctx.applyConfigurationState({accepted: true, reasons: [], changes: []});
+  assert.deepEqual([get('#config-state-banner').hidden, ctx.state.configurationState], [true, null]);
+  ctx.applyConfigurationState(undefined);                                     // 普通用户拿不到这一项
+  assert.equal(get('#config-state-banner').hidden, true);
+
+  // ---- api()：那句英文换成中文；保存了要停服才生效的配置后立即重新读取 /v1/me ----
+  const plain = value => JSON.parse(JSON.stringify(value));   // vm 是另一个 realm，先归一化再比较
+  const applied = [], calls = []; let reply;
+  const apiContext = {state: {token: 't', labels: {configuration_state: words}}, portal: 'admin', Headers, location: {}, zoneNames: {},
+    logout: () => {}, findSessionEntrance: async () => null, toast: () => {}, applyServerDirectory: me => applied.push(me),
+    fetch: async (path, options) => { calls.push([path, options.method || 'GET']); return reply(path); }};
+  vm.createContext(apiContext);
+  vm.runInContext(apiCode, apiContext);
+  const json = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
+  reply = () => json(503, {error: 'production runtime configuration is not in the accepted state'});
+  await assert.rejects(apiContext.api('/v1/objects'), error => error.message === words.user_message);
+  apiContext.state.labels = {};                                               // 还没拿到词汇：保留后端的原样
+  await assert.rejects(apiContext.api('/v1/objects'), error => /not in the accepted state/.test(error.message));
+  reply = () => json(503, {error: 'something else'});
+  await assert.rejects(apiContext.api('/v1/objects'), error => error.message === 'something else');   // 别的报错不受影响
+  reply = path => json(200, path === '/v1/me' ? {username: 'admin', configuration_state: pending} : {restart_required: true});
+  assert.deepEqual(plain(await apiContext.api('/v1/admin/content-types', {method: 'PUT', json: {custom_types: []}})), {restart_required: true});
+  await new Promise(resolve => setImmediate(resolve));                        // 刷新不阻塞保存的返回
+  assert.deepEqual(calls.slice(-2).map(call => call[0]), ['/v1/admin/content-types', '/v1/me']);
+  assert.deepEqual([applied.length, applied[0].configuration_state.accepted], [1, false]);
+  calls.length = 0; reply = () => json(200, {restart_required: false});
+  await apiContext.api('/v1/admin/roles', {method: 'PUT', json: {}}); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1, 'a save that takes effect at once does not re-read /v1/me');
+  console.log('Configuration pending banner: reasons, changes since the start and the three host steps come from /v1/me and labels; the 503 is translated OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----
 
 // 2026-11 的导航改版删掉了三块表单/容器而脚本还在（上传来源白名单、外发通道规则、生效策略表），
