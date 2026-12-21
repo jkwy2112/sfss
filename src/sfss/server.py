@@ -1,4 +1,6 @@
 import argparse
+import csv
+import io
 import ipaddress
 import hashlib
 import hmac
@@ -926,6 +928,61 @@ def make_handler(service: SFSSService, authenticator):
             以及 SFSS_BOOTSTRAP_ADMINS 明确列出的引导账号。其余经 SSO 登录的账号一律是普通用户。"""
             return (self._is_emergency_administrator(username)
                     or username in getattr(authenticator, "bootstrap_admins", set()))
+
+        def _handle_admin_audit(self, service, actor):
+            """审计日志的查询与导出（GET /v1/admin/audit，仅平台管理员）。
+
+            条件放在查询串里，全部可选：action、actor、outcome、zone、object（精确匹配），since、until（纪元秒），
+            limit（1 到 1000，缺省 500）。format=csv 导出当前条件下的全部事件，最多 AUDIT_EXPORT_LIMIT 条，超过就请
+            调用方缩小范围（不悄悄截断）。此前页面只有最近 500 条、不能筛选，要完整的只能停服后在主机上 export-audit。
+            """
+            if not service.store.is_global_admin(actor):
+                raise ServiceError(403, "platform administrator required")
+            query = parse_qs(urlparse(self.path).query)
+            def text(name):
+                return (query.get(name) or [""])[0].strip()
+            filters = {name: text(name) for name in AUDIT_FILTER_COLUMNS if text(name)}
+            for name in ("since", "until"):
+                value = text(name)
+                if value:
+                    if not value.isdigit() or len(value) > 12:
+                        raise ServiceError(400, f"{name} must be a number of seconds since the epoch")
+                    filters[name] = int(value)
+            limit = text("limit") or "500"
+            if not limit.isdigit() or not 1 <= int(limit) <= 1000:
+                raise ServiceError(400, "limit must be between 1 and 1000")
+            clauses, arguments = [], []
+            for name, column in AUDIT_FILTER_COLUMNS.items():
+                if name in filters:
+                    clauses.append(f"{column}=?"); arguments.append(filters[name])
+            if "since" in filters: clauses.append("timestamp>=?"); arguments.append(filters["since"])
+            if "until" in filters: clauses.append("timestamp<=?"); arguments.append(filters["until"])
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            if text("format") == "csv":
+                rows = service.store.all(f"SELECT * FROM audit_events{where} ORDER BY id DESC LIMIT ?",
+                                         (*arguments, AUDIT_EXPORT_LIMIT + 1))
+                if len(rows) > AUDIT_EXPORT_LIMIT:
+                    raise ServiceError(413, "too many events for one export; narrow the filter")
+                self.audit(actor, "audit.export", "success", details={"filters": filters, "count": len(rows)})
+                return self.respond_csv(f"sfss-audit-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.csv", audit_csv(rows))
+            rows = service.store.all(f"SELECT * FROM audit_events{where} ORDER BY id DESC LIMIT ?", (*arguments, int(limit)))
+            self.audit(actor, "audit.list", "success", details={"filters": filters, "count": len(rows)})
+            return self.respond(200, {"events": rows, "filters": filters, "limit": int(limit)})
+
+        def respond_csv(self, filename: str, text: str):
+            body = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("X-Request-ID", self.request_id)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+            self.send_header("Content-Security-Policy", "sandbox")
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def _handle_storage_alert(self, service, actor):
             """保存存储空间的占用提醒阈值（PUT /v1/admin/storage-alert，仅平台管理员）。
@@ -2292,10 +2349,7 @@ def make_handler(service: SFSSService, authenticator):
                 return self.respond(200, zone)
 
             if method == "GET" and path == ["v1", "admin", "audit"]:
-                if not service.store.is_global_admin(actor): raise ServiceError(403, "platform administrator required")
-                rows = service.store.all("SELECT * FROM audit_events ORDER BY id DESC LIMIT 500")
-                self.audit(actor, "audit.list", "success", details={"count":len(rows)})
-                return self.respond(200, {"events": rows})
+                return self._handle_admin_audit(service, actor)
 
             raise ServiceError(404, "route not found")
 
@@ -2525,8 +2579,64 @@ def validate_listener(settings: Settings, host, unix_socket):
     validate_bind_host(settings, selected_host)
 
 
-def shutdown_handler(server, stop_event):
+AUDIT_FILTER_COLUMNS = {"action": "action", "actor": "actor", "outcome": "outcome", "zone": "source_zone", "object": "object_id"}
+AUDIT_EXPORT_LIMIT = 50000           # 一次导出的上限；超过就请调用方缩小范围，不悄悄截断
+AUDIT_CSV_COLUMNS = (("编号", "id"), ("时间（UTC）", "time_utc"), ("纪元秒", "timestamp"), ("操作者", "actor"),
+                     ("动作", "action"), ("结果", "outcome"), ("区域", "source_zone"), ("对象", "object_id"),
+                     ("来源地址", "remote_addr"), ("请求编号", "request_id"), ("详情", "details"))
+
+
+def audit_csv(rows) -> str:
+    """审计事件的 CSV：第一行是表头，开头带 BOM（表格软件靠它认出 UTF-8）。
+
+    以 = + - @ 或制表符开头的单元格前面加一个单引号：账号、文件名这类内容来自用户输入，原样放进表格软件可能被当成
+    公式执行（CSV 注入）。详情一列原样输出它存着的 JSON。
+    """
+    def safe(value):
+        text = "" if value is None else str(value)
+        return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+    buffer = io.StringIO()
+    buffer.write("\ufeff")
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow([title for title, _ in AUDIT_CSV_COLUMNS])
+    for row in rows:
+        record = dict(row)
+        record["time_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(record["timestamp"])))
+        writer.writerow([safe(record.get(key)) for _, key in AUDIT_CSV_COLUMNS])
+    return buffer.getvalue()
+
+
+def record_lifecycle(service, event: str, **extra) -> None:
+    """核心启动、停止时在审计日志里记一条 platform.started / platform.stopped（2026-12-21 起）。
+
+    停服、启动此前没有任何记录留在系统里；配合主机命令 fingerprint 写的 platform.configuration.resealed，
+    管理台上能看出“几点停的、几点起来的、起来的时候配置是不是已接受”。记不下来也不影响启动或停止本身。
+    """
+    try:
+        try:
+            problems = service.runtime_acceptance_errors()
+            fingerprint = service.settings.configuration_fingerprint(
+                service.settings.sealed_configuration(service.store))
+        except Exception as exc:
+            problems, fingerprint = [f"unavailable: {type(exc).__name__}"], ""
+        service.store.audit(
+            request_id=f"{event}-{time.time_ns()}", actor="system", action=f"platform.{event}",
+            object_id=None, outcome="success",
+            source_zone="startup" if event == "started" else "shutdown", remote_addr="local",
+            details={"release_id": service.settings.release_id, "deployment_mode": service.settings.deployment_mode,
+                     "python": platform.python_version(), "auth_backend": service.settings.auth_backend,
+                     "scanners": [scanner.name for scanner in service.scanners],
+                     "configuration": {"accepted": not problems, "sha256": fingerprint, "problems": problems},
+                     **extra})
+    except Exception as exc:              # 审计表写不进去：照常启动 / 停止，把原因打到日志里
+        print(f"audit event platform.{event} could not be written: {type(exc).__name__}: {exc}", flush=True)
+
+
+def shutdown_handler(server, stop_event, on_shutdown=None):
     def handle(signum, _frame):
+        if on_shutdown:
+            try: on_shutdown(signum)
+            except Exception: pass
         stop_event.set()
         # BaseServer.shutdown must be called from a different thread than
         # serve_forever. Keep the signal handler itself non-blocking.
@@ -2580,7 +2690,9 @@ def main():
         server = BoundedThreadingHTTPServer((selected_host, args.port), handler_type,
                                             max_request_workers=settings.max_request_workers)
         listener_description = f"http://{selected_host}:{args.port}"
-    handler = shutdown_handler(server, maintenance_stop)
+    record_lifecycle(service, "started", listener=listener_description)
+    handler = shutdown_handler(server, maintenance_stop,
+                               lambda signum: record_lifecycle(service, "stopped", signal=signum))
     previous_sigterm = signal.signal(signal.SIGTERM, handler)
     previous_sigint = signal.signal(signal.SIGINT, handler)
     print(f"SFSS listening on {listener_description}; auth={settings.auth_backend}; scanners={','.join(s.name for s in service.scanners)}")

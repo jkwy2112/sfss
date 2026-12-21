@@ -463,7 +463,26 @@
 
         <!-- 审计日志 -->
         <section id="page-governance-audit" class="page admin-page" hidden>
-          <div class="table-card card"><div class="table-heading"><h3>全局审计事件</h3><span>最近 500 条</span></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>结果</th><th>区域</th><th>对象</th><th>原因 / 详情</th></tr></thead><tbody id="admin-audit-rows"></tbody></table></div></div>
+          <!-- 筛选与导出（2026-12-21）：条件经 GET /v1/admin/audit 的查询串交给后端，导出走同一组条件的 format=csv
+               （app.js: loadAudit / exportAudit）。动作、结果、区域的选项来自 /v1/me 的 labels，页面不写死。
+               此前只有最近 500 条、不能筛选，要完整的只能停服后在主机上 export-audit。 -->
+          <form id="audit-filter-form" class="card config-form">
+            <div class="config-title"><div><h3>筛选审计事件</h3><p>按条件查看；导出的是当前条件下的全部结果（CSV 文件，可用表格软件打开）。</p></div></div>
+            <div class="config-fields audit-filter-fields">
+              <label>动作<select id="audit-filter-action"><option value="">全部</option></select></label>
+              <label>操作者<input id="audit-filter-actor" placeholder="账号或 system" autocomplete="off"></label>
+              <label>结果<select id="audit-filter-outcome"><option value="">全部</option></select></label>
+              <label>区域<select id="audit-filter-zone"><option value="">全部</option></select></label>
+              <label>开始时间<input id="audit-filter-since" type="datetime-local"></label>
+              <label>结束时间<input id="audit-filter-until" type="datetime-local"></label>
+            </div>
+            <div class="audit-filter-actions">
+              <button class="secondary" type="button" id="audit-filter-reset">清除条件</button>
+              <button class="secondary" type="button" id="audit-export">导出 CSV</button>
+              <button class="primary" type="submit">筛选</button>
+            </div>
+          </form>
+          <div class="table-card card section-gap"><div class="table-heading"><h3>审计事件</h3><span id="audit-count">最近 500 条</span></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>结果</th><th>区域</th><th>对象</th><th>原因 / 详情</th></tr></thead><tbody id="admin-audit-rows"></tbody></table></div></div>
         </section>
 
         <!-- 扫描器与病毒库 -->

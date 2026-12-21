@@ -389,6 +389,9 @@ tbody tr:hover { background: var(--tbl-hover) }
 .config-state-banner li small { display: block; color: var(--xt-text-muted); font-size: 13px; overflow-wrap: anywhere }
 .config-state-commands code { display: inline-block; padding: 2px 8px; border: 1px solid var(--xt-divider); font-size: 13px;
                               border-radius: var(--xt-radius-standard); background: var(--xt-surface) }
+/* 审计日志的筛选与导出：一张卡片，六个条件，操作靠右 */
+.audit-filter-fields { margin-top: 14px }
+.audit-filter-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 16px }
 
 
 dialog { border: 0; border-radius: var(--xt-radius-card); padding: 0;

@@ -696,11 +696,65 @@ data.users.filter(u=>!u.username.startsWith("system:")).forEach(user=>{
     const objects=$("#admin-object-rows");objects.replaceChildren();const managedObjects=[...data.objects.map(item=>({...item,direction:"objects"})),...(data.outbound_objects||[]).map(item=>({...item,direction:"outbound"}))];managedObjects.forEach(object=>{const tr=document.createElement("tr");const status=document.createElement("td");const badge=document.createElement("span");badge.className=`badge ${object.state}`;badge.textContent=(object.direction==="outbound"?outboundStatusNames:statusNames)[object.state]||object.state;status.append(badge);const actions=document.createElement("td");if(object.state==="quarantined")actions.append(actionButton("重新扫描",()=>objectAction(object,"rescan")));if(object.direction==="outbound"&&object.state==="quarantined")actions.append(actionButton("预览",()=>showOutboundPreview(object)));const expirable=object.direction==="outbound"?["pending_scan","quarantined","pending_approval","approval_rejected","released_to_green"]:["released","quarantined","rejected"];if(expirable.includes(object.state))actions.append(actionButton("立即过期",()=>objectAction(object,"expire"),true));if(!actions.childNodes.length)actions.textContent="—";tr.append(cell(object.filename),cell(object.uploader),cell(`${object.direction==="outbound"?"外发":"入站"} · ${object.media_type}`),status,scanDetailsCell(object),cell(formatSize(object.size)),actions);objects.append(tr);});
     if(state.page==="user-mgmt","role-mgmt") void loadRoles();
     renderPendingApprovals(data.pending_approvals||[]);
-    const renderEvents=(rowsSelector,list)=>{const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(auditOutcomes[event.outcome]||event.outcome),cell(zoneNames[event.source_zone]||auditPlaces[event.source_zone]||event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));const detail=cell("");detail.append(actionButton("查看原因 / 详情",()=>showAuditDetail(event)));tr.append(detail);rows.append(tr);});};
     renderEvents("#admin-event-rows",(data.events||[]).slice(0,8));
-    try{const audit=await api("/v1/admin/audit");renderEvents("#admin-audit-rows",audit.events||[]);}catch(err){const rows=$("#admin-audit-rows");rows.replaceChildren();const hint=document.createElement("tr");const td=document.createElement("td");td.colSpan=7;td.textContent=`审计事件加载失败：${err.message}`;hint.append(td);rows.append(hint);}
+    void loadAudit();   // 审计日志页按当前筛选条件取数；失败由 loadAudit 自己显示在表格里
   }catch(err){toast(err.message);}
 }
+function renderEvents(rowsSelector,list){const rows=$(rowsSelector);rows.replaceChildren();list.forEach(event=>{const tr=document.createElement("tr");tr.append(cell(new Date(event.timestamp*1000).toLocaleString()),cell(event.actor),cell(actionNames[event.action]||event.action),cell(auditOutcomes[event.outcome]||event.outcome),cell(zoneNames[event.source_zone]||auditPlaces[event.source_zone]||event.source_zone),cell(event.object_id?event.object_id.slice(0,8):"—"));const detail=cell("");detail.append(actionButton("查看原因 / 详情",()=>showAuditDetail(event)));tr.append(detail);rows.append(tr);});}
+/* ---- 审计日志：筛选与导出（2026-12-21）----
+ * 条件经 GET /v1/admin/audit 的查询串交给后端（动作、操作者、结果、区域精确匹配，起止时间是纪元秒）；导出走同一组
+ * 条件的 format=csv，后端最多给 5 万条、超过就报错。动作、结果、区域的选项来自 /v1/me 的 labels，页面不写死。 */
+function auditFilterValues(){
+  const epoch=value=>value?Math.floor(new Date(value).getTime()/1000):"";         // datetime-local 是浏览器的本地时间
+  return {action:$("#audit-filter-action")?.value||"",actor:$("#audit-filter-actor")?.value.trim()||"",
+          outcome:$("#audit-filter-outcome")?.value||"",zone:$("#audit-filter-zone")?.value||"",
+          since:epoch($("#audit-filter-since")?.value),until:epoch($("#audit-filter-until")?.value)};
+}
+function auditQueryString(extra=""){
+  const params=new URLSearchParams();
+  Object.entries(state.auditFilters||{}).forEach(([key,value])=>{if(value!==""&&value!=null)params.set(key,value);});
+  (extra||"").split("&").filter(Boolean).forEach(pair=>params.append(pair.slice(0,pair.indexOf("=")),pair.slice(pair.indexOf("=")+1)));
+  return params.toString()?`?${params.toString()}`:"";
+}
+function syncAuditFilterOptions(){
+  const option=(label,value)=>{const node=document.createElement("option");node.value=value;node.textContent=label;return node;};
+  const fill=(selector,names)=>{const select=$(selector);if(!select)return;const current=select.value;select.replaceChildren();select.append(option("全部",""));
+    Object.entries(names||{}).sort((left,right)=>left[1].localeCompare(right[1],"zh")).forEach(([value,label])=>select.append(option(label,value)));select.value=current;};
+  fill("#audit-filter-action",actionNames);fill("#audit-filter-outcome",auditOutcomes);fill("#audit-filter-zone",{...(zoneNames||{}),...(auditPlaces||{})});
+}
+async function loadAudit(){
+  const rows=$("#admin-audit-rows");if(!rows)return;
+  syncAuditFilterOptions();
+  const count=$("#audit-count");if(count)count.textContent="加载中…";
+  try{
+    const data=await api(`/v1/admin/audit${auditQueryString()}`),events=data.events||[];
+    renderEvents("#admin-audit-rows",events);
+    const filtered=Object.values(data.filters||{}).some(value=>value!==""&&value!=null);
+    if(count)count.textContent=`${events.length} 条（${filtered?"已按条件筛选":"最近的"}）；一次最多显示 ${data.limit} 条，更早的请缩小时间范围或导出`;
+  }catch(err){
+    rows.replaceChildren();const hint=document.createElement("tr"),td=document.createElement("td");td.colSpan=7;
+    td.textContent=`审计事件加载失败：${err.message}`;hint.append(td);rows.append(hint);if(count)count.textContent="—";
+  }
+}
+async function exportAudit(){
+  const button=$("#audit-export");if(button)button.disabled=true;
+  try{
+    // 不走 api()：它只处理 JSON。会话是 Cookie 时靠同源请求带上，是令牌时放在 Authorization 里；入口标识与 api() 一致。
+    const headers={"Accept":"text/csv"};
+    if(state.token)headers.Authorization=`Bearer ${state.token}`;
+    if(portal==="admin")headers["X-SFSS-Gateway-Role"]="admin";
+    const response=await fetch(`/v1/admin/audit${auditQueryString("format=csv")}`,{headers,credentials:"same-origin"});
+    if(!response.ok){let data={};try{data=await response.json()}catch{}throw new Error(data.error||`导出失败 (${response.status})`);}
+    const url=URL.createObjectURL(await response.blob()),link=document.createElement("a");
+    link.href=url;link.download=`sfss-audit-${new Date().toISOString().slice(0,19).replace(/[:T]/g,"-")}.csv`;
+    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
+    toast("审计日志已导出");
+  }catch(err){toast(err.message);}finally{if(button)button.disabled=false;}
+}
+$("#audit-filter-form")?.addEventListener("submit",event=>{event.preventDefault();state.auditFilters=auditFilterValues();void loadAudit();});
+$("#audit-filter-reset")?.addEventListener("click",()=>{state.auditFilters={};$("#audit-filter-form")?.reset();syncAuditFilterOptions();void loadAudit();});
+$("#audit-export")?.addEventListener("click",()=>{void exportAudit();});
+
 /* 通道规则表（防火墙策略表风格） */
 function renderPolicyRules(policy){
   // “当前生效的策略”：后端按数据库里的实际配置算出（/v1/admin/effective-policy），这里只负责显示。

@@ -157,14 +157,25 @@ def migrate_data(data_dir: Path) -> dict:
 
 
 def config_fingerprint(data_dir: Path, settings: Settings):
+    """重新封存配置指纹：算出当前配置的指纹。主机命令 fingerprint（stack.sh 停服之后执行）在一次性容器里调用它。
+
+    同时在审计日志里记一条 platform.configuration.resealed（新指纹、发布编号）。封存是运维操作，此前只有屏幕输出，
+    管理台里查不到“什么时候封存过、封存的是哪个指纹”。指纹只算封存的配置行，审计事件不计入，所以先算后记不影响结果。
+    """
     root = data_dir.resolve()
     lock = acquire_runtime_lock(root)
     try:
         store = Store(root / "sfss.db", read_only=True)
         digest = settings.configuration_fingerprint(
             settings.sealed_configuration(store))
+        python = platform.python_version()
+        Store(root / "sfss.db").audit(
+            request_id=f"config-fingerprint-{time.time_ns()}", actor="system",
+            action="platform.configuration.resealed", object_id=None, outcome="success",
+            source_zone="local", remote_addr="local",
+            details={"sha256": digest, "release_id": settings.release_id, "python": python})
         return {"status":"ok", "sha256":digest, "release_id":settings.release_id,
-                "python":platform.python_version()}
+                "python":python}
     finally:
         lock.close()
 

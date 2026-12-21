@@ -125,6 +125,25 @@ AUDIT_ACTIONS: Dict[str, str] = {
     'storage.alert_raised': '存储空间占用达到提醒阈值',
     'storage.alert_reminded': '存储空间占用仍高于提醒阈值（再次提醒）',
     'storage.alert_cleared': '存储空间占用回落到提醒阈值以下',
+    # 这些动作一直在写，只是没有名称，审计日志的“动作”一栏显示的是英文键名（2026-12-21 补齐）
+    'admin.access_policy.updated': '修改网络访问白名单（主机命令）',
+    'admin.access_policy.initialized': '记录网络访问白名单的初始值（全新部署）',
+    'admin.initialized': '设置应急管理员口令（主机命令）',
+    'admin.clamav.read': '查看病毒库更新日志',
+    'admin.sensitive_keywords.updated': '修改敏感内容关键词',      # 接口写的是这个键名（与上面的 .update 只差一个字母）
+    'ldap_sync.retired': 'LDAP 目录同步功能退役（结构迁移）',
+    'object.payload_purged': '清除过期文件的正文',
+    'outbound.payload_purged': '清除过期外发文件的正文',
+    'outbound.scan.complete': '外发扫描完成',
+    'outbound.scan.duplicate_ignored': '重复的外发扫描已忽略',
+    'outbound.scan.error': '外发扫描出错',
+    'payload.archived': '过期文件转入归档',
+    'scan.duplicate_ignored': '重复的扫描已忽略',
+    # 主机上的封存指纹与核心的启动、停止（2026-12-21 起；此前只有屏幕输出，管理台里查不到）
+    'platform.configuration.resealed': '重新封存配置指纹（主机命令）',
+    'platform.started': '服务启动',
+    'platform.stopped': '服务停止',
+    'audit.export': '导出审计日志',
     'admin.user.delete': '删除账号',
     'admin.user.role': '修改账号角色',
     'admin.wecom_workflow.create': '创建企微工作流',
@@ -275,7 +294,7 @@ AUDIT_OUTCOMES: Dict[str, str] = {
     'quarantined': '已隔离', 'released': '已放行', 'expired': '已过期', 'ignored': '已忽略', 'processed': '已处理',
     'error': '出错', 'failure': '失败', 'blocked': '已拦截',
 }
-AUDIT_PLACES: Dict[str, str] = {'isolation': '隔离区', 'maintenance': '维护任务', 'startup': '启动过程', 'local': '本机操作', 'unknown': '未知'}
+AUDIT_PLACES: Dict[str, str] = {'isolation': '隔离区', 'maintenance': '维护任务', 'startup': '启动过程', 'shutdown': '停止过程', 'local': '本机操作', 'unknown': '未知'}
 # 状态的展示顺序（按生命周期）。接口的 JSON 按键名排序输出，顺序只能靠这种列表下发。
 OBJECT_STATE_ORDER = ['pending_scan', 'scanning', 'quarantined', 'released', 'rejected', 'expired']
 OUTBOUND_STATE_ORDER = ['pending_scan', 'scanning', 'quarantined', 'classified', 'pending_approval', 'approved',

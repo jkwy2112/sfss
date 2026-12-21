@@ -1101,6 +1101,114 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   console.log('Configuration pending banner: reasons, changes since the start and the three host steps come from /v1/me and labels; the 503 is translated OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
+// ---- 审计日志：筛选与导出（2026-12-21）----
+// 此前页面只有最近 500 条、不能筛选，要完整的只能停服后在主机上 export-audit。条件经 GET /v1/admin/audit 的查询串交给
+// 后端；动作、结果、区域的选项来自 /v1/me 的 labels（页面不写死）；导出走同一组条件的 format=csv，不经只处理 JSON 的 api()。
+(async () => {
+  const html = fs.readFileSync(`${__dirname}/../src/sfss/web/index.html`, 'utf8');
+  const at = html.indexOf('<section id="page-governance-audit"');
+  assert.ok(at > 0, 'the page has the audit section');
+  const section = html.slice(at, html.indexOf('</section>', at));
+  for (const id of ['audit-filter-form', 'audit-filter-action', 'audit-filter-actor', 'audit-filter-outcome', 'audit-filter-zone',
+                    'audit-filter-since', 'audit-filter-until', 'audit-filter-reset', 'audit-export', 'audit-count', 'admin-audit-rows'])
+    assert.ok(section.includes(`id="${id}"`), id);
+  assert.match(section, /<form id="audit-filter-form" class="card config-form">/, 'the filters are a form: Enter in a field applies them');
+  assert.equal((section.match(/class="primary"/g) || []).length, 1, 'one primary button in the area');
+  assert.match(section, /<button class="primary" type="submit">筛选<\/button>/);
+  for (const id of ['audit-filter-action', 'audit-filter-outcome', 'audit-filter-zone'])
+    assert.ok(section.includes(`<select id="${id}"><option value="">全部</option></select>`), `${id} starts with the single "全部" option`);
+  assert.doesNotMatch(section, /option value="(scan\.complete|success|green|object\.upload)"/, 'the options come from the labels, not from the page');
+  assert.doesNotMatch(section, /\sstyle="/);
+
+  // ---- 行为：假 DOM 里执行真实的取数、渲染与导出 ----
+  const makeNode = () => ({hidden: false, value: '', textContent: '', className: '', children: [], listeners: {}, disabled: false, colSpan: 0,
+    append(...items) { this.children.push(...items); }, replaceChildren() { this.children = []; }, remove() { this.removed = true; },
+    addEventListener(type, listener) { this.listeners[type] = listener; }, click() { this.clicked = true; }});
+  const els = new Map(); const get = id => { if (!els.has(id)) els.set(id, makeNode()); return els.get(id); };
+  const textOf = el => el.children.length ? el.children.map(textOf).join('') : (el.textContent || '');
+  const names = {audit_actions: {'object.upload': '上传文件', 'object.download': '下载文件'}, audit_outcomes: {'success': '成功', 'denied': '已拒绝'},
+                 audit_places: {maintenance: '维护任务', local: '本机操作'}, zones: {green: '绿区', red: '红区'}};
+  const plain = value => JSON.parse(JSON.stringify(value));   // vm 是另一个 realm，先归一化再比较
+  const calls = [], fetches = [], toasts = [], created = [], revoked = [];
+  let reply, fetchReply, resets = 0;
+  const body = makeNode();
+  const ctx = {$: get, state: {token: 't'}, portal: 'admin',
+    actionNames: names.audit_actions, auditOutcomes: names.audit_outcomes, zoneNames: names.zones, auditPlaces: names.audit_places,
+    api: async path => { calls.push(path); if (reply instanceof Error) throw reply; return reply; },
+    fetch: async (path, options) => { fetches.push(plain({path, options})); return fetchReply; },
+    URL: {createObjectURL: blob => { created.push(blob); return 'blob:sfss'; }, revokeObjectURL: url => revoked.push(url)},
+    URLSearchParams, setTimeout: fn => fn(), toast: message => toasts.push(message), showAuditDetail: () => {},
+    document: {createElement: () => makeNode(), body}};
+  get('#audit-filter-form').reset = () => { resets++; };
+  const line = marker => code.slice(code.indexOf(marker), code.indexOf('\n', code.indexOf(marker)));
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  vm.createContext(ctx);
+  vm.runInContext([line('function cell('), line('function actionButton(')].join('\n') + '\n' + line('function renderEvents(') + '\n' +
+    code.slice(code.indexOf('/* ---- 审计日志：筛选与导出'), code.indexOf('/* 通道规则表')), ctx);
+
+  // 取数：选项从词汇填充（按名称排序），表格与计数随之更新
+  const event = {timestamp: 1797000000, actor: 'alice', action: 'object.upload', outcome: 'success', source_zone: 'green', object_id: 'abcdef123456789', details: '{}'};
+  reply = {events: [event], filters: {}, limit: 500};
+  await ctx.loadAudit();
+  assert.deepEqual(calls, ['/v1/admin/audit']);
+  // 选项从词汇填充：先按名称排序，但这里只断言集合（中文排序的具体次序随环境，不该让测试依赖它）
+  assert.deepEqual(get('#audit-filter-action').children.slice(0, 1).map(option => [option.value, option.textContent]), [['', '全部']]);
+  assert.deepEqual(new Set(get('#audit-filter-action').children.map(option => option.value)), new Set(['', 'object.download', 'object.upload']));
+  assert.deepEqual(new Set(get('#audit-filter-outcome').children.map(option => [option.value, option.textContent])), new Set([['', '全部'], ['success', '成功'], ['denied', '已拒绝']]));
+  assert.deepEqual(new Set(get('#audit-filter-zone').children.map(option => option.value)), new Set(['', 'maintenance', 'local', 'green', 'red']));
+  const row = get('#admin-audit-rows').children[0];
+  assert.deepEqual(textOf(row.children[1]), 'alice'); assert.equal(textOf(row.children[2]), '上传文件');        // 名称来自词汇
+  assert.equal(textOf(row.children[5]), 'abcdef12'); assert.equal(textOf(row.children[6].children[0]), '查看原因 / 详情');
+  assert.equal(get('#audit-count').textContent, '1 条（最近的）；一次最多显示 500 条，更早的请缩小时间范围或导出');
+
+  // 筛选：表单里的条件变成查询串（起止时间换成纪元秒），提交后立即重新取数
+  get('#audit-filter-action').value = 'object.upload'; get('#audit-filter-actor').value = '  alice ';
+  get('#audit-filter-since').value = '2026-02-10T08:00'; get('#audit-filter-outcome').value = '';
+  reply = {events: [event], filters: {action: 'object.upload', actor: 'alice', since: Math.floor(new Date('2026-02-10T08:00').getTime() / 1000)}, limit: 500};
+  let applied = null;
+  get('#audit-filter-form').listeners.submit({preventDefault() { applied = true; }});
+  assert.equal(applied, true);
+  await settle();
+  const since = Math.floor(new Date('2026-02-10T08:00').getTime() / 1000);           // datetime-local 是浏览器的本地时间
+  assert.equal(calls.pop(), `/v1/admin/audit?action=object.upload&actor=alice&since=${since}`);   // 空的条件不进查询串；操作者去掉了首尾空格
+  assert.match(get('#audit-count').textContent, /^1 条（已按条件筛选）/);
+  assert.equal(get('#audit-filter-action').value, 'object.upload');                 // 重新填充选项后保留已选的条件
+
+  // 清除条件：回到没有条件的列表
+  reply = {events: [event], filters: {}, limit: 500};
+  get('#audit-filter-reset').listeners.click();
+  assert.deepEqual([plain(ctx.state.auditFilters), resets], [{}, 1]);
+  await settle();
+  assert.equal(calls.pop(), '/v1/admin/audit');
+  assert.match(get('#audit-count').textContent, /^1 条（最近的）/);
+
+  // 导出：同一组条件加 format=csv，不走 api()；令牌会话带 Authorization，Cookie 会话靠同源请求
+  ctx.state.auditFilters = {action: 'object.upload', actor: 'alice', until: ''};
+  fetchReply = {ok: true, blob: async () => 'CSV'};
+  await ctx.exportAudit();
+  assert.deepEqual(fetches.pop(), {path: '/v1/admin/audit?action=object.upload&actor=alice&format=csv',
+    options: {headers: {Accept: 'text/csv', Authorization: 'Bearer t', 'X-SFSS-Gateway-Role': 'admin'}, credentials: 'same-origin'}});
+  const link = body.children.pop();
+  assert.deepEqual([created, [link.href, link.clicked, link.removed], revoked], [['CSV'], ['blob:sfss', true, true], ['blob:sfss']]);
+  assert.match(link.download, /^sfss-audit-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.csv$/);
+  assert.equal(toasts.pop(), '审计日志已导出');
+  ctx.state.token = '';
+  await ctx.exportAudit();
+  assert.equal(fetches.pop().options.headers.Authorization, undefined);
+  // 后端拒绝（例如超过导出上限）：原因说给操作者听，按钮恢复可用
+  fetchReply = {ok: false, status: 413, json: async () => ({error: 'too many events for one export; narrow the filter'})};
+  await ctx.exportAudit();
+  assert.equal(toasts.pop(), 'too many events for one export; narrow the filter');
+  assert.equal([get('#audit-export').disabled, body.children.length, created.length].join('|'), 'false|1|2');   // 两次成功的导出各建了一个下载链接
+
+  // 取数失败：原因显示在表格里
+  reply = new Error('请求失败 (503)');
+  await ctx.loadAudit();
+  assert.deepEqual([textOf(get('#admin-audit-rows').children[0]), get('#admin-audit-rows').children[0].children[0].colSpan, get('#audit-count').textContent],
+    ['审计事件加载失败：请求失败 (503)', 7, '—']);
+  console.log('Audit log: filters go to the server as a query string, options come from the labels, CSV export shares the filters OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----
 
 // 2026-11 的导航改版删掉了三块表单/容器而脚本还在（上传来源白名单、外发通道规则、生效策略表），
