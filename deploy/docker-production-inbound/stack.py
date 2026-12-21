@@ -54,7 +54,8 @@ def _shared(name, path):
 
 MANAGE = _shared("sfss_manage", HERE / "manage.py")
 COMMON = _shared("sfss_deploy_common", HERE.parent / "deploy_common.py")
-DeployError, log, step, require, sh = COMMON.DeployError, COMMON.log, COMMON.step, COMMON.require, COMMON.sh
+DeployError, log, step, require, sh, explained = (COMMON.DeployError, COMMON.log, COMMON.step, COMMON.require, COMMON.sh,
+                                                   COMMON.explained)
 
 PUBLIC_ROLES = ("green", "red", "admin", "landing")       # 企业 CA 签发、由浏览器访问的证书
 ZONE_ROLES = ("green", "red", "admin")
@@ -222,8 +223,9 @@ class Stack:
         # data：交给 manage.sh 标准输入的内容（目前只有 smtp-password 的口令）。
         result = sh(["bash", HERE / "manage.sh", "--env", self.answers, command, *arguments], check=False, data=data)
         if result.returncode:
-            lines = (result.stdout + result.stderr).decode("utf-8", "replace").strip().splitlines()
-            raise DeployError(f"manage.sh {command} failed:\n    " + "\n    ".join(lines[-6:]))
+            # manage.sh 把原因作为最后一行 JSON 写在标准输出上；compose 的进度行在标准错误上、恰好排在最后。
+            # 原因永远放在最前，不让进度行把它挤掉。
+            raise DeployError(f"manage.sh {command} failed:\n    " + "\n    ".join(explained(result)))
         if not output:
             return None
         lines = [line for line in result.stdout.decode().splitlines() if line.startswith("{")]

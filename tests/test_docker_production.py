@@ -678,16 +678,16 @@ class ProductionDeploymentTests(unittest.TestCase):
                    "landing_green_cidrs": ["10.10.0.0/16"], "landing_red_cidrs": ["10.20.0.0/16"]}
         changed = {**current, "landing_red_cidrs": ["10.30.0.0/16", "10.31.0.0/16"]}
         replies = iter([current, {"status": "updated", "access_policy": changed}, changed])
+        rendered = {}                                       # 渲染那一刻用到的那份值（渲染结束后应答值恢复原样）
         with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
              patch.object(DEPLOY, "run", side_effect=fake), patch.object(deployment, "landing_enabled", return_value=True), \
-             patch.object(DEPLOY, "landing_config", return_value="landing {}") as landing, \
+             patch.object(DEPLOY, "landing_config", side_effect=lambda values, *_: rendered.update(values) or "landing {}"), \
              patch.object(deployment, "admin", side_effect=lambda *args: next(replies)) as admin:
             result = deployment.set_access_policy(landing_red="10.30.0.0/16, 10.31.0.0/16")
         self.assertEqual(("set-access-policy", "--data-dir", "/srv/sfss-inbound", "--landing-red-cidrs", "10.30.0.0/16,10.31.0.0/16"),
                          admin.call_args_list[1].args)                        # 只带给出的那一项
-        probed = landing.call_args.args[0]
         self.assertEqual(("10.10.0.0/16", "10.30.0.0/16,10.31.0.0/16"),                       # 渲染用合并后的名单
-                         (probed["LANDING_GREEN_CIDRS"], probed["LANDING_RED_CIDRS"]))
+                         (rendered["LANDING_GREEN_CIDRS"], rendered["LANDING_RED_CIDRS"]))
         self.assertEqual(["10.20.0.0/16"], result["before"]["landing_red_cidrs"])
 
     def test_set_access_policy_rolls_back_when_re_rendering_fails(self):
@@ -816,6 +816,69 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertEqual(fixture.first, json.loads((snapshot / "config" / "images.lock.json").read_text())["release_id"])
         self.assertIn(f"SFSS_RELEASE_ID={fixture.first}\n", (snapshot / "answers.env").read_text())
         self.assertEqual(0o600, (snapshot / "answers.env").stat().st_mode & 0o777)
+
+    def test_render_takes_the_recorded_access_policy_only_while_rendering(self):
+        """渲染以数据库记录为准，但记录只用于渲染：渲染之后 self.values 与应答文件一致，lock() 据此核对 compose.env。"""
+        deployment, lock, fake = self.access_policy_fixture()
+        self.initialized(deployment)
+        before = {key: deployment.values.get(key) for key in DEPLOY.Deployment.RECORDED_POLICY_KEYS}
+        recorded = {"recorded": True, "management_source_cidrs": ["10.9.0.0/16"],
+                    "green_portal_cidrs": ["10.11.14.0/24"], "landing_green_cidrs": [], "landing_red_cidrs": []}
+        with patch.object(deployment, "admin", return_value=recorded), patch.object(DEPLOY, "run", side_effect=fake):
+            deployment.render(lock)
+        self.assertIn("    allow 10.11.14.0/24;", (deployment.config / "green.conf").read_text())      # 网关按记录渲染
+        self.assertIn("SFSS_ADMIN_SOURCE_CIDRS=10.9.0.0/16\n", (deployment.config / "core.env").read_text())
+        self.assertEqual(before, {key: deployment.values.get(key) for key in before})                  # 应答值原样
+        self.assertTrue(deployment.compose_env_matches(lock), "compose.env is still the answers and the image lock")
+
+    def test_an_in_place_upgrade_works_after_the_access_policy_was_changed_on_the_host(self):
+        """改过白名单之后再原地升级（2026-12-21 在生产上失败的那一步）。
+
+        set-access-policy 把新名单记进数据库，应答文件里仍是部署时的初始值。升级先用应答值写出 compose.env，渲染时
+        再把数据库记录叠加到应答值上，随后 fingerprint() 里的 lock() 拿叠加后的值去核对 compose.env。此前渲染把记录
+        留在了 self.values 里，于是“compose.env differs from the reviewed answers …”，升级被回退。
+        """
+        fixture = self.upgrade_fixture()
+        deployment = fixture.deployment
+        recorded = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24", "10.9.0.0/16"],
+                    "green_portal_cidrs": ["10.11.14.0/24"], "landing_green_cidrs": [], "landing_red_cidrs": []}
+        calls, trace, backup = [], [], {"sha256": "c" * 64, "output": "/var/backups/sfss-inbound/upgrade.tar"}
+
+        def admin(*args):
+            calls.append(args[0])
+            return recorded if args[0] == "show-access-policy" else {"status": "ok", "sha256": "d" * 64}
+
+        def guarding(core=False):
+            # 真实的 lock() 只差 Docker：核对 compose.env 的那一句原样执行。
+            on_disk = json.loads(deployment.lock_path.read_text())
+            if not deployment.compose_env_matches(on_disk):
+                raise ValueError("compose.env differs from the reviewed answers and immutable image lock")
+            return on_disk
+
+        def seal():
+            # 夹具里没有信任包，封存清单只记 core.env 的摘要（真实清单还覆盖其余配置文件与秘密）。
+            (deployment.config / "deployment.lock.json").write_text(json.dumps({"core.env": DEPLOY.sha(deployment.config / "core.env")}))
+
+        with ExitStack() as stack:
+            patchers = self.upgrade_patches(fixture, trace, backup)
+            del patchers["fingerprint"]                                   # 封存用真的：核对就发生在它里面
+            patchers.update(lock=patch.object(deployment, "lock", side_effect=guarding), admin=patch.object(deployment, "admin", side_effect=admin),
+                            offline=patch.object(deployment, "offline"), pending=patch.object(deployment, "apply_pending_scanner_policy"),
+                            sealing=patch.object(deployment, "seal_configuration", side_effect=seal))
+            for patcher in patchers.values(): stack.enter_context(patcher)
+            result = deployment.upgrade_release(*self.candidate("REL-B", fixture.released))
+        self.assertEqual(("ok", fixture.second), (result["status"], result["release"]))
+        self.assertEqual(["show-access-policy", "config-fingerprint", "record-release-change"], calls)
+        core_env = (deployment.config / "core.env").read_text()
+        self.assertIn("SFSS_EXPECTED_CONFIG_SHA256=" + "d" * 64 + "\n", core_env)                # 真的封存了
+        self.assertIn("SFSS_ADMIN_SOURCE_CIDRS=10.20.10.0/24,10.9.0.0/16\n", core_env)           # 管理来源按记录渲染
+        self.assertEqual(DEPLOY.sha(deployment.config / "core.env"),
+                         json.loads((deployment.config / "deployment.lock.json").read_text())["core.env"])
+        self.assertIn("    allow 10.11.14.0/24;", (deployment.config / "green.conf").read_text())
+        self.assertEqual({"GREEN_PORTAL_CIDRS": "", "SFSS_ADMIN_SOURCE_CIDRS": "10.20.10.0/24"},   # 应答值没有被记录改写
+                         {key: deployment.values[key] for key in ("GREEN_PORTAL_CIDRS", "SFSS_ADMIN_SOURCE_CIDRS")})
+        fresh = DEPLOY.Deployment(self.answers)                        # 下一个进程（stack.sh up）核对的是同一份 compose.env
+        self.assertTrue(fresh.compose_env_matches(json.loads(fresh.lock_path.read_text())))
 
     def test_upgrade_release_refuses_anything_outside_its_envelope_before_touching_the_deployment(self):
         fixture = self.upgrade_fixture()

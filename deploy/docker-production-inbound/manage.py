@@ -419,7 +419,7 @@ class Deployment:
             observed = run(["docker", "image", "inspect", lock[name], "--format", "{{.Id}}"], capture=True)
             if lock.get(name + "_ID") != observed:
                 raise ValueError(f"local image identity changed: {name}")
-        if parse_env(self.compose_env) != self.compose_items(lock):
+        if not self.compose_env_matches(lock):
             raise ValueError("compose.env differs from the reviewed answers and immutable image lock")
         if core:
             effective = json.loads(self.compose("config", "--format", "json", capture=True))
@@ -511,6 +511,10 @@ class Deployment:
                 if effective["services"][name].get("ports"):
                     raise ValueError("core, blue ingress and scanner must have no host published ports")
         return lock
+
+    def compose_env_matches(self, lock):
+        """compose.env 必须恰好是“应答值 + 镜像锁”的内容。比较的是 self.values，所以它必须与应答文件一致（见 render）。"""
+        return parse_env(self.compose_env) == self.compose_items(lock)
 
     def save_lock(self, lock):
         self.config.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -908,7 +912,27 @@ for name in ('server.pem','server-key.pem'):
         self.save_lock(lock)
         return {"status":"ok", "operation":f"lock-{prefix.lower()}", "image":lock[f"{prefix}_IMAGE"]}
 
+    # 渲染期间才用数据库里的白名单记录覆盖的应答键；其余时间 self.values 必须与应答文件一致（见 render）。
+    RECORDED_POLICY_KEYS = ("SFSS_ADMIN_SOURCE_CIDRS", "LANDING_GREEN_CIDRS", "LANDING_RED_CIDRS",
+                            "GREEN_PORTAL_CIDRS", "RED_PORTAL_CIDRS")
+
     def render(self, lock):
+        """渲染网关与核心配置。白名单以数据库记录为准，但只在渲染期间叠加到应答值上。
+
+        self.values 必须始终与应答文件一致：lock() 用它核对 compose.env（“应答值 + 镜像锁”）。此前渲染把记录里的
+        名单留在 self.values 里，同一进程里随后再 lock()——原地升级的 fingerprint()——就会发现 compose.env 与“应答”
+        不一致而失败。只要数据库记录与应答文件里的初始值不同就会这样，也就是只要有人在主机上改过白名单
+        （2026-12-21 生产上如此：改过名单之后升级被回退，原因还被 compose 的进度行挤出屏幕）。
+        """
+        before = {key: self.values.get(key) for key in self.RECORDED_POLICY_KEYS}
+        try:
+            self._render(lock)
+        finally:
+            for key, value in before.items():
+                if value is None: self.values.pop(key, None)
+                else: self.values[key] = value
+
+    def _render(self, lock):
         # 网络访问白名单以数据库记录为准（只能在主机上用 set-access-policy 修改）；应答文件里的值只是
         # 全新部署的初始值。全新部署此时还没有数据库，直接使用应答文件。
         recorded = self.recorded_access_policy()

@@ -18,8 +18,11 @@ exactly what an operator hands over:
 Read from the running core before and after each change: accounts, sessions, files, both allowlists (the
 network access policy in the database and the upload source networks) and the audit log. One file is uploaded
 here by a service identity (platform administrators may not transfer files), so the check does not depend on the
-SSO flow having run. The access policy is first given a value that is in no answers file, so that the
-re-render is seen to follow the database record.
+SSO flow having run. The access policy is first given values that are in no answers file, so that the
+re-render is seen to follow the database record: a management source network, and a source network for the
+download portal. The portal list is the case that matters for an upgrade: it is one of the answers' values that
+render() overlays with the database record while compose.env is checked against the answers, and an upgrade
+after a portal list had been changed on the host was rolled back (2026-12-21).
 
 Everything follows the deployment direction (direction.py): the upload and download portals, the service-token
 permissions, the upload source key and the image tags of the two releases. On an outbound deployment a transfer
@@ -49,6 +52,7 @@ KIT = Path(__file__).resolve().parent.parent             # the installed release
 ACCOUNT = 'qa-release-upgrade'                           # a service identity: platform administrators may not transfer files
 FILENAME = 'release-upgrade-probe.txt'
 EXTRA = '10.255.255.0/24'           # a management source network that changes nothing on the host, as access_policy.py uses
+PORTAL = '10.255.254.0/24'          # a source network allowed to open the download portal; an answers value, unlike EXTRA
 UPGRADED, ROLLED_BACK = 'platform.release.upgraded', 'platform.release.rolled_back'
 MAIN = 'def main():\n    parser = argparse.ArgumentParser(description="SFSS foundation API")\n'
 EXIT = '    raise SystemExit("synthetic QA release: this core does not start")\n'
@@ -288,6 +292,10 @@ def verify(root, project, compose, override, env):
                 'core': core['SFSS_ADMIN_SOURCE_CIDRS'].split(','),
                 'sealed': recorded['core.env'] == hashlib.sha256((config / 'core.env').read_bytes()).hexdigest()}
 
+    def zone_gateway():
+        """The source networks the download portal's gateway allows, rendered from the database record."""
+        return sorted(re.findall(r'(?m)^ {0,4}allow ([^;]+);', (config / f'{download_zone}.conf').read_text()))
+
     def state(tokens):
         """What must survive a release change, read from the running core through the admin gateway, plus the
         file downloaded with the service tokens issued before the change."""
@@ -474,9 +482,13 @@ def verify(root, project, compose, override, env):
             'an image lock with a wrong digest was not refused', exit=code, output=output[-800:])
     passed("the installed release's kit and a wrong digest are both refused before anything changes")
 
-    # The access policy gets a value that is in no answers file, sealed as stack.sh set-access-policy seals it.
+    # The access policy gets values that are in no answers file, sealed as stack.sh set-access-policy seals it.
+    # The portal list is an answers value that render() overlays with the record while compose.env is checked
+    # against the answers: an upgrade after a portal list was changed on the host was rolled back on 2026-12-21.
     changed = list(original['management_source_cidrs']) + [EXTRA]
-    manage('set-access-policy', '--management-cidrs', ','.join(changed))
+    portal = list(original[f'{download_zone}_portal_cidrs']) + [PORTAL]
+    manage('set-access-policy', '--management-cidrs', ','.join(changed),
+           f'--{download_zone}-portal-cidrs', ','.join(portal))
     manage('fingerprint')
     backup = root / 'backup-before-upgrade.tar'
     began = time.monotonic()
@@ -501,6 +513,10 @@ def verify(root, project, compose, override, env):
     policy = rendered(working)
     require(policy == {'record': changed, 'gateway': sorted(changed), 'core': changed, 'sealed': True},
             'after the upgrade the access policy is not rendered from the database record and sealed', **policy)
+    portal_key = download_zone.upper() + '_PORTAL_CIDRS'
+    require(PORTAL in zone_gateway() and environment[portal_key] == ','.join(original[f'{download_zone}_portal_cidrs']),
+            'after the upgrade the portal list is not rendered from the database record, or compose.env no longer '
+            'holds the answers\' value', gateway=zone_gateway(), compose=environment.get(portal_key))
     require(backup.is_file() and hashlib.sha256(backup.read_bytes()).hexdigest() == upgraded['backup']['sha256'],
             'the data backup taken before the upgrade is missing or differs from its digest', backup=upgraded.get('backup'))
     snapshot = Path(upgraded['snapshot'])
@@ -508,7 +524,8 @@ def verify(root, project, compose, override, env):
             and json.loads((snapshot / 'config/images.lock.json').read_text())['release_id'] == installed['release_id'],
             'the snapshot of the previous release is not where upgrade-release reported it', snapshot=str(snapshot))
     passed("upgrade-release took the data backup and the snapshot of the previous release, swapped the core image, "
-           "changed the answers' release line, re-rendered from the database's access policy, resealed and passed the preflight")
+           "changed the answers' release line, re-rendered management and portal lists from the database's access "
+           "policy, resealed and passed the preflight")
 
     # 3. Started with the new release: what was there before is still there.
     began = time.monotonic()
@@ -594,13 +611,14 @@ def verify(root, project, compose, override, env):
     kept = state(tokens)
     run(dc + ['stop'])
     original_networks = list(original['management_source_cidrs'])
-    manage('set-access-policy', '--management-cidrs', ','.join(original_networks), release=working)
+    manage('set-access-policy', '--management-cidrs', ','.join(original_networks),
+           f'--{download_zone}-portal-cidrs', ','.join(original[f'{download_zone}_portal_cidrs']), release=working)
     manage('fingerprint', release=working)
     start(working)
     policy = rendered(working)
     require(policy == {'record': original_networks, 'gateway': sorted(original_networks),
-                       'core': original_networks, 'sealed': True},
-            'the access policy was not restored', **policy)
+                       'core': original_networks, 'sealed': True} and PORTAL not in zone_gateway(),
+            'the access policy was not restored', portal=zone_gateway(), **policy)
     current = state(tokens)
     survived(kept, current, 'after the access policy was restored', access=False)
     require(current['access']['management_source_cidrs'] == original_networks and running()[0] == working['id'],

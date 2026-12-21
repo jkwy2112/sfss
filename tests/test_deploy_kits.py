@@ -26,6 +26,7 @@ import urllib.parse
 import uuid
 from unittest.mock import patch
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -786,6 +787,33 @@ class StackTests(unittest.TestCase):
         with patch.object(STACK.os, "geteuid", return_value=0):
             with self.assertRaisesRegex(COMMON.DeployError, "nothing to change.*set-access-policy --help"):
                 stack.set_access_policy(None, None, None, True)                     # 校验在停服之前：什么都没碰
+
+    def test_a_failed_manage_command_shows_its_cause_not_the_compose_progress_lines(self):
+        """manage.sh 把原因写成标准输出的最后一行 JSON；compose 的进度行在标准错误上、恰好排在最后。此前取两个流
+        拼在一起的最后六行，屏幕上只剩“Container … Creating”（2026-12-21 生产上一次升级失败就这样把原因丢了）。"""
+        def failure(stdout, stderr):
+            stack = stack_fixture(self.root)
+            reply = SimpleNamespace(returncode=1, stdout=stdout.encode(), stderr=stderr.encode())
+            with patch.object(STACK, "sh", return_value=reply):
+                with self.assertRaises(COMMON.DeployError) as stopped:
+                    stack.manage("upgrade-release", "--image-lock", "x")
+            return str(stopped.exception)
+        progress = "".join(f" Container sfss-x-core-run-{n:012x} {state} \n" for n in range(4) for state in ("Creating", "Created"))
+        cause = ("release upgrade failed and was rolled back (the previous release is installed again); cause: "
+                 "compose.env differs from the reviewed answers and immutable image lock")
+        message = failure(json.dumps({"status": "error", "operation": "upgrade-release", "detail": cause}) + "\n", progress)
+        self.assertIn("manage.sh upgrade-release failed:\n    " + cause, message)      # 原因在最前
+        self.assertNotIn("Creating", message)
+        # 一次性容器自己写在标准错误上的报错跟在原因之后
+        message = failure(json.dumps({"status": "error", "detail": cause}) + "\n",
+                          progress + "sfss-admin: OperationError: SFSS data directory is in use\n")
+        self.assertTrue(message.endswith(cause + "\n    sfss-admin: OperationError: SFSS data directory is in use"), message)
+        # 没有 JSON 时给出最后的非进度行；只有进度行时原样给出（容器停在哪一步也是线索）
+        message = failure("", progress + "Traceback (most recent call last):\nValueError: boom\n")
+        self.assertTrue(message.endswith("ValueError: boom") and "Creating" not in message, message)
+        message = failure("", progress)
+        self.assertEqual(6, len(message.splitlines()) - 1, message)
+        self.assertIn("core-run-000000000003 Created", message)
 
     def test_access_policy_cli_options(self):
         with patch.object(STACK, "Stack") as factory:

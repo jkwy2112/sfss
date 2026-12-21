@@ -57,14 +57,49 @@ def environment():
     return values
 
 
+PROGRESS_LINE = re.compile(r"^\s*(?:Container|Network|Volume)\s+\S+\s+\S+\s*$")
+
+
+def failure_lines(result, limit=8):
+    """一条失败命令的输出里，最后几行中“是原因”的那些。
+
+    Docker Compose 的进度行（“ Container …-core-run-1a2b  Creating”）写在标准错误上，一条命令失败时往往正好排在
+    最后。有别的行时去掉进度行；只剩进度行时原样给出（容器停在哪一步也是线索）。
+    """
+    lines = (result.stdout + result.stderr).decode("utf-8", "replace").strip().splitlines()
+    said = [line for line in lines if not PROGRESS_LINE.match(line)]
+    return (said or lines)[-limit:]
+
+
+def explained(result, limit=6):
+    """manage.sh 这类命令失败时的说明：它写在标准输出最后一行 JSON 里的 detail 放在最前，其后是最多三行其它输出。
+
+    此前把标准输出和标准错误首尾相接再取最后几行：compose 的进度行在标准错误上，恰好把标准输出里的原因挤出
+    屏幕。2026-12-21 生产上一次原地升级失败，屏幕上只剩六行“Container … Creating / Created”。
+    """
+    lines = failure_lines(result, limit + 3)
+    details = []
+    for line in lines:
+        if not line.startswith("{"):
+            continue
+        try:
+            document = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(document, dict) and document.get("status") == "error" and str(document.get("detail") or "").strip():
+            details.append(str(document["detail"]).strip())
+    if not details:
+        return lines[-limit:]
+    return details + [line for line in lines if not line.startswith("{")][-3:]
+
+
 def sh(args, data=None, check=True, env=None):
     """运行一个外部命令并捕获输出。check=True 时失败会抛出带原因的 DeployError（附命令与输出的最后几行）。"""
     result = subprocess.run([str(item) for item in args], input=data, capture_output=True,
                             env=env or environment())
     if check and result.returncode:
-        lines = (result.stdout + result.stderr).decode("utf-8", "replace").strip().splitlines()
         raise DeployError(f"command failed ({result.returncode}): {' '.join(str(item) for item in args[:4])} ...\n    "
-                          + "\n    ".join(lines[-8:]))
+                          + "\n    ".join(failure_lines(result)))
     return result
 
 
