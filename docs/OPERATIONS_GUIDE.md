@@ -155,6 +155,12 @@ GBK / GB2312 编码的文本（Windows 工具导出的文件常见）能正常�
 
 **改网络访问白名单（主机命令）**
 
+全部选项和示例在服务器上看帮助，按五个名单分组，可以直接照抄：
+
+```bash
+./stack.sh --env /root/sfss-answers.env set-access-policy --help
+```
+
 五个名单可以分别改。只加减几个网段时用最省事的写法，不用重写整个名单：
 
 ```bash

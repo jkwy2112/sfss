@@ -68,6 +68,61 @@ ACCESS_LISTS = {"management": ("management-cidrs", "management_source_cidrs", "�
                 # 这两个名单决定哪些来源能打开门户本身（空 = 不限制）。
                 "green_portal": ("green-portal-cidrs", "green_portal_cidrs", "绿区门户允许访问的来源（空 = 不限制）"),
                 "red_portal": ("red-portal-cidrs", "red_portal_cidrs", "红区门户允许访问的来源（空 = 不限制）")}
+# set-access-policy 的帮助（2026-12-21）：此前的帮助是 16 个英文长选项——用法一栏占十几行、每个选项一句英文长话、
+# 没有示例，运维在服务器上看不全。分组标题和选项名都从 ACCESS_LISTS 生成，不会和实现走散。
+ACCESS_POLICY_USAGE = "%(prog)s [--yes] [名单选项 …]"
+ACCESS_POLICY_INTRO = (
+    "修改网络访问白名单（只能以 root 在本机执行；网页上只读）。\n"
+    "写入数据库 → 重新渲染网关与核心配置 → 重新封存 → 启动，服务中断约 1 到 2 分钟。\n"
+    "所有校验都在停服之前做：写错的值、要减的网段不在名单里、两个导向名单重叠、\n"
+    "管理台名单变空——都直接报错、保持现状。\n"
+    "网段写成 IP 或 CIDR（单个地址写 x.x.x.x/32），多个用逗号分隔。\n"
+    "按客户端的真实地址判断：中间有代理或地址转换时，填转换后的地址。\n"
+    "日常用“加网段 / 减网段”：没提到的名单和网段保持不变，不容易因为漏写把谁踢出去。")
+ACCESS_POLICY_EXAMPLES = r'''示例（$S 代表 "./stack.sh --env <应答文件>"，在发布包的工具目录里执行）：
+
+  S="./stack.sh --env <应答文件>"
+
+  # 先看现在的五个名单
+  $S access-policy
+
+  # 管理台：加一个地址
+  $S set-access-policy --add-management-cidrs 10.13.13.156/32
+
+  # 红区导向：去掉一个网段、加一个网段（其它名单不动）
+  $S set-access-policy --remove-landing-red-cidrs 10.11.15.0/24 \
+                       --add-landing-red-cidrs 10.13.15.0/24
+
+  # 让一个网段能打开绿区门户：导向名单和门户名单一起加（这两个名单通常填一样）
+  $S set-access-policy --add-landing-green-cidrs 10.11.16.0/24 \
+                       --add-green-portal-cidrs 10.11.16.0/24
+
+  # 红区门户：整体替换成这三个网段（必须写全）
+  $S set-access-policy --red-portal-cidrs \
+                       10.13.24.0/24,10.11.24.0/24,10.20.24.0/24
+
+  # 取消绿区门户的来源限制（空 = 不限制）
+  $S set-access-policy --green-portal-cidrs ""
+
+  # 用一条 ssh 命令远程执行（没有交互终端）时加 --yes
+  $S set-access-policy --yes --add-management-cidrs 10.13.13.156/32
+'''
+ACCESS_POLICY_REPLACE_HELP = {
+    "management": "整体替换：新的完整名单（不能为空）",
+    "landing_green": "整体替换：新名单（与红区导向不能重叠）",
+    "landing_red": "整体替换：新名单（与绿区导向不能重叠）",
+    "green_portal": '整体替换：新的完整名单；"" = 不限制',
+    "red_portal": '整体替换：新的完整名单；"" = 不限制',
+}
+
+
+class AccessPolicyHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """选项名最长的是 --remove-landing-green-cidrs 网段（连缩进 35 列）：说明从第 36 列开始，才能和选项名排在同一行。
+    80 列的终端里说明只剩 42 列（21 个汉字），每条说明都要短于这个数。"""
+
+    def __init__(self, prog, indent_increment=2, max_help_position=36, width=None):
+        super().__init__(prog, indent_increment, max_help_position, width)
+
 BLUE_COMMON_NAME = "blue-in-sfss.internal"       # 入站部署的蓝区内部主机名；出站部署是 blue-out-sfss.internal（见 manage.direction_profile）
 INTERNAL_FILES = {"blue": ("server.pem", "server-key.pem", "client-ca.pem", "client-ca.crl.pem"),
                   **{zone: ("client.pem", "client-key.pem", "blue-ca.pem", "blue-ca.crl.pem") for zone in ZONE_ROLES}}
@@ -679,9 +734,8 @@ class Stack:
         given = {"management": management, "landing_green": landing_green, "landing_red": landing_red,
                  "green_portal": green_portal, "red_portal": red_portal}
         require(any(value is not None for value in given.values()) or any(add.values()) or any(remove.values()),
-                "nothing to change: pass --management-cidrs / --landing-green-cidrs / --landing-red-cidrs / "
-                "--green-portal-cidrs / --red-portal-cidrs (whole lists), or --add-management-cidrs / "
-                "--remove-management-cidrs etc. (single networks)")
+                "nothing to change: 至少给出一个名单选项（加网段 --add-…、减网段 --remove-… 或整体替换 --<名单>-cidrs）；"
+                "写法和示例见 set-access-policy --help")
         # 所有校验都在停服之前做：命令行上的值不合法、要减的网段不在名单里、改完两个名单重叠、管理来源变空，
         # 都直接报错并保持现状，不让一次笔误白白造成一次重启。
         current = self.manage("show-access-policy", output=True)
@@ -841,19 +895,25 @@ COMMANDS = {
     "smtp-password": "设置或更换审批邮件的 SMTP 口令（只能在主机上执行；交互式输入两遍；写入私有文件，不用重启）",
     "revoke-local-password": "撤销一个账号的本地口令：--username <账号>（此后只能经企业 SSO 登录）",
     "access-policy": "显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段、各门户允许访问的来源；网页只读）",
-    "set-access-policy": "修改网络访问白名单（只能以 root 在本机执行）：五个名单都可以单独改——整体替换用 --management-cidrs / --landing-green-cidrs / --landing-red-cidrs / --green-portal-cidrs / --red-portal-cidrs，只加减几个网段用 --add-… / --remove-…；写入数据库、重新渲染并重启",
+    "set-access-policy": "修改网络访问白名单（仅 root：停服 → 写入数据库 → 重新渲染并封存 → 启动，中断约 1 到 2 分钟）。五个名单的加 / 减 / 整体替换写法和示例见 set-access-policy --help",
     "upgrade-release": "更换发布包而不重置数据（原地升级，只能以 root 在本机执行）：--image-lock <新发布包的 images.lock.json> --expected-sha256 <摘要>；停机备份、换核心镜像、重新渲染封存、启动并验证，未通过验证自动回退",
 }
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="SFSS V1 production deployment (inbound, outbound or bidirectional)",
+    parser = argparse.ArgumentParser(prog="stack.sh", description="SFSS V1 production deployment (inbound, outbound or bidirectional)",
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--env", required=True, help="literal answers file (see answers.production.env.example)")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     groups = {}
     for name, help_text in COMMANDS.items():
         sub = commands.add_parser(name, help=help_text, description=help_text)
+        if name == "set-access-policy":
+            # 用法一行、说明和示例原样输出：16 个选项在用法里排十几行，运维看不全。
+            # 顺序：用法 → 说明 → 示例（最要紧的先看到）→ 按名单分组的选项（当参考查）。
+            sub.description, sub.usage = ACCESS_POLICY_INTRO + "\n\n" + ACCESS_POLICY_EXAMPLES, ACCESS_POLICY_USAGE
+            sub.formatter_class = AccessPolicyHelpFormatter
+            sub._optionals.title = "通用选项"
         if name == "certs request":
             sub.add_argument("--regenerate-keys", action="store_true", help="discard existing private keys and generate new ones")
         if name == "certs import":
@@ -885,15 +945,13 @@ def main(argv=None):
             sub.add_argument("--backup-output", help="new absolute path of the data backup taken before the upgrade")
             sub.add_argument("--yes", action="store_true", help="apply without the interactive confirmation")
         if name == "set-access-policy":
-            sub.add_argument("--management-cidrs", help="comma-separated networks allowed to reach the management console and /admin on the landing entry")
-            sub.add_argument("--landing-green-cidrs", help="comma-separated source networks the landing entry sends to the green portal")
-            sub.add_argument("--landing-red-cidrs", help="comma-separated source networks the landing entry sends to the red portal (replaces the whole list)")
-            sub.add_argument("--green-portal-cidrs", help="comma-separated networks allowed to open the green portal itself; empty means no restriction (replaces the whole list)")
-            sub.add_argument("--red-portal-cidrs", help="comma-separated networks allowed to open the red portal itself; empty means no restriction (replaces the whole list)")
-            for list_name, (option, _field, _label) in ACCESS_LISTS.items():
-                sub.add_argument(f"--add-{option}", help=f"comma-separated networks to add to the {list_name.replace('_', ' ')} list; the rest of the list is kept")
-                sub.add_argument(f"--remove-{option}", help=f"comma-separated networks to remove from the {list_name.replace('_', ' ')} list; the rest of the list is kept")
-            sub.add_argument("--yes", action="store_true", help="apply without the interactive confirmation")
+            for list_name, (option, _field, label) in ACCESS_LISTS.items():
+                group = sub.add_argument_group(label)
+                group.add_argument(f"--add-{option}", metavar="网段", help="加网段（推荐）：其余不变")
+                group.add_argument(f"--remove-{option}", metavar="网段", help="减网段：要减的须在名单里")
+                group.add_argument(f"--{option}", metavar="网段", help=ACCESS_POLICY_REPLACE_HELP[list_name])
+            sub.add_argument("--yes", action="store_true",
+                             help="免确认（ssh 一条命令远程执行时必须加）")
         if " " in name:
             group, action = name.split()
             if group not in groups:

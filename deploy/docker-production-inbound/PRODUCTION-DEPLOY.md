@@ -279,7 +279,7 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 部署时（`deploy` → `initialize`）把应答文件里的值记入数据库作为初始值；此后**以数据库记录为准**，再改应答文件里的这几项不会生效。
 
 - 管理台「系统」→「传输配置」里的“访问来源”卡片只读显示这条记录，网页上没有任何修改入口。
-- 修改只能在服务器上以 root 执行，每次修改都记入审计日志：
+- 修改只能在服务器上以 root 执行，每次修改都记入审计日志。全部选项（五个名单各自的加、减、整体替换）和示例看命令自己的帮助，`./stack.sh --env <应答文件> set-access-policy --help`：
 
   ```bash
   ./stack.sh --env /root/sfss-answers.env access-policy                # 查看当前记录

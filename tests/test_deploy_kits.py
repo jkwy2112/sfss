@@ -734,6 +734,59 @@ class StackTests(unittest.TestCase):
             stack.access_policy()
         self.assertEqual([("show-access-policy", ())], calls)
 
+    def test_set_access_policy_help_is_readable_on_the_server(self):
+        """帮助是运维在服务器上的终端里看的（2026-12-21 重写）：一行用法、示例紧跟说明、选项按五个名单分组且各占一行，
+        80 列的终端里没有一行出界；示例里出现的每个选项都真实存在。此前是 16 个英文长选项：用法占十几行、没有示例。"""
+        def display_width(line):
+            import unicodedata
+            return sum(2 if unicodedata.east_asian_width(character) in "WF" else 1 for character in line)
+        output = io.StringIO()
+        with patch.dict(os.environ, {"COLUMNS": "80"}), contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as stopped:
+                STACK.main(["--env", "answers", "set-access-policy", "--help"])
+        self.assertEqual(0, stopped.exception.code)
+        help_text = output.getvalue()
+        lines = help_text.splitlines()
+        self.assertEqual(lines[0], "usage: stack.sh set-access-policy [--yes] [名单选项 …]")
+        self.assertEqual([], [line for line in lines if display_width(line) > 80], "every line fits an 80-column terminal")
+        self.assertNotIn("comma-separated", help_text)
+        self.assertLess(help_text.index("示例"), help_text.index("通用选项"), "the examples come before the list of options")
+        for _name, (option, _field, label) in STACK.ACCESS_LISTS.items():
+            group = help_text[help_text.index(label + ":"):]
+            group = group[:group.index("\n\n")] if "\n\n" in group else group
+            self.assertTrue(re.search(rf"^  --add-{option} 网段\s+加网段", group, re.M), label)
+            self.assertTrue(re.search(rf"^  --remove-{option} 网段\s+减网段", group, re.M), label)
+            self.assertTrue(re.search(rf"^  --{option} 网段\s+整体替换", group, re.M), label)   # 各占一行，和加 / 减在同一组里
+        self.assertTrue(re.search(r"^  --yes\s+免确认", help_text, re.M))
+        examples = help_text[help_text.index("示例"):help_text.index("通用选项")]
+        for command in ("$S access-policy",
+                        "$S set-access-policy --add-management-cidrs 10.13.13.156/32",
+                        "$S set-access-policy --remove-landing-red-cidrs 10.11.15.0/24 \\\n"
+                        "                       --add-landing-red-cidrs 10.13.15.0/24",
+                        "$S set-access-policy --add-landing-green-cidrs 10.11.16.0/24 \\\n"
+                        "                       --add-green-portal-cidrs 10.11.16.0/24",
+                        '$S set-access-policy --green-portal-cidrs ""',
+                        "$S set-access-policy --yes --add-management-cidrs 10.13.13.156/32"):
+            self.assertIn(command, examples)
+        offered = set(re.findall(r"^  (--[a-z-]+)", help_text[help_text.index("通用选项"):], flags=re.M))
+        expected = {"--yes"} | {flag for _n, (option, _f, _l) in STACK.ACCESS_LISTS.items()
+                                for flag in (f"--add-{option}", f"--remove-{option}", f"--{option}")}
+        self.assertEqual(expected, offered)            # 16 个选项：一个不少，一个不多
+        used = set(re.findall(r"(--[a-z][a-z-]*)", examples))
+        self.assertEqual(set(), used - offered - {"--env"}, "an example must not show an option that does not exist")   # --env 是 stack.sh 自己的
+        # 主命令列表里的说明只有一行，并指向这个命令自己的帮助
+        overview = io.StringIO()
+        with patch.dict(os.environ, {"COLUMNS": "80"}), contextlib.redirect_stdout(overview):
+            with self.assertRaises(SystemExit):
+                STACK.main(["--env", "answers", "--help"])
+        self.assertIn("写法和示例见 set-access-policy --help", overview.getvalue())
+
+    def test_giving_no_list_option_says_where_to_look(self):
+        stack = stack_fixture(self.root)
+        with patch.object(STACK.os, "geteuid", return_value=0):
+            with self.assertRaisesRegex(COMMON.DeployError, "nothing to change.*set-access-policy --help"):
+                stack.set_access_policy(None, None, None, True)                     # 校验在停服之前：什么都没碰
+
     def test_access_policy_cli_options(self):
         with patch.object(STACK, "Stack") as factory:
             self.assertEqual(0, STACK.main(["--env", "answers", "access-policy"]))
