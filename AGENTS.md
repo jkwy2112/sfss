@@ -116,6 +116,12 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 - 容器属主：核心/网关 UID 10001，Keycloak UID 1000。宿主侧不可读的目录（secrets、`state/tls` 里的私钥）只能经一次性特权容器查看或修改，不要在宿主上直接 chmod“修复”。
 - 冒烟夹具的测试证书只有两天有效：保留的实例过期后入口全断，而容器健康检查仍然全绿。
 
+## 安全审计
+
+- 2026-12-22 用 security-audit 技能做了第一次全量审计（单元复审模式，只读代码、不执行）。报告与基线在工作站的 `~/sfss-security-audit/run-1/`（`FINAL-REPORT.md`、`report/baseline.json`——基线列出还没修的缺陷，不进仓库）；下一次用 `plan-units.cjs --baseline <基线> --stale-only` 只复审改动过的单元。每条发现是模型的判断，动手前先读它引用的那一行。
+- 第一批修复（与运行中的生产相关、经复核确认的发现）随 `REL-2026.12.23-01` 发布，见 `docs/DOCKER_INBOUND_ACCEPTANCE.md`。**接入审批连接器或启用外发之前要做第二批**：连接器的监听（握手挪到连接线程、I/O 超时、连接数上限）、决定令牌明文（只存摘要会让重试时无法沿用同一个令牌，要连同连接器的幂等键一起设计）、IM 地址换绑后旧卡片作废、恢复演练的暂存副本、旧版网关安装脚本的几处。
+- 已知的覆盖缺口：规划器不审 `.inc` / `.template` / `.example`（网关的反向代理规则 `deploy/nginx/*-proxy.inc` 在其中）和超过大小上限的 `AGENTS.md`、`src/sfss/web/index.html`。审计代理跑在本机（不是容器），每个代理只有读、找、搜三种工具，先过自检（`delegate/run-agents.cjs --self-test`）。
+
 ## 关键文件
 
 | 文件 | 内容 |
