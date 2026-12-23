@@ -167,7 +167,7 @@ def detect_content(prefix: bytes, extra_signatures=()) -> DetectedType:
 
 
 def extension_conflicts(filename: str, detected: DetectedType, extra_extensions=None) -> bool:
-    suffix = Path(filename).suffix.lower()
+    suffix = Path(filename.rstrip(".")).suffix.lower()      # 结尾的圆点不算文件名的一部分
     extensions = dict(EXTENSIONS)
     if extra_extensions:
         extensions.update(extra_extensions)

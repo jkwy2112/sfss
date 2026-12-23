@@ -99,7 +99,11 @@ sed \
     "$REPO_DIR/deploy/nginx/${ZONE}-${SYS}.conf" > "$CONF"
 if [[ "$ZONE" == admin ]]; then
     [[ -n "$CIDR" ]] || die "admin 网关需要 --cidr <管理来源网段>"
-    sed -i "s#^\s*allow .*;#    allow $CIDR;#" "$CONF"
+    # 只替换服务器级的那一行（模板里写作 allow 10.20.10.0/24;）。此前的模式 ^\s*allow .*; 还会命中心跳 location 里的
+    # “allow 127.0.0.1; deny all;”，把 deny all 一并换掉：/__heartbeat 从此对任何来源开放。
+    sed -i "s#^    allow 10\.20\.10\.0/24;#    allow $CIDR;#" "$CONF"
+    grep -q "^    allow .*;$" "$CONF" || die "模板里的管理来源行没有找到：$CONF"
+    grep -A2 "^    location = /__heartbeat" "$CONF" | grep -q "deny all;" || die "心跳 location 丢了 deny all：$CONF"
 fi
 [[ -f "$CONF" ]] || die "模板缺失: $REPO_DIR/deploy/nginx/${ZONE}-${SYS}.conf"
 

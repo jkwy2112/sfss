@@ -241,7 +241,7 @@ document.addEventListener("DOMContentLoaded",async()=>{
 });
 $("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
-function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; state.storageAlert=null; state.configurationState=null; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); const banner=$("#storage-alert-banner");if(banner)banner.hidden=true; const configBanner=$("#config-state-banner");if(configBanner)configBanner.hidden=true; showLogin(); }
+function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; state.storageAlert=null; state.configurationState=null; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); const banner=$("#storage-alert-banner");if(banner)banner.hidden=true; const configBanner=$("#config-state-banner");if(configBanner)configBanner.hidden=true; showLogin(); if(typeof location!=="undefined"&&location.replace)location.replace(location.pathname); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
   // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。

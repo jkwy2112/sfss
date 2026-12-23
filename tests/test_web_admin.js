@@ -1038,6 +1038,9 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   const apiCode = code.slice(code.indexOf('async function api(path, options={}){'), code.indexOf('async function findSessionEntrance('));
   assert.match(apiCode, /data\.restart_required===true\) void refreshRuntimeState\(\)/);
   assert.match(code.slice(code.indexOf('function logout(){'), code.indexOf('\n', code.indexOf('function logout(){'))), /configBanner\.hidden=true/, 'it goes away when the administrator signs out');
+  // 退出登录后整页重载：上一位用户的管理数据不留在页面和模块状态里（2026-12 的安全审计）
+  assert.match(code.slice(code.indexOf('function logout(){'), code.indexOf('\n', code.indexOf('function logout(){'))), /location\.replace\(location\.pathname\)/,
+    'signing out reloads the page');
 
   // ---- 行为：假 DOM 里执行真实的渲染函数 ----
   const makeNode = () => ({hidden: false, value: '', textContent: '', className: '', children: [],

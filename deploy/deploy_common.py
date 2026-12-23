@@ -172,6 +172,21 @@ def write_private(path, text, mode=0o600):
     path.chmod(mode)
 
 
+def copy_private(source, destination, mode=0o600):
+    """把一份私钥复制到位：目标文件一创建就是这个权限，不跟随符号链接。
+
+    此前的写法是 shutil.copyfile 之后 chmod：文件在 open('wb') 时按进程掩码创建（通常是 0644），私钥已经写进去，
+    到 chmod 之间别的账号读得到；放进 0755 的目录时更是如此（2026-12 的安全审计）。目标已存在时原地改写。
+    """
+    source, destination = Path(source), Path(destination)
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    with open(source, "rb") as original, os.fdopen(descriptor, "wb") as target:
+        shutil.copyfileobj(original, target)
+        target.flush()
+        os.fsync(target.fileno())
+    destination.chmod(mode)
+
+
 # ---------------------------------------------------------------------------
 # 主机
 # ---------------------------------------------------------------------------
@@ -559,8 +574,7 @@ def install_server_certificate(directory, pem, key):
             f"a different certificate is already installed in {directory}; use the kit's renew command to replace it")
     (directory / "server.pem").write_text(pem)
     (directory / "server.pem").chmod(0o644)
-    shutil.copyfile(key, directory / "server-key.pem")
-    (directory / "server-key.pem").chmod(0o600)
+    copy_private(key, directory / "server-key.pem")
 
 
 # ---------------------------------------------------------------------------

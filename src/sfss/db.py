@@ -867,9 +867,13 @@ class Store:
         row = self.one("SELECT value FROM system_config WHERE key=?", (key,))
         return row["value"] if row else default
 
+    @staticmethod
+    def config_statements(items, actor: str):
+        """一组 system_config 写入的语句（与 set_config 同一条 UPSERT），给调用方放进它自己的带审计事务里。"""
+        now = int(time.time())
+        return [("INSERT INTO system_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+                 (key, value, now, actor)) for key, value in items]
+
     def set_config(self, key: str, value: str, actor: str):
-        self.execute(
-            "INSERT INTO system_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
-            (key, value, int(time.time()), actor),
-        )
+        self.execute(*self.config_statements([(key, value)], actor)[0])

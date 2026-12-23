@@ -20,6 +20,7 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -213,11 +214,16 @@ def write_merge_marker(target: sqlite3.Connection, anchors: dict, counts: dict) 
 
 
 def backup(sources, backup_dir: Path) -> None:
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    # 两份生产数据库的完整副本：目录 0700、文件一创建就是 0600。此前按进程掩码创建（0644），主机上任何账号都读得到
+    # 红区文件名、审批记录和口令哈希（2026-12 的安全审计）。
+    backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    backup_dir.chmod(0o700)
     for source in sources:
         copy = backup_dir / source.name
         refuse_if(copy.exists(), f"backup already exists: {copy}; refusing to overwrite")
-        shutil.copyfile(source, copy)
+        descriptor = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with open(source, "rb") as original, os.fdopen(descriptor, "wb") as target:
+            shutil.copyfileobj(original, target)
         original = hashlib.sha256(source.read_bytes()).hexdigest()
         copied = hashlib.sha256(copy.read_bytes()).hexdigest()
         refuse_if(original != copied, f"backup checksum mismatch for {source.name}")

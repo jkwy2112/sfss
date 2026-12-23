@@ -11,7 +11,7 @@ import secrets
 import ssl
 import time
 from pathlib import Path
-from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 def relay_signature(key: str, timestamp: str, nonce: str, body: bytes) -> str:
@@ -19,12 +19,21 @@ def relay_signature(key: str, timestamp: str, nonce: str, body: bytes) -> str:
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def relay_opener(settings):
-    """到审批中继 / 连接器的 HTTPS 客户端：校验服务端证书、出示客户端证书，不使用环境里的代理设置。"""
+    """到审批中继 / 连接器的 HTTPS 客户端：校验服务端证书、出示客户端证书，不使用环境里的代理设置。
+
+    不跟随重定向：此前保留着 urllib 默认的重定向处理器，连接器（或冒充它的中间人）回一个 3xx，核心就会带着
+    mTLS 客户端证书去连它指定的任何地址（2026-12 的安全审计）。现在 3xx 与其它非 2xx 一样当作失败。
+    """
     context = ssl.create_default_context(cafile=settings.approval_relay_ca_file)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(settings.approval_relay_client_cert, settings.approval_relay_client_key)
-    return build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+    return build_opener(ProxyHandler({}), HTTPSHandler(context=context), _NoRedirect())
 
 
 def relay_post(settings, body: bytes, headers: dict) -> bytes:

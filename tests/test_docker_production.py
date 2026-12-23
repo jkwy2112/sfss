@@ -1601,6 +1601,76 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(archive.read_bytes(), b"irrelevant archive")
 
+    def test_a_restore_drill_stages_the_archive_privately_and_removes_it_afterwards(self):
+        """恢复演练的暂存副本：目录 0700、归档一创建就是 0400，演练成功或失败之后都删掉。此前目录 0755、归档按进程
+        掩码写成 0644 再 chmod，整份数据库（含还没用过的决定令牌）在复制期间全局可读，演练完也没有人删这个目录
+        （2026-12 的安全审计）。"""
+        deployment, lock = self.locked_deployment()
+        lock["CORE_IMAGE"] = "sha256:" + "9" * 64
+        deployment.save_lock(lock)
+        deployment.state.mkdir(parents=True, exist_ok=True)
+        archive = self.root / "backup.tar"
+        archive.write_bytes(b"a consistent backup")
+        seen = []
+
+        def fake(args, **kwargs):
+            for item in args:
+                value = str(item)
+                if value.startswith("type=bind,src=") and "archive.tar" in value:      # 每次用到暂存归档时它的目录与权限
+                    staged = Path(value[len("type=bind,src="):].split(",")[0])
+                    seen.append((DEPLOY.stat.S_IMODE(staged.parent.stat().st_mode), DEPLOY.stat.S_IMODE(staged.stat().st_mode)))
+            return '{"status": "ok"}' if kwargs.get("capture") else ""
+
+        def failing(args, **kwargs):
+            if "restore" in [str(item) for item in args] and kwargs.get("capture"):
+                raise subprocess.CalledProcessError(1, args)
+            return fake(args, **kwargs)
+        with patch.object(deployment, "lock", return_value=lock), patch.object(deployment, "offline"), \
+             patch.object(DEPLOY.os, "umask", return_value=0o022):
+            with patch.object(DEPLOY, "run", side_effect=fake):
+                result = deployment.restore(str(archive), DEPLOY.sha(archive), str(self.root / "restored"))
+            self.assertEqual("ok", result["verification"]["status"])
+            self.assertEqual({(0o700, 0o400)}, set(seen))
+            self.assertEqual([], list((deployment.state / "restore-inputs").iterdir()))
+            with patch.object(DEPLOY, "run", side_effect=failing):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    deployment.restore(str(archive), DEPLOY.sha(archive), str(self.root / "restored-again"))
+            self.assertEqual([], list((deployment.state / "restore-inputs").iterdir()))     # 中途失败也不留下副本
+
+    def test_the_bootstrap_administrators_come_from_the_answers_only(self):
+        """应答里省略 SFSS_BOOTSTRAP_ADMINS 时，渲染出的配置里它是空的：环境示例里的占位账号不能因为应答里没有这一项
+        就成为引导管理员（首次经 SSO 登录即是平台管理员）（2026-12 的安全审计）。"""
+        deployment, lock, fake, base, tls = self.prepare_fixture()
+        deployment.values.pop("SFSS_BOOTSTRAP_ADMINS")
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY, "run", side_effect=fake):
+            deployment.render(lock)
+            core = dict(line.split("=", 1) for line in (deployment.config / "core.env").read_text().splitlines())
+            self.assertEqual("", core["SFSS_BOOTSTRAP_ADMINS"])
+            deployment.values["SFSS_BOOTSTRAP_ADMINS"] = " ops-admin , ops-second"
+            deployment.render(lock)
+            core = dict(line.split("=", 1) for line in (deployment.config / "core.env").read_text().splitlines())
+            self.assertEqual("ops-admin,ops-second", core["SFSS_BOOTSTRAP_ADMINS"])
+        for example in ("sfss.env.example", "sfss-inbound.env.example", "sfss-outbound.env.example", "sfss-bidirectional.env.example"):
+            self.assertNotIn("sfss-admin@example.internal", (ROOT / "deploy" / example).read_text(), example)
+
+    def test_prepare_copies_tls_private_keys_with_their_final_mode_from_the_start(self):
+        """prepare() 把网关的 TLS 私钥复制进 0755 的目录：私钥一创建就是 0400（证书 0444），不是先按进程掩码写成 0644、
+        等后面的一次性容器再改——那一步失败或被打断，私钥就一直全局可读（2026-12 的安全审计）。"""
+        deployment, lock, fake, base, tls = self.prepare_fixture()
+        seen = []
+
+        def watch(args, **kwargs):
+            if any("/state/tls" in str(item) and "rglob" in str(item) for item in args):    # 改属主与权限的那个容器启动之前
+                seen.extend((path.name, DEPLOY.stat.S_IMODE(path.stat().st_mode))
+                            for path in sorted((deployment.state / "tls").rglob("*")) if path.is_file())
+            return fake(args, **kwargs)
+        with patch.object(deployment, "lock", return_value=lock), patch.object(DEPLOY.os, "umask", return_value=0o022), \
+             patch.object(DEPLOY, "run", side_effect=watch) as run:
+            self.assertEqual("ok", deployment.prepare()["status"])
+        self.assertTrue(seen)
+        self.assertEqual({0o400}, {mode for name, mode in seen if "key" in name})
+        self.assertEqual({0o444}, {mode for name, mode in seen if "key" not in name})
+
 
 SMOKE = ROOT / "deploy/docker-production-inbound/smoke-test"
 SMOKE_DIRECTION = importlib.util.module_from_spec(

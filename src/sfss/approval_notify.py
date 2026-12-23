@@ -40,6 +40,10 @@ class Undeliverable(Exception):
 
 def channel_for(store, username: str, enabled: Dict) -> Tuple[str, str, str]:
     """挑出这个账号的通知渠道，返回 (渠道, 地址类型, 地址)；发不出就抛 Undeliverable。"""
+    account = store.one("SELECT enabled, principal_type FROM users WHERE username=?", (username,))
+    if not account or not account["enabled"] or account["principal_type"] != "human":
+        # 排队之后才被停用的账号：到此为止，不签发决定令牌（令牌在挑好渠道之后才生成）
+        raise Undeliverable("该账号已停用，通知不再发出")
     profile = approval_workflow.notify_profile(store, username)
     email = profile["email"]
     addresses = {

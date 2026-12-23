@@ -409,8 +409,7 @@ class Stack:
             target = self.tls_input / role
             target.mkdir(parents=True, exist_ok=True, mode=0o755)
             for name, source in files.items():
-                shutil.copyfile(source, target / name)
-                (target / name).chmod(0o600 if "key" in name else 0o644)
+                COMMON.copy_private(source, target / name, 0o600 if "key" in name else 0o644)   # 私钥一创建就是 0600
         log("internal PKI installed into " + str(self.tls_input))
         log(f"CA private keys are kept in {self.keystore / 'internal'}; back them up with the deployment secrets")
 
@@ -420,8 +419,7 @@ class Stack:
         self.deploy_tls(layout, "internal-mtls")
         for role, files in layout.items():
             for name, source in files.items():
-                shutil.copyfile(source, self.tls_input / role / name)
-                (self.tls_input / role / name).chmod(0o600 if "key" in name else 0o644)
+                COMMON.copy_private(source, self.tls_input / role / name, 0o600 if "key" in name else 0o644)
 
     # ---- deploy ----------------------------------------------------------
     def deploy(self, offline_images=False, image_lock=None, expected_sha256=None):
@@ -593,8 +591,7 @@ class Stack:
         plan = {}
         for role, entries in files.items():
             for name, source in entries.items():
-                shutil.copyfile(source, history / f"{role}__{name}")
-                (history / f"{role}__{name}").chmod(0o600)
+                COMMON.copy_private(source, history / f"{role}__{name}", 0o600)
                 plan.setdefault(role, {})[name] = 0o400 if "key" in name else 0o444
         installed = sh(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
                         "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE",
@@ -632,8 +629,7 @@ class Stack:
                         f"renew-{role}", history=staging)
         # 部署成功后同步 TLS 输入目录，避免以后重新部署时仍使用旧证书。
         for name, mode in (("server.pem", 0o644), ("server-key.pem", 0o600)):
-            shutil.copyfile(staging / name, self.tls_input / role / name)
-            (self.tls_input / role / name).chmod(mode)
+            COMMON.copy_private(staging / name, self.tls_input / role / name, mode)
 
     def start(self):
         self.manage("up", output=True)

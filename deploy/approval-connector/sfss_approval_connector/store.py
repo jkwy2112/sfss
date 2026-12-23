@@ -155,3 +155,6 @@ class Store:
             # 处理完、过期超过一天的决定与绑定记录只留状态，不再带令牌
             self._db.execute("UPDATE notices SET state='closed', lines='[]' WHERE state IN ('decided','failed') "
                              "AND expires_at>0 AND expires_at<?", (now - 86400,))
+            # 过了审批时限、还没处理的通知同样作废（令牌随通知一起失效，正文不再保留）
+            self._db.execute("UPDATE notices SET state='closed', lines='[]' WHERE state IN ('registered','delivered') "
+                             "AND expires_at>0 AND expires_at<?", (now,))

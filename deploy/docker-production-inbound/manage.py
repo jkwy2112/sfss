@@ -216,6 +216,17 @@ def run(args, *, capture=False):
     return result.stdout.strip() if capture else None
 
 
+def copy_key(source, destination, mode):
+    """复制一个 TLS 文件：私钥一创建就是 0400（证书 0444）。
+
+    此前 shutil.copyfile 按进程掩码写出 0644，放进 0755 的目录，要到后面的一次性容器才改成 0400；中途失败或被打断，
+    私钥就一直全局可读（2026-12 的安全审计）。目标必须不存在，不跟随符号链接。
+    """
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with open(source, "rb") as original, os.fdopen(descriptor, "wb") as target:
+        shutil.copyfileobj(original, target)
+
+
 def sha(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
@@ -979,6 +990,9 @@ for name in ('server.pem','server-key.pem'):
             if key in self.values and self.values[key] != value:
                 raise ValueError(f"deployment invariant cannot be overridden: {key}")
         source.update({key:value for key,value in self.values.items() if key.startswith("SFSS_")})
+        # 引导管理员只来自应答文件（没填就是空）：环境示例里的占位账号不能因为应答里没有这一项而成为引导管理员
+        # （2026-12 的安全审计）。
+        source["SFSS_BOOTSTRAP_ADMINS"] = ",".join(bootstrap)
         source.update(fixed)
         sso = self.sso_settings()
         if str(source.get("SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "")).lower() in {"1", "true", "yes"}:
@@ -1082,7 +1096,7 @@ for name in ('server.pem','server-key.pem'):
             destination.mkdir(parents=True, mode=0o755)
             destination.chmod(0o755)          # 网关以服务账号运行，必须能进入该目录；不受调用方文件掩码影响
             for name in names:
-                shutil.copyfile(regular(tls / role / name), destination / name)
+                copy_key(regular(tls / role / name), destination / name, 0o400 if "key" in name else 0o444)
         secrets_existed = self.secrets.exists()
         self.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
         script = '''import os,secrets,stat
@@ -1988,37 +2002,41 @@ print(json.dumps(result,sort_keys=True))
         if sha(source) != expected_sha256:
             raise ValueError("backup SHA-256 does not match the trusted expected value")
         # Copy into a new UID10001 private job directory, never alter archive input.
+        # 暂存目录只有 root 能进、归档一创建就是 0400：此前目录 0755、归档先按进程掩码写成 0644 再 chmod，整份
+        # 数据库（含还没用过的决定令牌）在复制期间全局可读，演练完也没有人删这个目录（2026-12 的安全审计）。
         scratch = self.state / "restore-inputs" / uuid.uuid4().hex
-        scratch.mkdir(parents=True, mode=0o755)
+        scratch.mkdir(parents=True, mode=0o700)
         staged = scratch / "archive.tar"
-        shutil.copyfile(source, staged)
-        os.chmod(staged, 0o400)
+        copy_key(source, staged, 0o400)
         run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
              "--cap-add", "CHOWN", "--mount", f"type=bind,src={staged},dst=/archive", lock["PYTHON_IMAGE"],
              "python", "-c", "import os; os.chown('/archive',10001,10001)"])
-        self.prepare_new_directory(destination)
-        args = ["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700",
-                "--mount", f"type=bind,src={staged},dst=/archive.tar,readonly", "--mount", f"type=bind,src={destination},dst=/srv",
-                "--entrypoint", "sfss-admin", lock["CORE_IMAGE"]]
-        result = json.loads(run([*args, "restore", "--archive", "/archive.tar", "--target", self.data_dir,
-                                 "--expected-sha256", expected_sha256], capture=True))
-        if "S3_IMAGE" in lock:
-            # S3 部署的备份只含数据库与本地状态；载荷仍在对象存储里。恢复演练必须在能访问
-            # 该对象存储的部署网络上校验，否则会把“存储不可达”误判成备份损坏。
-            self.compose("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio")
-            try:
-                verification = json.loads(self.compose(
-                    "run", "--rm", "--no-deps", "--volume", f"{destination}:/restore:ro", "--entrypoint", "sfss-admin",
-                    "core", "verify", "--data-dir", "/restore/" + Path(self.data_dir).name, capture=True))
-            finally:
-                self.compose("stop", "minio")
-        else:
-            verification = json.loads(run([*args, "verify", "--data-dir", self.data_dir], capture=True))
-        # 恢复的目标是容器里的数据目录（/srv/sfss-<方向>，双向是不带后缀的 /srv/sfss）；destination 挂在容器的 /srv，
-        # 所以数据树在主机上是 destination 下以数据目录的名字命名的目录，校验时把同一个目录挂在 /restore 下再读一遍。
-        return {**result, "output":str(destination / Path(self.data_dir).name), "verification":verification,
-                "source_data_preserved":True, "source_archive_sha256":sha(source)}
+        try:
+            self.prepare_new_directory(destination)
+            args = ["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+                    "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700",
+                    "--mount", f"type=bind,src={staged},dst=/archive.tar,readonly", "--mount", f"type=bind,src={destination},dst=/srv",
+                    "--entrypoint", "sfss-admin", lock["CORE_IMAGE"]]
+            result = json.loads(run([*args, "restore", "--archive", "/archive.tar", "--target", self.data_dir,
+                                     "--expected-sha256", expected_sha256], capture=True))
+            if "S3_IMAGE" in lock:
+                # S3 部署的备份只含数据库与本地状态；载荷仍在对象存储里。恢复演练必须在能访问
+                # 该对象存储的部署网络上校验，否则会把“存储不可达”误判成备份损坏。
+                self.compose("up", "-d", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "180", "minio")
+                try:
+                    verification = json.loads(self.compose(
+                        "run", "--rm", "--no-deps", "--volume", f"{destination}:/restore:ro", "--entrypoint", "sfss-admin",
+                        "core", "verify", "--data-dir", "/restore/" + Path(self.data_dir).name, capture=True))
+                finally:
+                    self.compose("stop", "minio")
+            else:
+                verification = json.loads(run([*args, "verify", "--data-dir", self.data_dir], capture=True))
+            # 恢复的目标是容器里的数据目录（/srv/sfss-<方向>，双向是不带后缀的 /srv/sfss）；destination 挂在容器的 /srv，
+            # 所以数据树在主机上是 destination 下以数据目录的名字命名的目录，校验时把同一个目录挂在 /restore 下再读一遍。
+            return {**result, "output":str(destination / Path(self.data_dir).name), "verification":verification,
+                    "source_data_preserved":True, "source_archive_sha256":sha(source)}
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)       # 演练用完就删，不把一份完整的数据库留在目录里
 
     def operate(self, command, output=None, offline_images=False, compose_override=None):
         if compose_override and command not in ("apply-clamav", "enable-s3"):

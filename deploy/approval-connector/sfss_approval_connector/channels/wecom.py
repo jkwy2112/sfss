@@ -242,7 +242,7 @@ class WeComChannel(Channel):
         text = str(((body.get("text") or {}).get("content") or "").strip())
         if not address or not text or len(text) > 4000:
             return
-        threading.Thread(target=self._answer, args=(sink, address, text), name="wecom-answer", daemon=True).start()
+        self.answer_in_background(sink, address, text, self._logger)
 
     def _answer(self, sink, address: str, text: str) -> None:
         try:

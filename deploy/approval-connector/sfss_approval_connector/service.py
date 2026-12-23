@@ -176,7 +176,10 @@ class Connector:
 
     def page_result(self, token: str) -> Tuple[str, str]:
         notice = self.notice(token)
-        if not notice or notice["state"] in ("closed", "failed"):
+        # 过了审批时限的通知在处理页上也不再显示：此前只有提交决定时才看时限，过期的页面一直能看到
+        # 这份申请的文件名、摘要和审批人（2026-12 的安全审计）。
+        expired = bool(notice and notice["expires_at"] and notice["expires_at"] < int(self.clock()))
+        if not notice or notice["state"] in ("closed", "failed") or expired:
             return "invalid", "链接无效或已失效。"
         if notice["state"] == "decided":
             row = self.store.one("SELECT decision, comment FROM decisions WHERE token=? AND state='sent' "

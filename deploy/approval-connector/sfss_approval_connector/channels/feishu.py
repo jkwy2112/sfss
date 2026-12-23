@@ -207,7 +207,7 @@ class FeishuChannel(Channel):
             text = ""
         if not address or not text or len(text) > 4000:
             return None
-        threading.Thread(target=self._answer, args=(sink, address, text), name="feishu-answer", daemon=True).start()
+        self.answer_in_background(sink, address, text, self._logger)
         return None
 
     def _answer(self, sink, address: str, text: str) -> None:

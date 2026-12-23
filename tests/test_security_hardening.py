@@ -3,8 +3,12 @@
 每一条都对应审计报告（~/sfss-security-audit/run-1/FINAL-REPORT.md）里一条经复核确认的发现；
 撤回对应的修复时，用例应当失败。
 """
+import hashlib
 import io
+import inspect
 import json
+import tempfile
+import threading
 import tempfile
 import time
 import unittest
@@ -13,8 +17,9 @@ from dataclasses import replace
 from email.message import Message
 from pathlib import Path
 from types import MethodType
+from unittest.mock import patch
 
-from sfss import approval_workflow
+from sfss import approval_workflow, notify_email
 from sfss import server as server_module
 from sfss.auth import AuthenticationError, LocalAuthenticator, PersistentSessions
 from sfss.auth_sso import OIDCClient
@@ -420,3 +425,174 @@ class RoleTransferTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotificationRevocationTests(unittest.TestCase):
+    """IM 地址或邮箱变了，已送出的决定卡片和链接作废；已停用的审批人不再收到带决定令牌的通知（2026-12 的安全审计）。"""
+    request = test_http.HttpTest.request
+    admin_token = test_http.HttpTest.admin_token
+    restart_with = test_http.HttpTest.restart_with
+    tearDown = test_http.HttpTest.tearDown
+    admin = test_approval_workflow.ApprovalWorkflowTests.admin
+    configure = test_approval_workflow.ApprovalWorkflowTests.configure
+    workflow_body = test_approval_workflow.ApprovalWorkflowTests.workflow_body
+    use_workflow = test_approval_workflow.ApprovalWorkflowTests.use_workflow
+    submit = test_approval_workflow.ApprovalWorkflowTests.submit
+    notifications = test_approval_workflow.ApprovalWorkflowTests.notifications
+
+    def setUp(self):
+        test_http.HttpTest.setUp(self)
+        for token, name in test_approval_workflow.TOKENS.items():
+            self.service.store.ensure_user(name)
+            self.auth.tokens[token] = name
+        self.service.store.execute("UPDATE users SET email='one@example.internal' WHERE username='approver1'")
+        self.service.store.execute("UPDATE users SET email='two@example.internal' WHERE username='approver2'")
+
+    def tokens(self, transfer_id):
+        """每个收件人手里那封已送出通知上的决定令牌。"""
+        return {row["recipient"]: row["token"] for row in self.notifications(transfer_id)}
+
+    def mail(self):
+        self.use_workflow(email={"notify": True, "host": "127.0.0.1", "port": 2525, "sender": "sfss@example.internal"})
+
+    def deliver(self):
+        """把排队的邮件真的发出去（发信函数换成记录器）：通知行上于是有了令牌和发送时间。"""
+        with tempfile.TemporaryDirectory() as folder:
+            secret = Path(folder) / "smtp-password"
+            secret.write_text(notify_email.password_file("127.0.0.1", 2525, "mail-secret"))
+            secret.chmod(0o600)
+            self.restart_with(replace(self.service.settings, smtp_password_file=str(secret)))
+            with patch.object(notify_email, "send", lambda *args: None):
+                self.service.store.execute("UPDATE approval_notifications SET next_attempt_at=0")
+                self.service.service_approvals(int(time.time()) + 120)
+
+    def test_changing_an_approvers_e_mail_voids_the_links_sent_to_the_old_one(self):
+        self.mail()
+        _, transfer = self.submit()
+        self.deliver()
+        self.assertEqual({"approver1", "approver2"}, set(self.tokens(transfer["id"])))
+        self.assertTrue(all(self.tokens(transfer["id"]).values()), self.tokens(transfer["id"]))
+        status, _ = self.admin("PUT", "/v1/admin/users/approver1", {"email": "one@example.internal"})      # 原样保存：不作废
+        self.assertEqual((200, True), (status, bool(self.tokens(transfer["id"])["approver1"])))
+        status, _ = self.admin("PUT", "/v1/admin/users/approver1", {"email": "new@example.internal"})
+        self.assertEqual(200, status)
+        after = self.tokens(transfer["id"])
+        self.assertEqual(("", True), (after["approver1"], bool(after["approver2"])))        # 发到旧邮箱的链接作废，别人的不受影响
+        self.assertEqual("pending_approval", self.service.get_outbound(transfer["id"])["state"])
+
+    def test_rebinding_an_im_address_voids_the_cards_sent_to_the_old_one(self):
+        self.use_workflow(levels=TWO_LEVELS)
+        _, transfer = self.submit()
+        for recipient, token in (("approver1", "t" * 32), ("approver2", "u" * 32)):        # 假装卡片已经送到企业微信
+            self.service.store.execute("UPDATE approval_notifications SET sent_at=1, token=?, channel='wecom' WHERE recipient=?",
+                                       (token, recipient))
+        self.service.store.execute("UPDATE users SET wecom_userid='old-account' WHERE username='approver1'")
+        status, _ = self.admin("PUT", "/v1/admin/users/approver1", {"wecom_userid": "old-account"})       # 原样保存
+        self.assertEqual((200, "t" * 32), (status, self.tokens(transfer["id"])["approver1"]))
+        status, _ = self.admin("PUT", "/v1/admin/users/approver1", {"feishu_userid": "feishu-new", "notify_channel": "feishu"})
+        self.assertEqual("t" * 32, self.tokens(transfer["id"])["approver1"])                              # 飞书的地址与通知方式：不动企业微信的卡片
+        status, _ = self.admin("PUT", "/v1/admin/users/approver1", {"wecom_userid": "new-account"})
+        self.assertEqual(200, status)
+        after = self.tokens(transfer["id"])
+        self.assertEqual(("", "u" * 32), (after["approver1"], after["approver2"]))
+        event = self.service.store.one("SELECT details FROM audit_events WHERE action='admin.user.update' AND object_id='approver1' "
+                                       "ORDER BY id DESC LIMIT 1")
+        self.assertEqual(["wecom"], json.loads(event["details"])["decision_cards_revoked_for"])
+
+    def test_a_disabled_approver_is_queued_nothing_and_gets_no_decision_token(self):
+        self.mail()
+        self.service.store.execute("UPDATE users SET enabled=0 WHERE username='approver2'")
+        _, transfer = self.submit()
+        self.assertEqual(["approver1"], [row["recipient"] for row in self.notifications(transfer["id"])])   # 停用的审批人不排队
+        self.service.store.execute("UPDATE users SET enabled=0 WHERE username='approver1'")                 # 排队之后才停用
+        self.deliver()
+        row = self.notifications(transfer["id"])[0]
+        self.assertEqual(("", "该账号已停用，通知不再发出"), (row["token"], row["error"]))
+
+
+class SmallHardeningTests(unittest.TestCase):
+    """第二批里的几处小项，每条对应审计里一条经复核确认的低危发现。"""
+    request = test_http.HttpTest.request
+    admin_token = test_http.HttpTest.admin_token
+    tearDown = test_http.HttpTest.tearDown
+
+    def setUp(self):
+        test_http.HttpTest.setUp(self)
+
+    def upload(self, body=b"design handoff", filename="design.txt"):
+        status, _, payload = self.request("POST", "/v1/objects", body, {
+            "Authorization": "Bearer a", "X-SFSS-Zone": "green", "X-Filename": filename, "Content-Length": str(len(body))})
+        return status, (json.loads(payload) if payload else None)
+
+    def test_a_download_is_audited_before_the_first_byte_leaves(self):
+        """审计在第一个字节发出之前落盘：此前发完才记，客户端拿到数据后立刻断开连接，这次下载就没有归属于他的记录。"""
+        status, obj = self.upload()
+        self.assertEqual(202, status)
+
+        def cut(this, record, source, method="GET", storage=None, on_start=None):
+            on_start()
+            raise ConnectionResetError("the client reset the connection after the first block")
+        with patch.object(self.handler_type, "respond_download", cut):
+            status, _, _ = self.request("GET", f"/v1/objects/{obj['id']}/download", headers={"Authorization": "Bearer a", "X-SFSS-Zone": "red"})
+        self.assertEqual(500, status)                                           # 连接断了：请求以错误结束，记录已经在了
+        event = self.service.store.one("SELECT actor, action, outcome FROM audit_events WHERE object_id=? AND action='object.download'", (obj["id"],))
+        self.assertEqual(("alice", "object.download", "success"), (event["actor"], event["action"], event["outcome"]))
+        # 范围不满足（416）时什么都没发，也就没有下载记录
+        self.assertEqual(416, self.request("GET", f"/v1/objects/{obj['id']}/download", headers={
+            "Authorization": "Bearer a", "X-SFSS-Zone": "red", "Range": "bytes=999999-"})[0])
+        self.assertEqual(1, self.service.store.one("SELECT count(*) AS n FROM audit_events WHERE object_id=? AND action='object.download'", (obj["id"],))["n"])
+
+    def test_a_file_name_ending_with_a_dot_is_refused(self):
+        """Windows 会去掉结尾的圆点：“invoice.pdf.” 就成了一个没有扩展名的 PDF，按扩展名的冲突检查被绕过。"""
+        from sfss import types
+        self.assertEqual((False, True), (self.service._valid_filename("invoice.pdf."), self.service._valid_filename("invoice.pdf")))
+        plain = types.detect_content(b"just some text\n")                 # 一份文本却叫 invoice.pdf.：按扩展名该判为冲突
+        self.assertEqual((True, False), (types.extension_conflicts("invoice.pdf.", plain), types.extension_conflicts("notes.txt", plain)))
+        status, _ = self.upload(body=b"plain text", filename="notes.txt.")
+        self.assertEqual(400, status)
+
+    def test_deleting_an_account_removes_its_staged_upload_parts(self):
+        """账号删除时，他还没传完的分片文件随之删掉：此前只删数据库里的行，盘上的目录没有任何清理路径。"""
+        chunk = int(self.service.store.get_config("multipart_chunk_bytes", str(self.service.settings.multipart_chunk_bytes)))
+        session = self.service.create_upload_session("inbound", "half.bin", chunk + 10, "charlie")
+        self.service.put_upload_part(session["id"], 1, io.BytesIO(b"x" * chunk), chunk, hashlib.sha256(b"x" * chunk).hexdigest(), "charlie")
+        staging = self.service.upload_staging / session["id"]
+        self.assertTrue(staging.is_dir(), sorted(path.name for path in self.service.upload_staging.iterdir()))
+        status, _, _ = self.request("DELETE", "/v1/admin/users/charlie", headers={"Authorization": f"Bearer {self.admin_token()}"})
+        self.assertEqual(204, status)
+        self.assertFalse(staging.exists())
+
+    def test_the_core_does_not_follow_a_redirect_from_the_relay(self):
+        """核心 → 连接器 / 中继的客户端不跟随重定向：对端回 3xx 就当失败，不带着 mTLS 客户端证书去连它指定的地址。"""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib import error as urlerror, request as urlrequest
+        from sfss import approvals
+        hits = []
+
+        class Relay(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == "/start":
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+            def log_message(self, *args):
+                pass
+        relay = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
+        base = f"http://127.0.0.1:{relay.server_address[1]}"
+        self.assertEqual(b"ok", urlrequest.build_opener().open(base + "/start", timeout=5).read())       # 默认的处理器会跟过去
+        self.assertEqual(["/start", "/elsewhere"], hits)
+        hits.clear()
+        with self.assertRaises(urlerror.HTTPError) as stopped:
+            urlrequest.build_opener(approvals._NoRedirect()).open(base + "/start", timeout=5)
+        self.assertEqual((302, ["/start"]), (stopped.exception.code, hits))
+        self.assertIn("_NoRedirect())", inspect.getsource(approvals.relay_opener))

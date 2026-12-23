@@ -200,7 +200,8 @@ class SFSSService:
 
     @staticmethod
     def _valid_filename(filename: str) -> bool:
-        if not filename or filename != filename.strip() or filename in {".", ".."}:
+        # 结尾的圆点不收：Windows 会把它去掉，“invoice.pdf.” 就成了一个没有扩展名的 PDF，按扩展名的冲突检查被绕过。
+        if not filename or filename != filename.strip() or filename in {".", ".."} or filename.endswith("."):
             return False
         try:
             if len(filename.encode("utf-8")) > 255: return False
@@ -1019,7 +1020,11 @@ class SFSSService:
 
     SPOOL_IDLE_SECONDS = 3600           # S3 暂存副本这么久没人用，就由维护任务删掉
 
-    def payload_file(self, storage_path: str) -> Path:
+    def discard_staging(self, upload_id: str):
+        """删掉一个上传会话在盘上的分片目录（数据库里的行已经删掉）。"""
+        shutil.rmtree(self.upload_staging / upload_id, ignore_errors=True)
+
+    def payload_file(self, storage_path: str, size: int = None) -> Path:
         """本地存储直接返回路径；S3 载荷按需落盘到受控临时目录（扫描器/下载需要真实文件）。
 
         同一份载荷的暂存副本只有一个文件（按存储路径的摘要命名），浏览器的分段下载可以复用。先写到临时文件再原子换名：
@@ -1031,6 +1036,9 @@ class SFSSService:
         spool = self.upload_staging / "s3-spool" / hashlib.sha256(storage_path.encode()).hexdigest()
         spool.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not spool.exists():
+            if size:
+                # 整份载荷要先落到本地盘：扣掉安全余量之后放不下就不落，不让一次下载挤占余量（2026-12 的安全审计）
+                self.require_storage_capacity(size)
             temporary = spool.with_name(f"{spool.name}.{uuid.uuid4().hex}.tmp")
             try:
                 with self.payload_store.open_read(storage_path) as src:
@@ -1558,6 +1566,9 @@ class SFSSService:
                                           "action": "approval.im.bind", "object_id": username, "outcome": "success",
                                           "source_zone": "isolation", "remote_addr": "local",
                                           "details": {"channel": channel, "changed": bool(previous != address)}})
+        if previous != address:
+            # 绑定到了另一个账号：发到旧账号的决定卡片随之作废
+            approval_workflow.revoke_decision_tokens(self.store, username, [channel])
         return {"status": "bound", "username": username, "channel": channel}
 
     def release_approved_outbound(self, transfer_id: str) -> Dict:

@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -397,6 +398,22 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((False, "这条通知已经失效"), connector.decide("Z" * 32, "approved", "", "email", "", source="page"))
         self.assertEqual((False, "无效的操作"), connector.decide(TOKEN, "maybe", "", "email", "", source="page"))
         self.assertEqual([], core.events)
+
+    def test_an_expired_notice_is_not_shown_on_the_page_and_cleanup_closes_it(self):
+        """过了审批时限的通知：处理页不再显示它——此前只有提交决定时才看时限，页面一直能看到这份申请的文件名、
+        摘要和审批人；清理时把它作废、正文清空（2026-12 的安全审计）。"""
+        connector, _ = make_connector()
+        token = "X" * 40
+        connector.register_notice(notice_payload(token=token, idempotency_key="expired-1", expires_at=int(time.time()) - 1))
+        connector.deliver_pending()
+        self.assertEqual(("invalid", "链接无效或已失效。"), connector.page_result(token))
+        self.assertNotEqual("closed", connector.notice(token)["state"])        # 清理之前状态还没变
+        connector.store.cleanup(older_than=0)
+        closed = connector.notice(token)
+        self.assertEqual(("closed", []), (closed["state"], closed["lines"]))
+        connector.register_notice(notice_payload(token="Y" * 40, idempotency_key="live-1"))
+        connector.store.cleanup(older_than=0)
+        self.assertEqual(("open", ""), connector.page_result("Y" * 40))         # 没过期的照常可读
 
     def test_binding_codes_are_forwarded_and_the_answer_depends_on_the_core(self):
         connector, core = make_connector(answers=[(200, {"status": "bound", "username": "approver1"})])
@@ -1046,6 +1063,121 @@ class ConfigTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+def mint_relay_certificates(directory):
+    """给监听测试签一套两天的证书：中继 CA、服务端证书（IP:127.0.0.1）、核心的客户端证书。"""
+    def openssl(*args):
+        subprocess.run(["openssl", *args], check=True, capture_output=True, cwd=directory)
+    # OpenSSL 3.5 起校验更严：CA 必须带 keyUsage，叶子证书要写明用途
+    (directory / "server.ext").write_text("subjectAltName=IP:127.0.0.1\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                                          "extendedKeyUsage=serverAuth\n")
+    (directory / "client.ext").write_text("keyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n")
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", "2",
+            "-subj", "/CN=relay-ca", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    for name, subject in (("server", "/CN=127.0.0.1"), ("client", "/CN=core")):
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", subject)
+        openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+                "-out", f"{name}.crt", "-days", "2", "-extfile", f"{name}.ext")
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl is needed to mint test certificates")
+class ListenerTests(unittest.TestCase):
+    """两个监听都不再被一个连接卡住：握手在各自的连接线程里带时限进行，请求头和请求体有时限，同时处理的连接数有上限。
+    此前握手在 accept 循环里同步进行、没有时限——一个只建立连接、不发 ClientHello 的客户端就能让连接器停止应答
+    （2026-12 的安全审计，高）。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        mint_relay_certificates(self.root)
+        self.logs = []
+
+    def listen(self):
+        connector, _ = make_connector()
+        httpd = server.listen("127.0.0.1", free_port(), server.InternalHandler, cert=str(self.root / "server.crt"),
+                              key=str(self.root / "server.key"), client_ca=str(self.root / "ca.crt"), connector=connector,
+                              logger=self.logs.append, health=lambda: {})
+        server.serve(httpd, lambda message: None, "internal")
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return httpd
+
+    def get(self, httpd, path="/healthz"):
+        context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
+        context.load_cert_chain(str(self.root / "client.crt"), str(self.root / "client.key"))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
+        started = time.monotonic()
+        with opener.open(urllib.request.Request(f"https://127.0.0.1:{httpd.server_address[1]}{path}"), timeout=5) as response:
+            return response.status, time.monotonic() - started
+
+    def raw(self, httpd):
+        return socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5)
+
+    def test_a_client_that_never_starts_the_handshake_does_not_stop_the_listener(self):
+        httpd = self.listen()
+        stalled = [self.raw(httpd) for _ in range(5)]                # 只建立 TCP 连接，一个字节都不发
+        self.addCleanup(lambda: [connection.close() for connection in stalled])
+        status, seconds = self.get(httpd)
+        self.assertEqual((200, True), (status, seconds < 3))
+
+    def test_a_connection_that_completes_the_handshake_but_sends_nothing_is_closed(self):
+        httpd = self.listen()
+        with mock.patch.object(server._Handler, "timeout", 0.5):
+            context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
+            context.load_cert_chain(str(self.root / "client.crt"), str(self.root / "client.key"))
+            with self.raw(httpd) as plain, context.wrap_socket(plain, server_hostname="127.0.0.1") as tls:
+                tls.settimeout(5)
+                self.assertEqual(b"", tls.recv(1))                    # 握手完成、没有请求行：到时限就关
+
+    def test_connections_are_capped_and_idle_ones_give_their_place_back(self):
+        with mock.patch.object(server._Server, "max_connections", 3), mock.patch.object(server._Handler, "timeout", 0.5):
+            httpd = self.listen()
+            idle = [self.raw(httpd) for _ in range(3)]
+            self.addCleanup(lambda: [connection.close() for connection in idle])
+            with self.raw(httpd) as fourth:                           # 名额满了：第四条连接立即被关闭
+                fourth.settimeout(5)
+                self.assertEqual(b"", fourth.recv(1))
+            for connection in idle:                                   # 空闲连接到时限就被关掉，名额放回来
+                connection.settimeout(5)
+                self.assertEqual(b"", connection.recv(1))
+            status, _ = self.get(httpd)
+            self.assertEqual(200, status)
+            self.assertEqual(3, len([line for line in self.logs if "handshake" in line and "TimeoutError" in line]))
+
+
+class AnswerGateTests(unittest.TestCase):
+    def test_text_answers_are_capped_and_limited_per_sender(self):
+        """IM 文本消息的回答同时只有几个线程在做，每个来源每分钟也只有几次：此前每条消息起一个线程、没有任何限制，
+        一个 IM 用户连发几十条就能用光容器的进程名额（2026-12 的安全审计）。超出的不做，只记一行日志。"""
+        started, logs = [], []
+        release = threading.Event()
+
+        class Noisy(channel_base.Channel):
+            name = "fake"
+
+            def _answer(self, sink, address, text):
+                started.append(address)
+                release.wait(5)
+
+        channel = Noisy()
+        with mock.patch.object(channel_base, "ANSWER_WORKERS", 2), mock.patch.object(channel_base, "ANSWER_PER_MINUTE", 100):
+            self.assertEqual([True, True, False, False, False],
+                             [channel.answer_in_background(None, "user-a", "hello", logs.append) for _ in range(5)])
+            self.assertTrue(wait_until(lambda: len(started) == 2))
+            self.assertEqual(3, len([line for line in logs if "already in progress" in line]))
+            release.set()
+            self.assertTrue(wait_until(lambda: channel._answer_gate()[0].acquire(blocking=False)))
+            channel._answer_gate()[0].release()
+            self.assertTrue(channel.answer_in_background(None, "user-a", "again", logs.append))     # 名额放回来了
+        release.set()
+        quiet, logs = Noisy(), []
+        with mock.patch.object(channel_base, "ANSWER_PER_MINUTE", 1):
+            self.assertTrue(quiet.answer_in_background(None, "user-a", "one", logs.append))
+            self.assertFalse(quiet.answer_in_background(None, "user-a", "two", logs.append))          # 同一个人：太频繁
+            self.assertTrue(quiet.answer_in_background(None, "user-b", "one", logs.append))
+            self.assertEqual(1, len([line for line in logs if "too many from one sender" in line]))
 
 
 if __name__ == "__main__":

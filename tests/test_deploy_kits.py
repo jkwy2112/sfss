@@ -1317,3 +1317,27 @@ class KeycloakClientTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PrivateCopyTests(unittest.TestCase):
+    def test_copying_a_private_key_creates_it_with_its_mode_from_the_start(self):
+        """复制私钥（部署包的 install_server_certificate、内部 PKI、续期同步都用它）：目标文件一创建就是 0600，哪怕
+        进程的掩码很宽；目标已存在时原地改写并收紧权限。此前先按掩码写出 0644 再 chmod（2026-12 的安全审计）。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "key.pem"
+            source.write_text("A PRIVATE KEY")
+            previous = os.umask(0)
+            try:
+                COMMON.copy_private(source, root / "copy.pem", 0o600)
+                COMMON.install_server_certificate(root / "green", "A CERTIFICATE", source)
+            finally:
+                os.umask(previous)
+            self.assertEqual([0o600, 0o600], [COMMON.stat.S_IMODE(path.stat().st_mode) for path in (root / "copy.pem", root / "green" / "server-key.pem")])
+            self.assertEqual("A CERTIFICATE", (root / "green" / "server.pem").read_text())
+            (root / "copy.pem").chmod(0o644)
+            COMMON.copy_private(source, root / "copy.pem")
+            self.assertEqual((0o600, "A PRIVATE KEY"), (COMMON.stat.S_IMODE((root / "copy.pem").stat().st_mode), (root / "copy.pem").read_text()))
+            (root / "link.pem").symlink_to(root / "copy.pem")
+            with self.assertRaises(OSError):                                     # 目标是符号链接：不跟着写
+                COMMON.copy_private(source, root / "link.pem")

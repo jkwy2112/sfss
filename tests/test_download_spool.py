@@ -24,7 +24,7 @@ from sfss.jobs import InlineJobQueue
 from sfss.payload_store import S3PayloadStore
 from sfss.scanners import MockScanner
 from sfss.server import make_handler
-from sfss.service import SFSSService
+from sfss.service import SFSSService, ServiceError
 
 BODY = b"a package downloaded from object storage\n" * 1000
 
@@ -97,6 +97,16 @@ class DownloadSpoolTest(DownloadSpoolCase):
         status, payload = self.download()                                        # 清掉之后照常下载：重新落盘
         self.assertEqual([status, payload, len(self.spools())], [200, BODY, 1])
 
+    def test_a_spool_copy_that_would_eat_into_the_safety_reserve_is_refused(self):
+        """整份载荷要先落到本地盘：扣掉安全余量之后放不下就不落（507），不让一次下载挤占余量（2026-12 的安全审计）。
+        已有的暂存副本照常复用（不占新空间）。"""
+        with self.assertRaises(ServiceError) as stopped:
+            self.service.payload_file(self.obj["storage_path"], size=10 ** 15)
+        self.assertEqual((507, []), (stopped.exception.status, self.spools()))
+        self.service.payload_file(self.obj["storage_path"], size=len(BODY))
+        self.service.payload_file(self.obj["storage_path"], size=10 ** 15)       # 副本已经在：不再检查
+        self.assertEqual(1, len(self.spools()))
+
     def test_reusing_a_spool_counts_as_use(self):
         storage = self.obj["storage_path"]
         first = self.service.payload_file(storage)
@@ -137,7 +147,7 @@ class DownloadSpoolTest(DownloadSpoolCase):
 
     def test_download_recovers_when_the_sweep_takes_the_spool_right_before_it_is_opened(self):
         original, calls = self.service.payload_file, []
-        def vanishing_once(storage):
+        def vanishing_once(storage, **_):
             path = original(storage)
             calls.append(storage)
             if len(calls) == 1:
@@ -148,7 +158,7 @@ class DownloadSpoolTest(DownloadSpoolCase):
         self.assertEqual([status, payload, len(calls)], [200, BODY, 2])         # 重新落盘后重试成功
 
     def test_download_still_fails_closed_when_the_payload_really_cannot_be_opened(self):
-        self.service.payload_file = lambda storage: self.service.upload_staging / "s3-spool" / "missing"
+        self.service.payload_file = lambda storage, **_: self.service.upload_staging / "s3-spool" / "missing"
         self.assertEqual(self.download()[0], 409)
 
 

@@ -3,6 +3,9 @@ import importlib.util
 import sqlite3
 import tempfile
 import unittest
+
+import os  # noqa: E402
+import stat  # noqa: E402
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,6 +175,24 @@ class UnifyMergeTest(unittest.TestCase):
                                  capture_output=True, text=True)
         self.assertEqual(2, refused.returncode)
         self.assertIn("merge refused", refused.stderr)
+
+
+    def test_backups_of_the_databases_are_private(self):
+        """合并前两份生产数据库的完整副本：目录 0700、文件一创建就是 0600。此前按进程掩码创建（0644），主机上任何
+        账号都读得到红区文件名、审批记录和口令哈希（2026-12 的安全审计）。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sources = [root / name for name in ("inbound.db", "outbound.db")]
+            for source in sources:
+                source.write_bytes(b"sqlite format 3\0" + source.name.encode())
+            previous = os.umask(0)
+            try:
+                MERGE.backup(sources, root / "backups")
+            finally:
+                os.umask(previous)
+            self.assertEqual(0o700, stat.S_IMODE((root / "backups").stat().st_mode))
+            self.assertEqual([0o600, 0o600], [stat.S_IMODE(path.stat().st_mode) for path in sorted((root / "backups").iterdir())])
+            self.assertEqual(b"sqlite format 3\0inbound.db", (root / "backups" / "inbound.db").read_bytes())
 
 
 if __name__ == "__main__":

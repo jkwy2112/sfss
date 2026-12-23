@@ -424,7 +424,7 @@ def make_handler(service: SFSSService, authenticator):
                       f'sfss_approval_callback_events{{outcome="error"}} {callback_counts["errors"] or 0}']
             return "\n".join(lines) + "\n"
 
-        def respond_download(self, record, source: Path, method="GET", storage: str = None):
+        def respond_download(self, record, source: Path, method="GET", storage: str = None, on_start=None):
             if service.settings.runtime_secret_errors():
                 raise ServiceError(503, "download signing secret is not in the accepted state")
             size = int(record["size"]); start, end = 0, size - 1; status = 200
@@ -466,6 +466,7 @@ def make_handler(service: SFSSService, authenticator):
                 if not stat.S_ISREG(opened.st_mode) or opened.st_size != size:
                     raise ServiceError(409, "released payload changed before download")
                 length = end - start + 1
+                if on_start: on_start()                   # 校验都过了、文件也打开了：下载从这里开始
                 self.send_response(status)
                 self.send_header("X-Request-ID", self.request_id)
                 self.send_header("Content-Type", record["media_type"])
@@ -563,7 +564,10 @@ def make_handler(service: SFSSService, authenticator):
                     service.store.ensure_user(username, global_admin=True, role="admin")
                 email = str(claims.get("email") or "").strip()
                 if email and email != service.store.one("SELECT email FROM users WHERE username=?", (username,))["email"]:
-                    service.store.execute("UPDATE users SET email=? WHERE username=?", (email, username))
+                    # 身份服务带回的邮箱变了：发到旧邮箱的处理链接随之作废
+                    statements = [("UPDATE users SET email=? WHERE username=?", (email, username)),
+                                  approval_workflow.decision_revocation(username, ["email"])]
+                    service.store.transaction([statement for statement in statements if statement])
                 zone = entry["zone"]
                 token = authenticator.sessions.issue(username, zone,
                     audit=self.audit_payload(username, "session.login", "success",
@@ -973,13 +977,12 @@ def make_handler(service: SFSSService, authenticator):
                     role = update_role(service.store, path[3], data, actor)
                 except ValueError as exc:
                     raise ServiceError(400, str(exc)) from None
-                # 同步使用该角色的用户的 global_admin/approver 缓存标志
-                service.store.transaction([(
+                # 同步使用该角色的用户的 global_admin/approver 缓存标志，连同审计记录（同一个事务）
+                service.store.transaction_audited([(
                     "UPDATE users SET global_admin=?, approver=? WHERE role=?",
                     (1 if _role_is_admin(service.store, path[3]) else 0,
                      1 if _role_can_approve(service.store, path[3]) else 0,
-                     path[3]))])
-                self.audit(actor, "admin.role.update", "success", details={"id": path[3]})
+                     path[3]))], audit=self.audit_payload(actor, "admin.role.update", "success", details={"id": path[3]}))
                 return self.respond(200, role)
             if method == "DELETE" and len(path) == 4:
                 try:
@@ -1122,8 +1125,10 @@ def make_handler(service: SFSSService, authenticator):
             if not 1 <= percent <= 99:
                 raise ServiceError(400, "storage alert threshold must be between 1 and 99")
             before = service.storage_alert_percent()
-            service.store.set_config("storage_alert_percent", str(percent), actor)
-            self.audit(actor, "admin.storage_alert.update", "success", details={"before": before, "after": percent})
+            # 配置写入与审计记录在同一个事务里：此前先提交、再单独写审计，中间崩溃就没有记录
+            service.store.transaction_audited(
+                service.store.config_statements([("storage_alert_percent", str(percent))], actor),
+                audit=self.audit_payload(actor, "admin.storage_alert.update", "success", details={"before": before, "after": percent}))
             return self.respond(200, {"percent": percent, "space": service.storage_space()})
 
         def _handle_user_delete(self, username):
@@ -1145,6 +1150,7 @@ def make_handler(service: SFSSService, authenticator):
             # 这个人在审批流程里的身份随之去掉，在途申请的快照里也去掉；当前级别一个人不剩的申请按驳回结束。
             # 不然这个人用 SSO 一登录，账号就被自动重建，审批身份原样还在。
             retired = service.retire_approver(username, actor)
+            sessions = [row["id"] for row in service.store.all("SELECT id FROM upload_sessions WHERE actor=?", (username,))]
             # FK 约束：引用必须指向合法用户，用系统占位用户承接
             if not service.store.one("SELECT username FROM users WHERE username='system:deleted'"):
                 service.store.transaction([(
@@ -1166,6 +1172,8 @@ def make_handler(service: SFSSService, authenticator):
                                         details={"approval_requests_closed": retired}))
             # 身份服务里这个名字以后给谁都不继承这个账号：下次 SSO 登录会开一个新账号
             self._forget_sso_subject(username)
+            for session_id in sessions:                   # 他还没传完的分片文件随之删掉（此前只删数据库里的行）
+                service.discard_staging(session_id)
             return self.respond(204)
 
         def _handle_user_sso_binding_reset(self, username):
@@ -1545,14 +1553,12 @@ def make_handler(service: SFSSService, authenticator):
                         if not key_file or not secret_file:
                             raise ServiceError(400, "S3 backend requires access key and secret file paths")
                     restart_required = service.settings.environment == "production"
-                    service.store.set_config("storage_backend", backend, actor)
-                    service.store.set_config("s3_endpoint_url", endpoint, actor)
-                    service.store.set_config("s3_bucket_prefix", prefix, actor)
-                    service.store.set_config("s3_region", region, actor)
-                    service.store.set_config("s3_access_key_file", key_file, actor)
-                    service.store.set_config("s3_secret_file", secret_file, actor)
-                    self.audit(actor, "admin.storage_config.update", "success",
-                               details={"backend": backend, "prefix": prefix})
+                    service.store.transaction_audited(          # 六项一次写完，连同审计记录（此前逐项提交、审计在最后）
+                        service.store.config_statements([("storage_backend", backend), ("s3_endpoint_url", endpoint),
+                                                         ("s3_bucket_prefix", prefix), ("s3_region", region),
+                                                         ("s3_access_key_file", key_file), ("s3_secret_file", secret_file)], actor),
+                        audit=self.audit_payload(actor, "admin.storage_config.update", "success",
+                                                 details={"backend": backend, "prefix": prefix}))
                     return self.respond(200, {"restart_required": restart_required,
                                               "backend": backend, "prefix": prefix})
 
@@ -1970,13 +1976,13 @@ def make_handler(service: SFSSService, authenticator):
                     if on_host and administrator and not self._may_hold_administrator_role(username):
                         raise ServiceError(403, "single sign-on accounts cannot be platform administrators; the administrator "
                                                 "is the local account set up on the host with sfss-admin init-admin")
-                    service.store.transaction([(
+                    # 角色变更与审计记录在同一个事务里（此前先提交、再单独写审计）
+                    service.store.transaction_audited([(
                         "UPDATE users SET role=?, global_admin=?, approver=? WHERE username=?",
                         (role, 1 if administrator else 0,
                          1 if _role_can_approve(service.store, role) else 0,
-                         username))])
-                    self.audit(actor, "admin.user.role", "success", object_id=username,
-                               details={"role": role})
+                         username))], audit=self.audit_payload(actor, "admin.user.role", "success", object_id=username,
+                                                              details={"role": role}))
                     updated = service.store.one(
                         "SELECT username, role, global_admin, approver, enabled FROM users WHERE username=?",
                         (username,))
@@ -1988,7 +1994,11 @@ def make_handler(service: SFSSService, authenticator):
                     if email and not (sep and local and "." in domain and len(email) <= 254
                                       and all(ord(character) > 32 for character in email)):
                         raise ServiceError(400, "invalid email address")
-                    service.store.transaction_audited((("UPDATE users SET email=? WHERE username=?", (email, username)),),
+                    # 邮箱变了：发到旧邮箱的处理链接随之作废（同一个事务）
+                    previous_email = (service.store.one("SELECT email FROM users WHERE username=?", (username,)) or {}).get("email") or ""
+                    statements = [("UPDATE users SET email=? WHERE username=?", (email, username)),
+                                  approval_workflow.decision_revocation(username, ["email"]) if email != previous_email else None]
+                    service.store.transaction_audited([statement for statement in statements if statement],
                         audit=self.audit_payload(actor, "admin.user.update", "success", object_id=username,
                                                  details={"username": username, "changed": ["email"]}))
                     data = {key: value for key, value in data.items() if key != "email"}
@@ -2000,10 +2010,17 @@ def make_handler(service: SFSSService, authenticator):
                     except approval_workflow.WorkflowError as exc:
                         raise ServiceError(400, "; ".join(exc.errors)) from exc
                     assignments = ", ".join(f"{column}=?" for column in clean)
-                    service.store.transaction_audited(
-                        ((f"UPDATE users SET {assignments} WHERE username=?", (*clean.values(), username)),),
+                    # 企业微信 / 飞书的地址变了（改掉、清除、换绑）：送到旧地址的决定卡片随之作废（同一个事务）。
+                    # 只改“通知方式”或原样保存不动它们。
+                    current = approval_workflow.notify_profile(service.store, username)
+                    moved = [channel for channel in ("wecom", "feishu")
+                             if f"{channel}_userid" in clean and clean[f"{channel}_userid"] != current[f"{channel}_userid"]]
+                    statements = [(f"UPDATE users SET {assignments} WHERE username=?", (*clean.values(), username)),
+                                  approval_workflow.decision_revocation(username, moved)]
+                    service.store.transaction_audited([statement for statement in statements if statement],
                         audit=self.audit_payload(actor, "admin.user.update", "success", object_id=username,
-                                                 details={"username": username, "changed": sorted(clean)}))
+                                                 details={"username": username, "changed": sorted(clean),
+                                                          **({"decision_cards_revoked_for": moved} if moved else {})}))
                     data = {key: value for key, value in data.items() if key not in notify_keys}
                     if not data: return self.respond(200, {"status": "updated"})
                 allowed = {"password", "enabled", "global_admin"}
@@ -2215,10 +2232,12 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(403, "downloads are served only to a zone with inbound_download capability")
                 self.reject_admin_transfer(actor, "inbound_download")
                 obj = service.object_for_download(path[2], actor)
-                source = service.payload_file(obj["storage_path"])
-                if not self.respond_download(obj, source, method, storage=obj["storage_path"]): return
-                self.audit(actor, "object.download", "success", path[2],
-                           {"sha256": obj["sha256"], "size": obj["size"], "range": self.headers.get("Range")})
+                source = service.payload_file(obj["storage_path"], size=obj["size"])
+                # 审计在第一个字节发出去之前落盘：此前发完才记，客户端拿到数据后立刻断开连接，这次下载就没有归属于他的记录
+                def started(record=obj, action="object.download"):
+                    self.audit(actor, action, "success", path[2],
+                               {"sha256": record["sha256"], "size": record["size"], "range": self.headers.get("Range")})
+                if not self.respond_download(obj, source, method, storage=obj["storage_path"], on_start=started): return
                 return
 
             if method == "POST" and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "cancel-scan":
@@ -2304,10 +2323,11 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(403, "outbound downloads are served only to a zone with outbound_download capability")
                 self.reject_admin_transfer(actor, "outbound_download")
                 transfer = service.outbound_for_download(path[2], actor)
-                source = service.payload_file(transfer["storage_path"])
-                if not self.respond_download(transfer, source, method, storage=transfer["storage_path"]): return
-                self.audit(actor, "outbound.download", "success", path[2],
-                           {"sha256":transfer["sha256"],"size":transfer["size"],"range":self.headers.get("Range")})
+                source = service.payload_file(transfer["storage_path"], size=transfer["size"])
+                def started(record=transfer, action="outbound.download"):      # 审计在第一个字节发出之前落盘（同传入的下载）
+                    self.audit(actor, action, "success", path[2],
+                               {"sha256":record["sha256"],"size":record["size"],"range":self.headers.get("Range")})
+                if not self.respond_download(transfer, source, method, storage=transfer["storage_path"], on_start=started): return
                 return
 
             if method == "POST" and path == ["v1", "uploads"]:

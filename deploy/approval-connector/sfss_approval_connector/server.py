@@ -20,6 +20,8 @@ from . import page, protocol
 from .protocol import ProtocolError
 
 MAX_FORM_BYTES = 8 * 1024
+IO_TIMEOUT = 30                        # 握手、请求头、请求体：每一步最多等这么久（秒）
+MAX_CONNECTIONS = 48                   # 每个监听同时处理的连接数上限（容器的 pids 上限是 128，两个监听共用）
 TOKEN_PATH = re.compile(r"/a/([A-Za-z0-9_-]{16,128})")
 PUBLIC_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
@@ -35,9 +37,34 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "sfss-approval-connector"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    timeout = IO_TIMEOUT                      # StreamRequestHandler 在 setup() 里把它设成套接字的超时：请求头、请求体都受限
 
     def log_message(self, fmt, *args):        # 不记录路径：处理页的路径里就是一次性令牌
         pass
+
+    def setup(self):
+        """每条连接的 TLS 握手在这里做，带时限。
+
+        此前监听套接字被包成服务端 TLS 套接字，握手在 accept() 里同步进行：那是在 serve_forever 的线程里，既没有
+        时限、也不分连接——一个只建立 TCP 连接、不发 ClientHello 的客户端就能卡住整个监听，审批人的处理页和核心的
+        登记一起停住，而健康检查只看心跳文件，发现不了（2026-12 的安全审计）。现在 accept 只返回连接，握手在各自的
+        连接线程里进行，超时或失败就关掉这条连接。
+        """
+        super().setup()
+        connection = self.connection
+        if isinstance(connection, ssl.SSLSocket) and not connection.do_handshake_on_connect:
+            try:
+                connection.do_handshake()
+            except (ssl.SSLError, OSError) as exc:          # 超时、对端一直不发握手、证书不对
+                logger = getattr(self.server, "logger", None)
+                if logger:
+                    logger(f"handshake with {self.client_address[0]} failed: {type(exc).__name__}")
+                self.handshake_failed = True
+
+    def handle(self):
+        if getattr(self, "handshake_failed", False):
+            return                             # 握手没完成：不读请求、不回任何内容
+        super().handle()
 
     def _respond(self, status: int, body: bytes, content_type: str, extra=None):
         self.send_response(status)
@@ -161,12 +188,40 @@ def _tls_context(cert: str, key: str, client_ca: Optional[str]) -> ssl.SSLContex
     return context
 
 
+class _Server(ThreadingHTTPServer):
+    """同时处理的连接有上限：超出的连接立即关闭，不让一个来源用空闲连接占满全部线程（每条连接一个线程）。"""
+    daemon_threads = True
+    max_connections = MAX_CONNECTIONS
+
+    def __init__(self, address, handler):
+        self._slots = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)    # 名额满了：不发任何内容，直接关
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def listen(host: str, port: int, handler, *, cert: Optional[str] = None, key: Optional[str] = None,
            client_ca: Optional[str] = None, **attributes) -> ThreadingHTTPServer:
-    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd = _Server((host, port), handler)
     httpd.daemon_threads = True
     if cert:
-        httpd.socket = _tls_context(cert, key, client_ca).wrap_socket(httpd.socket, server_side=True)
+        # 握手不在 accept 里做（见 _Handler.setup）
+        httpd.socket = _tls_context(cert, key, client_ca).wrap_socket(httpd.socket, server_side=True,
+                                                                      do_handshake_on_connect=False)
     for name, value in attributes.items():
         setattr(httpd, name, value)
     return httpd

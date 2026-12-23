@@ -488,7 +488,11 @@ def queue(store, transfer_id: str, kind: str, recipients: List[str], *, level: i
     now = int(time.time()) if now is None else now
     count = 0
     for username in recipients:
-        user = store.one("SELECT email FROM users WHERE username=?", (username,))
+        # 已停用或已不存在的账号不排队：此前照样排队，发出的通知里还带着新签发的决定令牌（2026-12 的安全审计）
+        account = store.one("SELECT email, enabled, principal_type FROM users WHERE username=?", (username,))
+        if not account or not account["enabled"] or account["principal_type"] != "human":
+            continue
+        user = {"email": account["email"]}
         key = f"{kind}:{transfer_id}:{level}:{seq}:{username}"          # 提醒按第几次区分
         try:
             store.execute("INSERT INTO approval_notifications(request_id,kind,dedup_key,recipient,email,queued_at,next_attempt_at,level) "
@@ -568,6 +572,26 @@ def notify_profile(store, username: str) -> Dict:
     row = dict(row) if row else {}
     return {"email": row.get("email") or "", "wecom_userid": row.get("wecom_userid") or "",
             "feishu_userid": row.get("feishu_userid") or "", "notify_channel": row.get("notify_channel") or ""}
+
+
+def decision_revocation(username: str, channels):
+    """让这个账号已经送出的决定卡片和链接作废的语句：对应渠道的通知行上清掉令牌。给调用方放进它自己的带审计事务。
+
+    账号的企业微信 / 飞书地址或邮箱被改掉、清除、重新绑定之后，送到旧地址的卡片和链接不能再用来批准——此前令牌
+    只认收件人的名字，不看它送到了哪个地址（2026-12 的安全审计）。还没送出的通知不动（会带着令牌发到新地址）；
+    在途的申请不受影响：审批人照旧可以在「待我审批」里处理，下一次提醒会送到新地址。没有要作废的渠道时返回 None。
+    """
+    channels = tuple(channel for channel in CHANNELS if channel in channels)
+    if not channels:
+        return None
+    return ("UPDATE approval_notifications SET token='' WHERE recipient=? AND token<>'' AND sent_at<>0 "
+            "AND channel IN (%s)" % ",".join("?" * len(channels)), (username, *channels))
+
+
+def revoke_decision_tokens(store, username: str, channels) -> int:
+    """同上，单独执行；返回作废的条数。"""
+    statement = decision_revocation(username, channels)
+    return store.execute(*statement) if statement else 0
 
 
 def validate_notify_profile(store, username: str, changes: Dict) -> Dict:

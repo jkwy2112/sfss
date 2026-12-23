@@ -763,12 +763,13 @@ def revoke_local_password(data_dir: str, username: str) -> dict:
         "WHERE a.username<>? AND a.enabled=1 AND u.enabled=1 AND u.global_admin=1", (username,))
     if not keep["n"]:
         raise ValueError("至少保留一个持有本地口令的平台管理员；请先为应急管理员设置口令")
-    store.execute_audited(
-        "DELETE FROM local_accounts WHERE username=?", (username,), error="local password disappeared while being revoked",
+    # 口令删除、会话吊销与审计记录是同一个事务：此前分两步，中间崩溃或数据库出错会留下“口令没了、旧会话还在”的状态
+    store.transaction_audited(
+        [("DELETE FROM local_accounts WHERE username=?", (username,)),
+         ("UPDATE auth_sessions SET revoked=1 WHERE username=? AND revoked=0", (username,))],
         audit={"request_id":f"revoke-password-{int(time.time())}", "actor":"system",
                "action":"admin.local_password_revoked", "object_id":None, "outcome":"success",
                "source_zone":"local", "remote_addr":"local", "details":{"username":username}})
-    store.execute("UPDATE auth_sessions SET revoked=1 WHERE username=? AND revoked=0", (username,))
     return {"status": "revoked", "username": username, "data_dir": data_dir}
 
 
