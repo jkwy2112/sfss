@@ -19,7 +19,7 @@ import stat
 
 from .config import Settings
 from .db import Store
-from .auth import LocalAuthenticator
+from .auth import EMERGENCY_ADMIN, LocalAuthenticator
 from .scanners import build_scanners
 from . import __version__
 from . import access_policy
@@ -186,9 +186,15 @@ def verify_data(data_dir: Path, *, verify_s3=True):
     if root.stat().st_mode & 0o077: raise OperationError("SFSS data directory permissions are broader than 0700")
     if not (root / "sfss.db").is_file(): raise OperationError("SFSS database does not exist")
     for database_file in root.glob("sfss.db*"):
-        if database_file.is_file() and database_file.stat().st_mode & 0o077:
-            raise OperationError(f"SFSS database file permissions are broader than 0600: {database_file.name}")
+        try:
+            if database_file.is_file() and database_file.stat().st_mode & 0o077:
+                raise OperationError(f"SFSS database file permissions are broader than 0600: {database_file.name}")
+        except FileNotFoundError:
+            continue        # SQLite 的临时文件在校验途中被最后一个连接关闭时删掉了
     for path in root.rglob("*"):
+        # SQLite 自己的临时文件（-wal、-shm）：最后一个连接关闭时就被删掉，遍历途中可能恰好消失
+        # （连接对象是被垃圾回收关闭的）。符号链接不在此列，照常拒绝。
+        if path.name.startswith("sfss.db-") and not path.is_symlink(): continue
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise OperationError(f"unsupported filesystem entry in SFSS data: {path}")
         mode = stat.S_IMODE(path.stat().st_mode)
@@ -705,9 +711,6 @@ def restore(archive_path: Path, target: Path, expected_sha256=""):
         if promoted and not success and destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
         shutil.rmtree(temporary, ignore_errors=True)
-
-
-EMERGENCY_ADMIN = "admin"     # 本机应急管理员的默认账号；口令只能在主机上用 sfss-admin 设置
 
 
 def init_admin(data_dir: str, password_file: str = "", username: str = EMERGENCY_ADMIN) -> dict:

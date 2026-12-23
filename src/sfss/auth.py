@@ -17,6 +17,8 @@ class AuthenticationError(Exception):
 
 USERNAME_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._@+\-]{0,126}[A-Za-z0-9])?\Z")
 HUMAN_SESSION_ZONES = {"green", "red", "admin", "development"}
+# 本机应急管理员的默认账号：口令只能在主机上用 sfss-admin 设置，SSO 不为这个名字签发会话、也不为它自动开户。
+EMERGENCY_ADMIN = "admin"
 
 
 def valid_username(username: str) -> bool:
@@ -154,6 +156,15 @@ class PersistentSessions:
             credential_sql = (" AND EXISTS(SELECT 1 FROM local_accounts a WHERE a.username=users.username "
                               "AND a.enabled=1 AND a.password_hash=?)")
             credential_args = (credential_guard,)
+        elif credential_guard:
+            # SSO 部署里从登录框进来的本机管理员：口令已在 login() 里核对过，会话必须落在仍持有同一份口令的账号上。
+            credential_sql = (" AND EXISTS(SELECT 1 FROM local_accounts a WHERE a.username=users.username "
+                              "AND a.enabled=1 AND a.password_hash=?)")
+            credential_args = (credential_guard,)
+        else:
+            # SSO 签发的会话不得落在持有本地口令的账号上：这类账号只属于主机，身份服务里的同名账号不是它
+            # （回调里另有同样的判断，这里兜底：别的调用点漏了判断也签不出来）。
+            credential_sql = " AND NOT EXISTS(SELECT 1 FROM local_accounts a WHERE a.username=users.username)"
         statements = prefix + (
             ("INSERT INTO auth_sessions(token_hash,username,auth_backend,zone,created_at,expires_at,last_seen_at,revoked) "
              "SELECT ?,?,?,?,?,?,?,0 FROM users WHERE username=? AND enabled=1 AND principal_type='human'" +
@@ -343,8 +354,12 @@ class LocalAuthenticator(Authenticator):
                     ("UPDATE service_tokens SET revoked=1 WHERE username=?", (username,)),
                 ))
         if global_admin is not None and not create:
-            statements.append(("UPDATE users SET global_admin=? WHERE username=?",
-                               (int(bool(global_admin)), username)))
+            # 旧字段 global_admin 与角色一起写：此前只清标志、角色还是 admin，被降级的人仍能经角色管理接口
+            # 把自己提回去。提升时角色成为 admin；降级时只有角色是 admin 的才改成普通用户，其余角色不动。
+            statements.append((
+                "UPDATE users SET global_admin=?, "
+                "role=CASE WHEN ?=1 THEN 'admin' WHEN role='admin' THEN 'user' ELSE role END WHERE username=?",
+                (int(bool(global_admin)), int(bool(global_admin)), username)))
         if not statements: raise ValueError("no local account changes requested")
         if audit is None: self.store.transaction(statements)
         else: self.store.transaction_audited(statements, audit=audit)

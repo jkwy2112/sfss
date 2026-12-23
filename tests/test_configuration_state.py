@@ -76,6 +76,7 @@ class ConfigurationStateCase(unittest.TestCase):
             require_trusted_proxy=True, trusted_zone_proxy_cidrs="127.0.0.1/32", require_forwarded_https=True,
             manifest_hmac_key="x" * 32, manifest_hmac_key_file=str(key_file), allow_basic_auth=False, bootstrap_admins="admin",
             sso_issuer_url="https://sso.example.internal/realms/sfss", sso_client_secret_file=str(sso_secret),
+            sso_redirect_uris="https://green.example.internal:8443/v1/auth/sso/callback",
             allow_local_approval=False, release_id="test-release", session_ttl_seconds=3600, session_idle_seconds=900,
             max_sessions_per_user=3, expected_python_version="3.12.12", expected_config_sha256="0" * 64)
         sealed = replace(candidate, expected_config_sha256=candidate.configuration_fingerprint(

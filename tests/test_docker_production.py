@@ -1099,6 +1099,7 @@ class ProductionDeploymentTests(unittest.TestCase):
         deployment.lock_path.write_text(json.dumps({"PYTHON_IMAGE": image}))
         stdin = SimpleNamespace(buffer=io.BytesIO(b"mail-secret\r\n"))
         with patch.object(DEPLOY.sys, "stdin", stdin), patch.object(deployment, "lock"), \
+             patch.object(deployment, "smtp_endpoint", return_value="smtp.example.internal:587"), \
              patch.object(DEPLOY, "docker_environment", return_value={}), \
              patch.object(DEPLOY.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"ok\n")) as run:
             result = deployment.smtp_password()
@@ -1110,9 +1111,13 @@ class ProductionDeploymentTests(unittest.TestCase):
         self.assertEqual(b"mail-secret\n", run.call_args.kwargs["input"])                 # 行尾的 CR 去掉，口令只走标准输入
         self.assertTrue(run.call_args.kwargs["check"])
         self.assertNotIn("mail-secret", " ".join(str(part) for part in command))
-        self.assertEqual({"status": "ok", "operation": "smtp-password", "file": "secrets/smtp-password", "stored": True}, result)
-        script = command[-1]
+        self.assertEqual({"status": "ok", "operation": "smtp-password", "file": "secrets/smtp-password", "stored": True,
+                          "endpoint": "smtp.example.internal:587"}, result)
+        # 口令只为管理台当前配置的那一台邮件服务器设置：服务器地址作为脚本参数进容器，写在口令文件的第一行
+        self.assertEqual("smtp.example.internal:587", command[-1])
+        script = command[command.index("-c") + 1]
         compile(script, "<smtp password helper>", "exec")
+        self.assertIn('("smtp-endpoint: "+sys.argv[1]+"\\n").encode("utf-8")+secret+b"\\n"', script)
         for piece in ('info.st_uid!=10001', "os.fchmod(handle,0o400)", 'os.replace(temporary,folder/"smtp-password")',
                       "except BaseException:", "any(byte<33 or byte>126 for byte in secret)"):
             self.assertIn(piece, script)

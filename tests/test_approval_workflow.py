@@ -370,12 +370,23 @@ class ApprovalWorkflowTests(unittest.TestCase):
             self.assertEqual("该账号没有邮箱地址", rows()[("pending", "approver2")]["error"])
             self.assertEqual(2, len(approval_workflow.delivery_problems(self.service.store)))
             # 权限过宽的口令文件不被接受；口令只从文件读取，数据库里没有它
-            secret.write_text("mail-secret\n"); secret.chmod(0o644)
+            secret.write_text(notify_email.password_file("127.0.0.1", 2525, "mail-secret")); secret.chmod(0o644)
             retry()
             self.assertIn("权限", rows()[("pending", "approver1")]["error"])
             self.assertNotIn("mail-secret", json.dumps([dict(row) for row in self.service.store.all("SELECT * FROM approval_workflows")]))
-            # 服务器不可达：记录原因，按退避重试，不影响审批
+            # 口令只为设置它时确认的那一台服务器使用（文件第一行记着它）：管理台里换成别的服务器，或文件是只有口令的
+            # 旧格式，都不发——否则一个平台管理员把邮件服务器改成自己的，就能拿到这个只属于主机的口令
             secret.chmod(0o600)
+            secret.write_text("mail-secret\n")
+            retry()
+            self.assertIn("旧格式", rows()[("pending", "approver1")]["error"])
+            secret.write_text(notify_email.password_file("smtp.example.internal", 587, "mail-secret"))
+            retry()
+            self.assertIn("不是设置口令时确认的那一台（smtp.example.internal:587）", rows()[("pending", "approver1")]["error"])
+            self.assertNotIn("mail-secret", rows()[("pending", "approver1")]["error"])
+            secret.write_text(notify_email.password_file("127.0.0.1", 2525, "mail-secret"))
+            self.service.store.execute("UPDATE approval_notifications SET attempts=2 WHERE request_id=?", (transfer["id"],))
+            # 服务器不可达：记录原因，按退避重试，不影响审批
             stats = retry()
             first = rows()[("pending", "approver1")]
             self.assertEqual((3, 0, False, True), (first["attempts"], first["sent_at"], not first["error"],
@@ -670,7 +681,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as folder:
                 secret = Path(folder) / "smtp-password"
-                secret.write_text("mail-secret\n"); secret.chmod(0o600)
+                secret.write_text(notify_email.password_file("127.0.0.1", 2525, "mail-secret")); secret.chmod(0o600)
                 self.restart_with(replace(self.service.settings, smtp_password_file=str(secret)))
                 stats = self.service.service_approvals(int(time.time()) + 120)
         finally:

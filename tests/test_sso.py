@@ -232,7 +232,8 @@ class SSORouteTest(unittest.TestCase):
         server._SSO_STATES.update({f"s{i}": {"zone": "green", "expires": now + 600}
                                    for i in range(server._SSO_STATES_MAX)})
         status, _ = self._get("/v1/auth/sso/login")
-        self.assertEqual(503, status)                                      # 未过期的待完成登录达到上限时拒绝新发起
+        self.assertEqual(302, status)                                      # 表满了淘汰最早的一项，新登录照常发起（不再对所有人 503）
+        self.assertEqual(server._SSO_STATES_MAX, len(server._SSO_STATES))
 
     def test_callback_rejects_unknown_state(self):
         handler, captured = self._handler()

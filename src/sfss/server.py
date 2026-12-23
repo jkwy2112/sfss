@@ -27,8 +27,8 @@ from .types import (SIGNATURES as BUILTIN_SIGN_LIST, CustomTypeError, parse_cust
 from .approvals import relay_signature
 from .roles import (can_approve as _role_can_approve, can_transfer as _role_can_transfer,
                      create_role, delete_role, get_all_roles, get_role,
-                     has_page as _role_has_page, is_admin as _role_is_admin,
-                     update_role)
+                     has_capability as _role_has_capability, has_page as _role_has_page,
+                     is_admin as _role_is_admin, update_role)
 from .zone_manager import (ManagerError,
                            create_container, create_policy, create_wecom_workflow,
                            create_zone, delete_container, delete_policy,
@@ -40,7 +40,7 @@ from .zone_manager import (ManagerError,
 from .config import Settings, trusted_artifact_sha256
 from .db import Store
 from .jobs import SQLiteJobQueue
-from .operations import OperationError, acquire_runtime_lock
+from .operations import EMERGENCY_ADMIN, OperationError, acquire_runtime_lock
 from .pagination import CursorError, decode_cursor, encode_cursor
 from .scanners import build_scanners
 from .scanner_policy import required_scanner_errors
@@ -132,10 +132,29 @@ def ip_in_cidrs(address: str, configured: str) -> bool:
     return False
 
 
+def _same_redirect_uri(registered: str, candidate: str) -> bool:
+    """回调地址的比较：协议与主机不分大小写，默认端口 443 写不写都算一样，路径必须完全相同。"""
+    def key(value):
+        parts = urlparse(value)
+        return (parts.scheme.lower(), (parts.hostname or "").lower(), parts.port or 443, parts.path)
+    try:
+        return key(registered) == key(candidate)
+    except ValueError:
+        return False
+
+
 _SSO_STATES = {}
 # 待完成的 SSO 登录（已发出授权请求、尚未回调）的上限。每次发起登记一项，回调或过期时移除；
-# 没有上限的话，任何未登录的客户端都能让这张表只增不减。
+# 没有上限的话，任何未登录的客户端都能让这张表只增不减。到了上限淘汰最早的一项，而不是拒绝新发起的
+# 登录：此前表满就对所有人返回 503，一个未登录的客户端发 4096 次请求就能让所有门户的 SSO 登录被拒
+# 10 分钟，并且可以续（2026-12 的安全审计）。每个来源地址同时最多挂几项，同样淘汰自己最早的。
 _SSO_STATES_MAX = 4096
+_SSO_STATES_PER_SOURCE = 5
+_SSO_STATES_LOCK = threading.Lock()
+# SSO 账号与身份服务里那一个身份（sub 声明）的对应关系，存 system_config（不计入配置指纹）。
+# 用户名在身份服务里可以被改派给另一个人：同一个名字换了一个 sub，就不许登进原来那个人的账号。
+_SSO_SUBJECTS_KEY = "sso_subjects"
+_SSO_SUBJECTS_LOCK = threading.Lock()
 
 
 def public_object(obj):
@@ -484,21 +503,25 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(403, "SSO login is not allowed from this entrance")
                 now = int(time.time())
                 # 待完成的登录只保留 10 分钟：每次发起前清掉过期项
-                for stale in [key for key, entry in _SSO_STATES.items() if entry["expires"] < now]:
+                for stale in [key for key, entry in _SSO_STATES.items() if entry.get("expires", 0) < now]:
                     _SSO_STATES.pop(stale, None)
                 # 登录页的可用性探测（fetch，不跟随跳转）：只回答是否启用，不登记待完成登录、不记审计
                 if (parse_qs(urlparse(self.path).query).get("probe") or [""])[0] == "1":
                     return self.respond(200, {"sso": True})
-                if len(_SSO_STATES) >= _SSO_STATES_MAX:
-                    raise ServiceError(503, "too many pending SSO logins; retry later")
                 state = secrets.token_urlsafe(24)
                 nonce = secrets.token_urlsafe(16)
                 verifier = secrets.token_urlsafe(48)
-                proto = self.headers.get("X-Forwarded-Proto", "https").lower()
-                host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")
-                redirect_uri = f"{proto}://{host}/v1/auth/sso/callback"
-                _SSO_STATES[state] = {"zone": zone, "nonce": nonce, "verifier": verifier,
-                                      "redirect_uri": redirect_uri, "expires": now + 600}
+                redirect_uri = self._sso_redirect_uri()
+                address = self.client_ip()
+                with _SSO_STATES_LOCK:
+                    mine = sorted((entry.get("expires", 0), key) for key, entry in _SSO_STATES.items()
+                                  if entry.get("addr") == address)
+                    for _expires, key in mine[:max(0, len(mine) - _SSO_STATES_PER_SOURCE + 1)]:
+                        _SSO_STATES.pop(key, None)
+                    while len(_SSO_STATES) >= _SSO_STATES_MAX:
+                        _SSO_STATES.pop(min(_SSO_STATES, key=lambda key: _SSO_STATES[key].get("expires", 0)), None)
+                    _SSO_STATES[state] = {"zone": zone, "nonce": nonce, "verifier": verifier,
+                                          "redirect_uri": redirect_uri, "expires": now + 600, "addr": address}
                 url = authenticator.sso_client.authorization_url(redirect_uri, state, nonce, verifier)
                 self.audit("system", "session.login", "redirect", details={"sso": True, "zone": zone})
                 return self.respond(302, None, {"Location": url, "Cache-Control": "no-store"})
@@ -515,6 +538,24 @@ def make_handler(service: SFSSService, authenticator):
                 if not valid_username(username):
                     raise ServiceError(401, "SSO identity is not a valid SFSS username")
                 is_admin = username in getattr(authenticator, "bootstrap_admins", set())
+                # 本机应急管理员只属于主机：已持有本地口令的账号、以及留给它的默认名字，SSO 一律不签发会话——
+                # 否则身份服务里一个同名的账号就是平台管理员。SSO 也不为这个名字自动开户：那会抢先建出一个
+                # 普通账号，让 stack.sh admin-password 建不出应急管理员。引导管理员（SFSS_BOOTSTRAP_ADMINS
+                # 里列出的）不在此列。
+                if not is_admin and self._is_host_managed_name(username):
+                    self.audit(username, "session.login", "denied", details={"sso": True, "host_managed": True})
+                    raise ServiceError(403, "this account is managed on the host and signs in with its local password")
+                # 用户名在身份服务里换了一个身份（sub 声明变了）：不登进原来那个人的账号——角色、审批身份和
+                # 文件都挂在用户名上。管理员核对之后重置绑定（DELETE /v1/admin/users/<账号>/sso-binding），
+                # 下一次登录才记住新的身份。
+                subject = str(claims.get("sub") or "").strip()
+                remembered = self._sso_subjects().get(username)
+                if subject and remembered and remembered != subject:
+                    self.audit(username, "session.login", "denied", details={"sso": True, "identity_changed": True})
+                    raise ServiceError(403, "a different identity now carries this account name; an administrator "
+                                            "must confirm the change before it signs in")
+                if subject and remembered != subject:
+                    self._remember_sso_subject(username, subject)
                 if not service.store.one("SELECT username FROM users WHERE username=?", (username,)):
                     service.store.ensure_user(username, global_admin=is_admin,
                                               role="admin" if is_admin else "user")
@@ -527,7 +568,9 @@ def make_handler(service: SFSSService, authenticator):
                 token = authenticator.sessions.issue(username, zone,
                     audit=self.audit_payload(username, "session.login", "success",
                                              details={"sso": True, "zone": zone}))
-                origin = f"{self.headers.get('X-Forwarded-Proto', 'https').lower()}://{self.headers.get('X-Forwarded-Host') or self.headers.get('Host', '')}"
+                # 登录后回到发起登录的那个门户：地址取自登记过的回调地址，不再按这次请求的头拼
+                # （回调请求里的 Host 未必就是浏览器地址栏里的那个）。
+                origin = entry["redirect_uri"].rsplit("/v1/auth/sso/callback", 1)[0]
                 portal = zone if zone in service.settings.zone_registry.ids else "development"
                 # 带网关的部署里每个门户有自己的域名，页面在根路径上；不经网关的部署才按路径区分门户。
                 behind_gateway = service.settings.require_trusted_proxy
@@ -603,11 +646,21 @@ def make_handler(service: SFSSService, authenticator):
             if not approval_workflow.portal_allowed(service.store, self.zone(), service.settings.zone_registry):
                 raise ServiceError(403, "approvals are handled only at a zone portal enabled as an approval entrance")
 
-        def reject_admin_transfer(self, actor: str):
-            """平台管理员只做管理：任何文件上传/下载都必须使用普通个人账号。"""
+        def reject_admin_transfer(self, actor: str, capability: str = ""):
+            """平台管理员只做管理：任何文件上传/下载都必须使用普通个人账号。
+
+            角色的传输权限同时由接口执行（此前只有页面在用）：can_transfer 为假、或能力清单里没有这项传输的
+            角色，自己拼请求也传不了。服务令牌按令牌的权限判定，不看角色；没有角色定义的账号沿用放行。
+            """
             if service.store.is_global_admin(actor):
                 raise ServiceError(403, "platform administrators may not upload or download files; "
                                         "use a personal account")
+            if not capability or self.identity_record().credential_type == "service":
+                return
+            role = self._get_user_role(actor)
+            # 这里的 403 和别的拒绝一样由请求处理统一记进审计（request.denied，原因里带着是哪一项传输）
+            if not _role_can_transfer(service.store, role) or not _role_has_capability(service.store, role, capability):
+                raise ServiceError(403, "the role of this account does not allow " + capability)
 
         def is_trusted_proxy(self):
             return (getattr(getattr(self, "server", None), "sfss_unix_socket", False) or
@@ -757,8 +810,32 @@ def make_handler(service: SFSSService, authenticator):
                 raise ServiceError(400, "invalid JSON content length")
             try:
                 value = json.loads(self.rfile.read(length)); self._body_consumed = True; return value
+            except (TimeoutError, OSError) as exc:
+                raise ServiceError(408, "the request body was not received in time") from exc
             except Exception as exc:
                 raise ServiceError(400, "invalid JSON") from exc
+
+        def read_body_before_authentication(self, read):
+            """读取认证之前的请求体（登录、审批回传）：套接字超时暂时收到 30 秒以内，读完恢复。
+
+            这之前套接字超时是 3600 秒的 I/O 上限，而网关不缓冲请求体：一个只发请求头不发请求体的连接
+            就能占住一个工作线程一小时。超时或没读完的请求之后这条连接不再使用。
+            """
+            previous = None
+            if hasattr(self, "connection"):
+                previous = self.connection.gettimeout()
+                self.connection.settimeout(min(30, service.settings.request_io_timeout_seconds))
+            try:
+                return read()
+            except ServiceError:
+                # 请求体没读完（超时、长度不对）时这条连接不能接着用；读完了之后的正常错误响应不受影响
+                if not getattr(self, "_body_consumed", False): self._force_close = True
+                raise
+            except (TimeoutError, OSError) as exc:
+                self._force_close = True
+                raise ServiceError(408, "the request body was not received in time") from exc
+            finally:
+                if previous is not None: self.connection.settimeout(previous)
 
         def read_limited_body(self, maximum=64 * 1024):
             try: length = int(self.headers.get("Content-Length", "0"))
@@ -876,7 +953,9 @@ def make_handler(service: SFSSService, authenticator):
         def _handle_admin_roles(self, method, path):
             import json as _json
             actor = self.identity()
-            if not _role_is_admin(service.store, self._get_user_role(actor)):
+            # 按账号的管理员标志判定，不按角色名：用旧字段 global_admin 降级之后角色可能还是 admin（修了写入，
+            # 这里再兜一层），而角色一改又会把该角色所有持有人的 global_admin 置 1——被降级的人不能走到这里。
+            if not service.store.is_global_admin(actor):
                 raise ServiceError(403, "platform administrator required")
             if method == "GET" and len(path) == 3:
                 return self.respond(200, {"roles": get_all_roles(service.store)})
@@ -922,6 +1001,50 @@ def make_handler(service: SFSSService, authenticator):
         def _is_emergency_administrator(self, username):
             """持有本地口令的账号，即能从登录框进入的本机应急管理员。"""
             return bool(service.store.one("SELECT 1 AS ok FROM local_accounts WHERE username=?", (username,)))
+
+        def _is_host_managed_name(self, username):
+            """只能用本地口令登录的账号名：已持有本地口令的，以及留给本机应急管理员的默认名字（哪怕还没有创建）。"""
+            return username == EMERGENCY_ADMIN or self._is_emergency_administrator(username)
+
+        def _sso_redirect_uri(self):
+            """本次登录的回调地址：按转发的 Host 拼出来之后，必须是配置里登记的回调地址（SFSS_SSO_REDIRECT_URIS，
+            与身份服务里登记的一致）之一，并按登记的写法交给身份服务。
+
+            此前直接拿请求头里的 Host 去拼：网关原样转发客户端的 Host，身份服务若接受通配的回调地址，
+            打开精心构造的登录链接的人，他的会话就被发到别人指定的主机。没有登记回调地址的开发环境沿用
+            拼出来的地址；生产部署的预检要求登记。
+            """
+            proto = self.headers.get("X-Forwarded-Proto", "https").lower()
+            host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")).split(",")[0].strip().lower()
+            candidate = f"{proto}://{host}/v1/auth/sso/callback"
+            registered = [value.strip() for value in service.settings.sso_redirect_uris.replace(" ", ",").split(",")
+                          if value.strip()]
+            if not registered:
+                return candidate
+            matched = [value for value in registered if _same_redirect_uri(value, candidate)]
+            if not matched:
+                self.audit("system", "session.login", "denied", details={"sso": True, "unregistered_redirect": True})
+                raise ServiceError(400, "this address is not a registered SSO callback; open the portal at its own address")
+            return matched[0]
+
+        def _sso_subjects(self):
+            try:
+                value = json.loads(service.store.get_config(_SSO_SUBJECTS_KEY, "{}"))
+            except (TypeError, ValueError):
+                return {}
+            return value if isinstance(value, dict) else {}
+
+        def _remember_sso_subject(self, username, subject):
+            with _SSO_SUBJECTS_LOCK:
+                subjects = self._sso_subjects()
+                subjects[username] = subject[:128]
+                service.store.set_config(_SSO_SUBJECTS_KEY, json.dumps(subjects, sort_keys=True), "system")
+
+        def _forget_sso_subject(self, username):
+            with _SSO_SUBJECTS_LOCK:
+                subjects = self._sso_subjects()
+                if subjects.pop(username, None) is not None:
+                    service.store.set_config(_SSO_SUBJECTS_KEY, json.dumps(subjects, sort_keys=True), "system")
 
         def _may_hold_administrator_role(self, username):
             """SSO 部署里只有两类账号可以是平台管理员：主机上用 sfss-admin 创建的本地账号（持有本地口令），
@@ -1019,12 +1142,16 @@ def make_handler(service: SFSSService, authenticator):
                 raise ServiceError(409, "cannot delete the last admin")
             if not service.store.one("SELECT username FROM users WHERE username=?", (username,)):
                 raise ServiceError(404, "user not found")
+            # 这个人在审批流程里的身份随之去掉，在途申请的快照里也去掉；当前级别一个人不剩的申请按驳回结束。
+            # 不然这个人用 SSO 一登录，账号就被自动重建，审批身份原样还在。
+            retired = service.retire_approver(username, actor)
             # FK 约束：引用必须指向合法用户，用系统占位用户承接
             if not service.store.one("SELECT username FROM users WHERE username='system:deleted'"):
                 service.store.transaction([(
                     "INSERT INTO users(username, principal_type, enabled, role) VALUES('system:deleted','service',0,'service')",
                     ())])
-            service.store.transaction([
+            # 删除与审计记录在同一个事务里：中途崩溃不会留下“人删了、没有记录”的状态。
+            service.store.transaction_audited([
                 ("DELETE FROM local_accounts WHERE username=?", (username,)),
                 ("DELETE FROM auth_sessions WHERE username=?", (username,)),
                 ("DELETE FROM service_tokens WHERE username=?", (username,)),
@@ -1032,10 +1159,28 @@ def make_handler(service: SFSSService, authenticator):
                 ("DELETE FROM upload_sessions WHERE actor=?", (username,)),
                 ("UPDATE objects SET uploader='system:deleted' WHERE uploader=?", (username,)),
                 ("UPDATE outbound_transfers SET uploader='system:deleted' WHERE uploader=?", (username,)),
+                ("DELETE FROM approval_level_approvers WHERE username=?", (username,)),
+                ("DELETE FROM approval_im_bindings WHERE username=?", (username,)),
                 ("DELETE FROM users WHERE username=?", (username,)),
-            ])
-            self.audit(actor, "admin.user.delete", "success", object_id=username)
+            ], audit=self.audit_payload(actor, "admin.user.delete", "success", username,
+                                        details={"approval_requests_closed": retired}))
+            # 身份服务里这个名字以后给谁都不继承这个账号：下次 SSO 登录会开一个新账号
+            self._forget_sso_subject(username)
             return self.respond(204)
+
+        def _handle_user_sso_binding_reset(self, username):
+            """身份服务把一个用户名改派给了另一个人之后，SSO 回调拒绝这个名字登录（sub 变了）。管理员核对
+            之后在这里重置绑定：下一次登录记住新的身份。账号的角色、审批身份和文件保持不变。"""
+            actor = self.identity()
+            if not service.store.is_global_admin(actor):
+                raise ServiceError(403, "platform administrator required")
+            if not service.store.one("SELECT 1 AS ok FROM users WHERE username=?", (username,)):
+                raise ServiceError(404, "user not found")
+            forgotten = bool(self._sso_subjects().get(username))
+            self._forget_sso_subject(username)
+            self.audit(actor, "admin.sso_binding.reset", "success", object_id=username,
+                       details={"had_binding": forgotten})
+            return self.respond(200, {"username": username, "binding": "reset"})
 
         def dispatch(self, method):
             path = [unquote(piece) for piece in urlparse(self.path).path.split("/") if piece]
@@ -1145,10 +1290,14 @@ def make_handler(service: SFSSService, authenticator):
             self.enforce_runtime_acceptance(method, path)
             self.enforce_cookie_csrf(method, path)
             if method == "POST" and path in APPROVAL_CALLBACK_PATHS:
-                return self.handle_approval_callback()
+                # 签名在读完请求体之后才校验：读取只给很短的时间
+                return self.read_body_before_authentication(self.handle_approval_callback)
 
             if method == "POST" and path == ["v1", "auth", "login"]:
-                data = self.read_json()
+                # 认证之前的请求体只给很短的读取时间。此前沿用 3600 秒的 I/O 上限，而网关不缓冲请求体：
+                # 一个只发请求头不发请求体的连接就能占住一个工作线程一小时，约 128 个这样的连接就让
+                # 整个核心不再受理任何请求（2026-12 的安全审计）。
+                data = self.read_body_before_authentication(self.read_json)
                 username = str(data.get("username", ""))
                 if not valid_username(username): raise AuthenticationError("invalid username or password")
                 entrance = human_session_zone(self.headers)
@@ -1170,8 +1319,14 @@ def make_handler(service: SFSSService, authenticator):
                         current = [timestamp for timestamp in values if timestamp > now - 300]
                         if current: failed_logins[key] = current
                         else: failed_logins.pop(key, None)
-                    if len(failed_logins) >= 10000 and login_key not in failed_logins:
-                        raise ServiceError(429, "login protection capacity reached; retry later")
+                    # 表满了、或这个地址的条目太多时淘汰最早的，不拒绝新的登录：此前表满就对新的“地址 + 用户名”
+                    # 一律 429，约一万个不同的组合就能让应急管理员也登不进来。每个键仍按 5 分钟内 5 次失败限速。
+                    while failed_logins and len(failed_logins) >= 10000 and login_key not in failed_logins:
+                        failed_logins.pop(min(failed_logins, key=lambda key: min(failed_logins[key] or [now])), None)
+                    mine = sorted((min(values or [now]), key) for key, values in failed_logins.items()
+                                  if key[0] == login_key[0])
+                    for _stamp, key in mine[:max(0, len(mine) - 99)]:
+                        failed_logins.pop(key, None)
                     attempts = [timestamp for timestamp in failed_logins.get(login_key, []) if timestamp > now - 300]
                     failed_logins[login_key] = attempts
                 if len(attempts) >= 5: raise ServiceError(429, "too many failed login attempts; retry later")
@@ -1809,13 +1964,16 @@ def make_handler(service: SFSSService, authenticator):
                         raise ServiceError(400, f"invalid role: {role}")
                     if on_host and self._is_emergency_administrator(username) and role != "admin":
                         raise ServiceError(403, "the emergency administrator is managed on the host with sfss-admin")
-                    if on_host and role == "admin" and not self._may_hold_administrator_role(username):
+                    # 按角色的权限判定，不按角色名：admin_pages 含 "*" 的自定义角色同样就是平台管理员，
+                    # 此前只拦了名字叫 admin 的那一个。
+                    administrator = _role_is_admin(service.store, role)
+                    if on_host and administrator and not self._may_hold_administrator_role(username):
                         raise ServiceError(403, "single sign-on accounts cannot be platform administrators; the administrator "
                                                 "is the local account set up on the host with sfss-admin init-admin")
                     service.store.transaction([(
                         "UPDATE users SET role=?, global_admin=?, approver=? WHERE username=?",
-                        (role, 1 if role=="admin" else 0,
-                         1 if role in ("admin","security_officer","approver") else 0,
+                        (role, 1 if administrator else 0,
+                         1 if _role_can_approve(service.store, role) else 0,
                          username))])
                     self.audit(actor, "admin.user.role", "success", object_id=username,
                                details={"role": role})
@@ -1875,6 +2033,8 @@ def make_handler(service: SFSSService, authenticator):
                 return self._handle_admin_roles(method, path)
             if method == "DELETE" and len(path) == 4 and path[:3] == ["v1", "admin", "users"]:
                 return self._handle_user_delete(path[3])
+            if method == "DELETE" and len(path) == 5 and path[:3] == ["v1", "admin", "users"] and path[4] == "sso-binding":
+                return self._handle_user_sso_binding_reset(path[3])
             if method == "POST" and len(path) == 5 and path[:3] == ["v1", "admin", "users"] and path[4] == "im-binding":
                 # 为一个账号生成企业微信的账号绑定码：发给本人后，他在自己的企业微信里给审批机器人发“绑定 <码>”即完成绑定。
                 # 飞书按账号邮箱定位，不需要绑定码：对飞书这里返回 400 并说明原因。
@@ -2019,7 +2179,7 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(405, "direct uploads are disabled in production; use multipart upload sessions")
                 if not self.zone_has("inbound_upload"):
                     raise ServiceError(403, "uploads are accepted only from a zone with inbound_upload capability")
-                self.reject_admin_transfer(actor)
+                self.reject_admin_transfer(actor, "inbound_upload")
                 service.require_source_ip("inbound", self.client_ip())
                 filename = self.headers.get("X-Filename", "")
                 if not service._valid_filename(filename):
@@ -2053,7 +2213,7 @@ def make_handler(service: SFSSService, authenticator):
             if method in {"GET", "HEAD"} and len(path) == 4 and path[:2] == ["v1", "objects"] and path[3] == "download":
                 if not self.zone_has("inbound_download"):
                     raise ServiceError(403, "downloads are served only to a zone with inbound_download capability")
-                self.reject_admin_transfer(actor)
+                self.reject_admin_transfer(actor, "inbound_download")
                 obj = service.object_for_download(path[2], actor)
                 source = service.payload_file(obj["storage_path"])
                 if not self.respond_download(obj, source, method, storage=obj["storage_path"]): return
@@ -2115,7 +2275,7 @@ def make_handler(service: SFSSService, authenticator):
                     raise ServiceError(405, "direct uploads are disabled in production; use multipart upload sessions")
                 if not self.zone_has("outbound_upload"):
                     raise ServiceError(403, "outbound uploads are accepted only from a zone with outbound_upload capability")
-                self.reject_admin_transfer(actor)
+                self.reject_admin_transfer(actor, "outbound_upload")
                 service.require_source_ip("outbound", self.client_ip())
                 filename = self.headers.get("X-Filename", "")
                 if not service._valid_filename(filename): raise ServiceError(400, "valid X-Filename header required")
@@ -2142,7 +2302,7 @@ def make_handler(service: SFSSService, authenticator):
             if method in {"GET", "HEAD"} and len(path) == 4 and path[:2] == ["v1", "outbound"] and path[3] == "download":
                 if not self.zone_has("outbound_download"):
                     raise ServiceError(403, "outbound downloads are served only to a zone with outbound_download capability")
-                self.reject_admin_transfer(actor)
+                self.reject_admin_transfer(actor, "outbound_download")
                 transfer = service.outbound_for_download(path[2], actor)
                 source = service.payload_file(transfer["storage_path"])
                 if not self.respond_download(transfer, source, method, storage=transfer["storage_path"]): return
@@ -2156,7 +2316,7 @@ def make_handler(service: SFSSService, authenticator):
                     if direction in {"inbound", "outbound"} else frozenset()
                 if not allowed_sources or self.zone() not in allowed_sources:
                     raise ServiceError(403, "upload session is not allowed from this zone")
-                self.reject_admin_transfer(actor)
+                self.reject_admin_transfer(actor, direction + "_upload")
                 self.require_service_permission(identity, "inbound_upload" if direction == "inbound" else "outbound_upload")
                 service.require_source_ip(direction, self.client_ip())
                 try: total_size = int(data.get("total_size", 0))
@@ -2194,7 +2354,7 @@ def make_handler(service: SFSSService, authenticator):
                 session = service.get_upload_session(path[2], actor)
                 if self.zone() not in service.settings.zone_registry.zones_with(session["direction"] + "_upload"):
                     raise ServiceError(403, "upload part is not allowed from this zone")
-                self.reject_admin_transfer(actor)
+                self.reject_admin_transfer(actor, session["direction"] + "_upload")
                 service.require_source_ip(session["direction"], self.client_ip())
                 try: part_number = int(path[4]); length = int(self.headers.get("Content-Length", "0"))
                 except ValueError as exc: raise ServiceError(400, "invalid part number or Content-Length") from exc
@@ -2211,7 +2371,7 @@ def make_handler(service: SFSSService, authenticator):
                 session = service.get_upload_session(path[2], actor)
                 if self.zone() not in service.settings.zone_registry.zones_with(session["direction"] + "_upload"):
                     raise ServiceError(403, "upload completion is not allowed from this zone")
-                self.reject_admin_transfer(actor)
+                self.reject_admin_transfer(actor, session["direction"] + "_upload")
                 service.require_source_ip(session["direction"], self.client_ip())
                 record = service.complete_upload_session(path[2], actor)
                 self.audit(actor, "upload.session.complete", "success", record["id"],

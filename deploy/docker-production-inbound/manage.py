@@ -1519,6 +1519,8 @@ if RELAY:
             raise ValueError("the secrets directory does not exist yet; deploy first")
         self.lock()
         lock = json.loads(self.lock_path.read_text())
+        # 口令只为管理台当前配置的那一台邮件服务器设置：文件的第一行记下它，核心只把口令发给这一台。
+        endpoint = self.smtp_endpoint()
         script = """import os,stat,sys,tempfile
 from pathlib import Path
 folder=Path('/secrets'); info=folder.lstat()
@@ -1530,7 +1532,7 @@ if not secret or len(secret)>256 or any(byte<33 or byte>126 for byte in secret):
 handle,temporary=tempfile.mkstemp(dir=folder,prefix=".smtp-password-")
 try:
  os.fchmod(handle,0o400)
- os.write(handle,secret+b"\\n")
+ os.write(handle,("smtp-endpoint: "+sys.argv[1]+"\\n").encode("utf-8")+secret+b"\\n")
  os.fsync(handle)
  os.close(handle)
  os.replace(temporary,folder/"smtp-password")
@@ -1544,10 +1546,25 @@ print("ok")
         output = subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--user", "10001:10001",
                                  "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                                  "--mount", f"type=bind,src={self.secrets},dst=/secrets",
-                                 lock["PYTHON_IMAGE"], "python", "-c", script],
+                                 lock["PYTHON_IMAGE"], "python", "-c", script, endpoint],
                                 input=secret + b"\n", check=True, stdout=subprocess.PIPE, env=docker_environment())
         return {"status": "ok", "operation": "smtp-password", "file": "secrets/smtp-password",
-                "stored": output.stdout.strip() == b"ok"}
+                "stored": output.stdout.strip() == b"ok", "endpoint": endpoint}
+
+    def smtp_endpoint(self):
+        """管理台「审批流程」页当前配置的邮件服务器（主机:端口）。只读数据库，核心运行时也可以读。"""
+        script = ("import sqlite3,json; c=sqlite3.connect('file:%s/sfss.db?mode=ro',uri=True); "
+                  "r=c.execute(\"SELECT smtp_host,smtp_port FROM approval_workflows WHERE id=1\").fetchone(); "
+                  "print(json.dumps({'host':(r[0] if r else ''),'port':(int(r[1]) if r else 0)}))" % self.data_dir)
+        try:
+            result = json.loads(self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "core", "-c", script, capture=True))
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            raise ValueError("the mail server configured on the console could not be read; deploy first") from exc
+        host, port = str(result.get("host") or "").strip(), int(result.get("port") or 0)
+        if not re.fullmatch(r"[A-Za-z0-9.\-]{1,253}", host) or not 1 <= port <= 65535:
+            raise ValueError("set the mail server on the console first (approval workflow page, e-mail section), then run "
+                             "smtp-password again: the password is stored for that server and no other")
+        return f"{host.lower()}:{port}"
 
     def apply_pending_scanner_policy(self):
         script = (f"import sqlite3,json; c=sqlite3.connect('file:{self.data_dir}/sfss.db?mode=ro',uri=True); "

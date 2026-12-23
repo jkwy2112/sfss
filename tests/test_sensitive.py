@@ -6,6 +6,7 @@
 - 管理员的关键词只按字面匹配，英文不分大小写；不合法的关键词整体拒绝并说明原因；
 - 结果要让人知道检查了多大范围，没命中时也不能读成“内容安全”。
 """
+import time
 import unittest
 from unittest.mock import patch
 
@@ -149,3 +150,23 @@ class ContentNeverLeavesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LongLineTests(unittest.TestCase):
+    def test_long_lines_cost_bounded_time_and_the_result_says_so(self):
+        """一行很长的连续字符曾让匹配按平方级耗时：实测修复前一行 100 KB 要 3 到 6 秒（单行 8 MiB 是小时级），
+        审批人每打开一次申请就丢一个核心线程（2026-12 的安全审计）。现在每行只把开头 4 KiB 交给规则、量词都有上限，
+        并在结果里如实说明；规则该命中的照旧命中。"""
+        crafted = {"连续字符": b"A" * 100_000, "等号里夹关键字": (b"password=" + b"=" * 20) * 4500,
+                   "eyJ 重复": b"eyJ" * 33_000, "关键字后面的长串": b"password=" + b"A" * 100_000}
+        for label, line in crafted.items():
+            with self.subTest(line=label):
+                started = time.monotonic()
+                result = scan(line + b"\npassword=abcdefghijklmnop1234\nuser@example.com\n")
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertEqual(1, result["long_lines"])
+                self.assertEqual(["口令或令牌", "电子邮箱地址"], [hit["label"] for hit in result["hits"]])
+                self.assertIn("有 1 行超过 4.0 KiB，这些行只检查了开头部分", "".join(sensitive.facts(result)))
+        self.assertEqual((0, 1), (scan(b"A" * 4096)["long_lines"], scan(b"A" * 4097)["long_lines"]))
+        # 邮箱的本地部分只从一段连续字符的开头起匹配：能匹配到的与之前一样
+        self.assertEqual(3, scan("a.b+c@example.com x=y@z.io <john@sub.example.org>\n")["hits"][0]["count"])

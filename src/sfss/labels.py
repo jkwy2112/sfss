@@ -146,6 +146,7 @@ AUDIT_ACTIONS: Dict[str, str] = {
     'audit.export': '导出审计日志',
     'admin.user.delete': '删除账号',
     'admin.user.role': '修改账号角色',
+    'admin.sso_binding.reset': '重置单点登录身份绑定',
     'admin.wecom_workflow.create': '创建企微工作流',
     'admin.wecom_workflow.delete': '删除企微工作流',
     'admin.wecom_workflow.update': '修改企微工作流',

@@ -124,7 +124,7 @@ def flush(store, settings, now: int = None, limit: int = 20, summarizer=None, co
         # 口令只在真的要发第一封时读。文件缺失或权限不对：这一批邮件发不出去，按退避重试，原因留在记录里；
         # 走连接器的通知不受影响，照常发出。
         try:
-            secret = notify_email._password(settings.smtp_password_file)
+            secret = notify_email._password(settings.smtp_password_file, email_settings["host"], email_settings["port"])
         except (RuntimeError, OSError) as exc:
             for row in mail_rows:
                 _record(store, row, now, attempts=row["attempts"] + 1, error=str(exc), channel="email")

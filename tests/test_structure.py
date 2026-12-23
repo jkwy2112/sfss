@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 import struct
+import time
 import unittest
 import zipfile
 import zlib
@@ -227,3 +228,19 @@ class StructureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LongLineTests(unittest.TestCase):
+    def test_the_nature_of_a_text_with_one_very_long_line_is_judged_quickly(self):
+        """像日志、像代码的探测只看行首，编码串按字符集判断：此前拿整行去匹配，一行 16 MiB 的空格要 1.5 秒，
+        而且这一步在敏感内容扫描之前（2026-12 的安全审计）。判断结果与之前相同。"""
+        def facts(data, name):
+            return structure.facts(transfer(filename=name, size=len(data), media_type="text/plain",
+                                            classification="GENERAL", type_known=1), structure.BytesSource(data))
+        logs = b"".join(b"2026-12-17 10:00:%02d info ok\n" % index for index in range(30))
+        started = time.monotonic()
+        nature = facts(b" " * (4 * 1024 * 1024) + b"\n" + logs, "notes.txt")      # 结构摘要只读开头 16 MiB：后面的行要落在范围内
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("像日志（多数行以时间开头）", nature)
+        self.assertIn("含 3 行超长编码串", "".join(facts((b"/" + b"A" * 199 + b"\n") * 3, "notes.txt")))   # 200 个 base64 字符的行
+        self.assertNotIn("超长编码串", "".join(facts((b"A" * 199 + b"!\n") * 3, "notes.txt")))     # 含字符集以外的字符就不算

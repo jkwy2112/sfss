@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import codecs
 import re
+import time
 from typing import Dict, Iterable, List, Pattern, Tuple
 
 from .structure import human_size
@@ -25,9 +26,13 @@ MAX_KEYWORDS = 200
 MIN_KEYWORD_LENGTH = 2                        # 单个字符的关键词几乎处处命中，没有意义
 MAX_KEYWORD_LENGTH = 64
 SCAN_BYTES = 8 * 1024 * 1024                  # 只检查文件开头的这么多字节；超过时如实说明
+MAX_SCAN_LINE = 4096                         # 每一行只把开头这么多字符交给规则；更长的行只检查开头，并如实说明
+SCAN_SECONDS = 5.0                           # 一次扫描的时间上限：超了就停并如实说明（规则本身都是线性时间的，这是兜底）
 
-# 未加引号的值：至少含一个数字，排除 os.environ.get 这类路径和普通单词
-_UNQUOTED_VALUE = r"(?=[A-Za-z0-9+/_\-=]*[0-9])[A-Za-z0-9+/_\-=]{12,}"
+# 未加引号的值：至少含一个数字，排除 os.environ.get 这类路径和普通单词。
+# 各个量词都有上限：一个 100 KB 的“值”和一个 12 个字符的值一样只算一次命中，而正则的回溯是有界的——
+# 此前不设上限，一行很长的连续字符就能让匹配按平方级耗时，审批人每打开一次申请就丢一个核心线程（2026-12 的安全审计）。
+_UNQUOTED_VALUE = r"(?=[A-Za-z0-9+/_\-=]{0,63}?[0-9])[A-Za-z0-9+/_\-=]{12,256}"
 BUILTIN: Tuple[Tuple[str, str, Pattern], ...] = (
     ("private_key", "私钥或证书",
      re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*?(?:PRIVATE KEY|CERTIFICATE)-----")),
@@ -36,15 +41,17 @@ BUILTIN: Tuple[Tuple[str, str, Pattern], ...] = (
                 r"xox[baprs]-[A-Za-z0-9-]{10,})")),
     ("token", "口令或令牌",
      re.compile(r"(?i)(?<![A-Za-z0-9])(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|"
-                r"private[_-]?key|client[_-]?secret)\b\s*[:=]\s*(?:['\"][A-Za-z0-9+/_\-=!@#$%^&*]{8,}['\"]|" + _UNQUOTED_VALUE + r")")),
+                r"private[_-]?key|client[_-]?secret)\b\s*[:=]\s*(?:['\"][A-Za-z0-9+/_\-=!@#$%^&*]{8,4096}+['\"]|" + _UNQUOTED_VALUE + r")")),
     ("jwt", "网络令牌",
-     re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+     re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4096}+\.[A-Za-z0-9_-]{8,4096}+\.[A-Za-z0-9_-]{8,4096}")),
     ("id_card", "身份证号",
      re.compile(r"(?<![0-9A-Za-z])[1-9][0-9]{5}(?:18|19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9A-Za-z])")),
     ("phone", "手机号",
      re.compile(r"(?<![0-9A-Za-z])1[3-9][0-9]{9}(?![0-9A-Za-z])")),
     ("email", "电子邮箱地址",
-     re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])+)+")),
+     # 本地部分只能从一段连续字符的开头起匹配（前面的回头看）：否则每个位置都要把后面整段重新扫一遍，
+     # 一行没有 @ 的长字符就是平方级耗时；能匹配到的内容与不限制时完全一样。
+     re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])+)+")),
     ("intranet", "内网地址",
      re.compile(r"(?<![0-9.])(?:10(?:\.[0-9]{1,3}){3}|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.[0-9]{1,3}){2}|"
                 r"192\.168(?:\.[0-9]{1,3}){2})(?![0-9.])")),
@@ -135,17 +142,29 @@ def scan(source, keywords=()) -> Dict:
     limit = min(size, SCAN_BYTES)
     decoder, _encoding = text_decoder(source.read_head(8192))      # 与结构摘要同一个判断：UTF-8，或者 GBK / GB18030
     carry, number = "", 0
+    long_lines, stopped = 0, ""
+    deadline = time.monotonic() + SCAN_SECONDS
+
+    def feed(part: str, index: int) -> None:
+        nonlocal long_lines
+        if len(part) > MAX_SCAN_LINE:                # 异常地长的行：只查开头，记下来如实说明
+            long_lines += 1; part = part[:MAX_SCAN_LINE]
+        check(part, index)
+
     for chunk in source.stream(limit):
         parts = (carry + decoder.decode(chunk)).split("\n")
         carry = parts.pop()
         for part in parts:
             number += 1
-            check(part, number)
+            feed(part, number)
+        if time.monotonic() > deadline:              # 兜底：规则已经是线性时间的，正常文件用不到
+            stopped = "time"; carry = ""; break
     tail = carry + decoder.decode(b"", final=True)
     if tail:
-        check(tail, number + 1)
+        feed(tail, number + 1)
     return {"hits": [hits[label] for label, _pattern in rules if label in hits],
             "truncated": size > SCAN_BYTES, "limit": human_size(limit),      # 检查了多大范围：说明里如实写
+            "long_lines": long_lines, "stopped": stopped,
             "keywords": len(rules) - len(BUILTIN)}
 
 
@@ -162,4 +181,8 @@ def facts(result: Dict) -> List[str]:
         lines.append(f"未命中{checked}（只说明没撞上规则，不等于内容安全）")
     if result.get("truncated"):
         lines.append(f"只检查了文件开头的 {result.get('limit')}")
+    if result.get("long_lines"):
+        lines.append(f"有 {result['long_lines']} 行超过 {human_size(MAX_SCAN_LINE)}，这些行只检查了开头部分")
+    if result.get("stopped") == "time":
+        lines.append("敏感内容检查没有做完（文件行数极多或行极长）")
     return lines

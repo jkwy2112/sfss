@@ -135,6 +135,8 @@ class Settings:
     sso_issuer_url: str = ""
     sso_client_id: str = "sfss-web"
     sso_client_secret_file: str = ""
+    # 登记的回调地址（与身份服务里登记的完全一致）：SSO 登录只接受从这些地址发起的，回调地址也按登记的写法交给身份服务。
+    sso_redirect_uris: str = ""
     smtp_password_file: str = "/run/credentials/sfss-inbound/smtp-password"   # 审批邮件的口令文件（只放主机私有文件）
     sso_allow_insecure_endpoint: bool = False
     approval_relay_url: str = ""
@@ -229,6 +231,7 @@ class Settings:
             sso_issuer_url=os.getenv("SFSS_SSO_ISSUER_URL", "").strip(),
             sso_client_id=os.getenv("SFSS_SSO_CLIENT_ID", "sfss-web").strip(),
             sso_client_secret_file=os.getenv("SFSS_SSO_CLIENT_SECRET_FILE", "").strip(),
+            sso_redirect_uris=os.getenv("SFSS_SSO_REDIRECT_URIS", "").strip(),
             smtp_password_file=os.getenv("SFSS_SMTP_PASSWORD_FILE", "/run/credentials/sfss-inbound/smtp-password").strip(),
             sso_allow_insecure_endpoint=os.getenv(
                 "SFSS_SSO_ALLOW_INSECURE_ENDPOINT", "false"
@@ -316,7 +319,7 @@ class Settings:
 
     # system_config 里不计入配置指纹的键：管理台随时可改、保存即生效的运营数据，与上传来源白名单（network_policy 表）
     # 同类，改它不需要停机重新封存。其余的键都属于封存配置。
-    UNSEALED_KEYS = ("sensitive_keywords", "approval_portals", "storage_alert_percent")
+    UNSEALED_KEYS = ("sensitive_keywords", "approval_portals", "storage_alert_percent", "sso_subjects")
 
     def sealed_configuration(self, store) -> list:
         """计入配置指纹的 system_config 行。计算指纹的地方都用它：少排除一处，改一次关键词表就会让预检拒绝启动。"""
@@ -365,6 +368,17 @@ class Settings:
                     and not self.sso_allow_insecure_endpoint:
                 raise ValueError("production SSO issuer must use HTTPS, or set "
                                  "SFSS_SSO_ALLOW_INSECURE_ENDPOINT=true for an isolated internal Keycloak")
+            # 回调地址在核心里也要有：SSO 登录只接受从登记的地址发起的（见 server.py 的 _sso_redirect_uri）。
+            registered = [value.strip() for value in self.sso_redirect_uris.replace(" ", ",").split(",") if value.strip()]
+            if self.environment == "production" and not registered:
+                raise ValueError("production SSO requires SFSS_SSO_REDIRECT_URIS: the exact portal callback "
+                                 "addresses registered at the identity provider")
+            for uri in registered:
+                parts = urlparse(uri)
+                if (not parts.hostname or parts.path != "/v1/auth/sso/callback" or parts.query or parts.fragment
+                        or "*" in uri or (self.environment == "production" and parts.scheme != "https")):
+                    raise ValueError("SFSS_SSO_REDIRECT_URIS must be exact portal callback addresses "
+                                     "ending in /v1/auth/sso/callback")
         # SFSS_ZONES 已在 __post_init__ 解析；ZoneSpecError 是 ValueError 子类，
         # 非法清单在构造时即失败关闭。
         if self.auth_backend not in {"local", "oidc"}:

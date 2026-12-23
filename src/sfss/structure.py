@@ -497,10 +497,11 @@ def _elf(source: PayloadSource) -> List[str]:
 
 
 SAMPLE_LINES = 20000                     # 判断文本的性质、算重复率只看开头这么多行（内存有界）
+PROBE_CHARS = 1024                        # 判断一行像不像日志、像不像代码只看行首这么多字符
+BLOB_CHARS = "A-Za-z0-9+/="                # 很长的一串编码字符（base64 之类）：可能是编码过的数据或嵌入的文件
 LOG_LINE = re.compile(r"\s*\[?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[ T]\d{1,2}:\d{2}")     # 行首是日期时间：像日志
 CODE_LINE = re.compile(r"\s*(?:def|class|function|import|from|package|#\s*include|module|entity|library|use|fn|pub|sub|proc|"
                        r"return|var|let|const|type|struct|interface|switch|case|end\b|if|for|while)\b")
-BLOB_LINE = re.compile(r"[A-Za-z0-9+/=]{200,}")                    # 很长的一串编码字符：可能是编码过的数据或嵌入的文件
 # 按扩展名能看出的源码、文件与日志类型（这些扩展名的内容类型都是纯文本）
 SOURCE_SUFFIXES = {".py": "Python", ".c": "C", ".h": "C/C++ 头文件", ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".hpp": "C++ 头文件",
                    ".v": "Verilog", ".sv": "SystemVerilog", ".vhd": "VHDL", ".vhdl": "VHDL", ".js": "JavaScript", ".mjs": "JavaScript",
@@ -534,11 +535,14 @@ def _text(source: PayloadSource, filename: str) -> List[str]:
             if digest not in seen:
                 seen.add(digest); distinct += 1
             stripped = part.strip()
-            if LOG_LINE.match(part):
+            # 两个探测都只看行首：此前拿整行去匹配，行首的 \s* 遇到一行 16 MiB 的空格会逐字符回溯，
+            # 占住核心几十秒（2026-12 的安全审计）。
+            head = part[:PROBE_CHARS]
+            if LOG_LINE.match(head):
                 log_like += 1
-            if CODE_LINE.match(part) or stripped.endswith((";", "{", "}")):
+            if CODE_LINE.match(head) or stripped.endswith((";", "{", "}")):
                 code_like += 1
-            if len(part) >= 200 and BLOB_LINE.fullmatch(part.strip()):
+            if len(stripped) >= 200 and not stripped.strip(BLOB_CHARS):   # 按字符集判断，不用正则回溯
                 blobs += 1
 
     for chunk in source.stream(limit):

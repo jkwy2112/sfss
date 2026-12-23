@@ -137,3 +137,22 @@ class RealSmtpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PasswordBindingTests(unittest.TestCase):
+    def test_the_password_file_records_its_server_and_is_used_only_for_it(self):
+        """口令文件的第一行记着这份口令是为哪台邮件服务器设置的；发信时管理台里的服务器必须是那一台，否则不发。
+        此前口令可以发给管理台里填的任何一台——一个平台管理员把它改成自己的服务器，就能拿到这个只属于主机的口令
+        （2026-12 的安全审计）。只有口令的旧格式文件不再使用。"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "smtp-password"
+            path.write_text(notify_email.password_file("SMTP.Example.internal", 587, "mail-secret")); path.chmod(0o600)
+            self.assertEqual("smtp-endpoint: smtp.example.internal:587\nmail-secret\n", path.read_text())
+            self.assertEqual("mail-secret", notify_email._password(str(path), "smtp.example.internal", "587"))    # 主机不分大小写
+            with self.assertRaisesRegex(RuntimeError, "不是设置口令时确认的那一台（smtp.example.internal:587）"):
+                notify_email._password(str(path), "smtp.example.internal", 465)                                 # 换了端口也是另一台
+            with self.assertRaisesRegex(RuntimeError, "不是设置口令时确认的那一台"):
+                notify_email._password(str(path), "attacker.example.net", 587)
+            path.write_text("mail-secret\n")
+            with self.assertRaisesRegex(RuntimeError, "旧格式"):
+                notify_email._password(str(path), "smtp.example.internal", 587)

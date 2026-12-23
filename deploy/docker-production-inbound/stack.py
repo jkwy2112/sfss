@@ -690,8 +690,10 @@ class Stack:
         require(first and first == second, "the two entries must match and must not be empty")
         result = self.manage("smtp-password", output=True, data=first.encode("ascii") + b"\n")
         require(result.get("stored") is True, "manage.sh smtp-password did not confirm that the password was stored")
-        print("SMTP password stored in the deployment's private directory. The core picks it up the next time it sends "
-              "mail; no restart and no re-seal are needed.", flush=True)
+        print(f"SMTP password stored in the deployment's private directory for {result.get('endpoint', 'the configured mail server')}. "
+              "The core picks it up the next time it sends mail; no restart and no re-seal are needed.", flush=True)
+        print("The password is used only for that server: if the mail server is changed on the console, mail is not sent "
+              "until the password is set again for the new one.", flush=True)
 
     def revoke_local_password(self, username):
         """撤销一个账号的本地口令（此后只能经企业 SSO 登录）。口令表不计入配置指纹，无需重新封存。"""

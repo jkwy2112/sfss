@@ -15,15 +15,38 @@ from email.utils import formatdate
 from . import approval_notice
 
 FOOTER = "这是系统自动发出的通知，请勿直接回复。"
+ENDPOINT_MARK = "smtp-endpoint: "      # 口令文件的第一行：这份口令是为哪一台邮件服务器设置的（主机:端口）
 
 
-def _password(path: str) -> str:
-    """读取邮件口令文件：必须是只对属主可读的普通文件。"""
+def endpoint(host, port) -> str:
+    """口令文件里记的邮件服务器：主机不分大小写，端口是整数。"""
+    return f"{str(host or '').strip().lower()}:{int(port or 0)}"
+
+
+def password_file(host, port, secret: str) -> str:
+    """口令文件的内容：第一行记邮件服务器，其后是口令。主机命令 smtp-password 写的就是这个格式。"""
+    return f"{ENDPOINT_MARK}{endpoint(host, port)}\n{secret}\n"
+
+
+def _password(path: str, host: str = "", port=0) -> str:
+    """读取邮件口令文件：必须是只对属主可读的普通文件，第一行记着这份口令是为哪一台邮件服务器设置的。
+
+    给出 host / port（管理台当前配置的邮件服务器）时，它必须是那一台：管理台可以改邮件服务器的地址，而主机上的
+    口令只发给运维在设置口令时确认过的那一台——否则一个平台管理员把地址改成自己的服务器，就能拿到这个只属于
+    主机的口令（2026-12 的安全审计）。只有口令的旧格式文件不再使用：在主机上重新执行 stack.sh smtp-password。
+    """
     info = _stat(path)
     if stat.S_IMODE(info.st_mode) & 0o077:
         raise RuntimeError("邮件口令文件的权限必须是 0400 或 0600")
     with open(path, "r", encoding="utf-8") as stream:
-        secret = stream.read().strip()
+        first, _, rest = stream.read().partition("\n")
+    if not first.startswith(ENDPOINT_MARK):
+        raise RuntimeError("邮件口令文件是旧格式，没有记下它为哪台邮件服务器设置：在主机上重新执行 stack.sh smtp-password")
+    recorded = first[len(ENDPOINT_MARK):].strip()
+    if host and recorded != endpoint(host, port):
+        raise RuntimeError(f"管理台里的邮件服务器（{host}:{port}）不是设置口令时确认的那一台（{recorded}），邮件没有发出；"
+                           "要让口令发给新的服务器，在主机上重新执行 stack.sh smtp-password")
+    secret = rest.strip()
     if not secret:
         raise RuntimeError("邮件口令文件是空的")
     return secret

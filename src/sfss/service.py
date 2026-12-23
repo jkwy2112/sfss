@@ -301,7 +301,7 @@ class SFSSService:
                 "ORDER BY username")]
             if not recipients:
                 return {"skipped": "没有带邮箱地址的平台管理员"}
-            secret = notify_email._password(self.settings.smtp_password_file)
+            secret = notify_email._password(self.settings.smtp_password_file, email["host"], email["port"])
             percent, threshold = space["used_percent"], space["alert_percent"]
             subject = f"【SFSS】存储空间提醒：已占用 {percent}%（提醒阈值 {threshold}%）"
             body = "\n".join([
@@ -1286,6 +1286,11 @@ class SFSSService:
         # 职责分离：申请人不能审批自己的申请。发起审批时申请人已从各级名单里去掉，这里再明确拒绝一次。
         if actor == transfer["uploader"]:
             raise ServiceError(403, "the applicant cannot decide their own request")
+        # 审批人必须是在用的个人账号：被停用或删除的审批人，手里还没过期的决定令牌不算数
+        # （门户里的决定和审批连接器回传的决定都经过这里）。
+        approver = self.store.one("SELECT enabled, principal_type FROM users WHERE username=?", (actor,))
+        if not approver or not approver["enabled"] or approver["principal_type"] != "human":
+            raise ServiceError(403, "the approver's account is disabled or removed")
         if actor not in request["approvers"]:
             raise ServiceError(403, "only the approvers of the current level may decide this request")
         policy = self.outbound_policy()
@@ -1321,6 +1326,43 @@ class SFSSService:
         approved_transfer = self._apply_outbound_decision(transfer, True, comment, actor)
         approval_workflow.queue(self.store, transfer_id, "approved", [transfer["uploader"]])
         return approved_transfer
+
+    def retire_approver(self, username: str, actor: str) -> int:
+        """平台管理员删除账号时调用：这个人在审批流程各级的审批人身份随之去掉，在途申请的快照里也去掉。
+
+        不去掉的话，这个人用 SSO 一登录账号就被自动重建，快照里的审批身份原样还在。当前级别或后面任何
+        一级因此一个人不剩的申请（申请人不能审批自己）按驳回结束——它走不到头；申请人收到通知，可以
+        修改后重新提交。返回因此结束的申请数。
+        """
+        closed = 0
+        rows = self.store.all(
+            "SELECT r.id, r.snapshot, r.current_level, t.uploader AS uploader FROM approval_requests r "
+            "JOIN outbound_transfers t ON t.id=r.id WHERE r.state='pending' AND t.state='pending_approval'")
+        for row in rows:
+            snap = json.loads(row["snapshot"] or "{}")
+            if not any(username in level.get("approvers", []) for level in snap.get("levels", [])):
+                continue
+            for level in snap.get("levels", []):
+                if username in level.get("approvers", []):
+                    level["approvers"].remove(username)
+            # 当前级别或后面任何一级一个人不剩（申请人不能审批自己）：这份申请走不到头，按驳回结束
+            ahead = [level for level in snap.get("levels", []) if level["order"] >= row["current_level"]]
+            if all(level.get("approvers") for level in ahead):
+                self.store.execute("UPDATE approval_requests SET snapshot=? WHERE id=?",
+                                   (json.dumps(snap, ensure_ascii=False), row["id"]))
+                continue
+            comment = "某一级的审批人账号已被删除，没有其他人能处理；申请按驳回结束，可以修改后重新提交"
+            now = int(time.time())
+            approval_workflow.record_decision(self.store, row["id"], row["current_level"], actor, "rejected", comment, now)
+            approval_workflow.finish(self.store, row["id"], "rejected", now)
+            self.outbound_transition(row["id"], "approval_rejected", approval_actor=actor, approval_comment=comment)
+            approval_workflow.queue(self.store, row["id"], "rejected", [row["uploader"]])
+            self.store.audit(request_id=f"approval-retired-{row['id']}-{now}", actor=actor,
+                             action="approval.decision", object_id=row["id"], outcome="rejected",
+                             source_zone="isolation", remote_addr="local",
+                             details={"level": row["current_level"], "comment": comment, "retired_approver": username})
+            closed += 1
+        return closed
 
     def smtp_password_present(self) -> bool:
         """邮件口令文件是否就绪：只检查存在、类型与权限，不读出内容。"""

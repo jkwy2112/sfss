@@ -298,7 +298,7 @@ class ApprovalConnectorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             secret = Path(folder) / "smtp-password"
             self.enable_connector(smtp_password_file=str(secret))
-            secret.write_text("mail-secret\n"); secret.chmod(0o600)
+            secret.write_text(notify_email.password_file("127.0.0.1", 2525, "mail-secret")); secret.chmod(0o600)
             self.service.store.execute("UPDATE users SET email='one@example.internal' WHERE username='approver1'")
             self.use_workflow(email={"notify": True, "host": "127.0.0.1", "port": 2525, "security": "starttls",
                                      "username": "sfss", "sender": "sfss@example.internal", "portal_url": "https://red.example.internal:8444"},
@@ -495,7 +495,7 @@ class EndToEndTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             secret = Path(folder) / "smtp-password"
             self.enable_connector(smtp_password_file=str(secret))
-            secret.write_text("mail-secret\n"); secret.chmod(0o600)
+            secret.write_text(notify_email.password_file("127.0.0.1", 2525, "mail-secret")); secret.chmod(0o600)
             self.setUpEndToEnd()
             self.service.store.execute("UPDATE users SET email='one@example.internal' WHERE username='approver1'")
             self.use_workflow(email={"notify": True, "host": "127.0.0.1", "port": 2525, "security": "starttls",
