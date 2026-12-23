@@ -695,3 +695,38 @@
   “用户注册”与“允许改用户名”是否关闭，`sfss-client` 的回调地址是否精确的三条；yara 命令行在自己的 `--timeout`
   触发时的退出码与输出（扫描器把“退出码 0 且无输出”判为干净）；lark-oapi 1.9.0 的异常文本与日志里会不会带出
   长连接地址上的 `access_key` / `ticket`；企业微信 markdown 消息的大小上限。
+
+## 2026-12-23：安全审计第二批（`REL-2026.12.23-02`）
+
+- **范围**：审计里“接入审批连接器或启用外发之前要修”的发现和几处低危（第一批见上一节）。提交 `1ea54c6`，
+  `scripts/check.sh` 998 项通过（新增 18 项）；连接器的测试另在装了 `lark-oapi==1.9.0` 的环境里跑了一遍
+  （35 项，平日跳过的两条真实 SDK 用例也跑了）。
+- **审批连接器**（高，生产尚未部署）：两个监听的 TLS 握手此前在 accept 循环里同步进行、没有时限、线程数没有上限，
+  一个只连不握手的连接就能让处理页和核心登记一起停住。现在握手在各自的连接线程里进行（`do_handshake_on_connect=False`，
+  `_Handler.setup`），请求头、请求体、握手各限时 30 秒，每个监听同时最多 48 条连接（`_Server`）。`ListenerTests` 用
+  真实 TLS 证书守住：撤回修复时“只连不握手”的用例让监听卡死。IM 文本消息的回答每个渠道最多 4 个线程、每个来源每分钟
+  6 条；过期的通知在处理页上不再可读、清理时作废。
+- **审批通知**：账号的企业微信 / 飞书地址或邮箱被改掉、清除、换绑之后，已送出的决定卡片和链接作废
+  （`approval_workflow.decision_revocation`，在调用方自己的带审计事务里；绑定码换绑后 `revoke_decision_tokens`）。
+  只改“通知方式”或原样保存不作废。已停用的账号不排队，发送时到此为止、不签发决定令牌。
+- **部署包**：复制私钥一律用 `deploy_common.copy_private`（`pki init` / `pki rotate`、续期历史与同步、
+  `install_server_certificate`）；`manage.py prepare()` 用 `copy_key`（私钥 0400、证书 0444）。恢复演练的暂存目录
+  `state/restore-inputs/<id>` 是 0700、归档一创建就是 0400、演练成功或失败之后都删掉；`scripts/unify_merge.py` 的
+  备份目录 0700、文件 0600。`render()` 把 `SFSS_BOOTSTRAP_ADMINS` 按应答文件写回，环境示例里不再有占位账号。
+  旧版 `deploy/production/gateway-install.sh` 只替换服务器级的管理来源行，并核对心跳 location 的 `deny all` 还在。
+- **核心**：对象存储的下载副本落盘前先看剩余空间（`payload_file(storage, size=…)`，扣掉安全余量放不下就 507）；
+  下载审计在第一个字节发出之前落盘（`respond_download(on_start=…)`）；文件名以圆点结尾的不收；删除账号时删掉他的
+  分片目录（`service.discard_staging`）；配置写入、角色变更、`revoke-local-password` 都与审计记录在同一个事务里
+  （`Store.config_statements` + `transaction_audited`）；核心 → 连接器 / 中继的客户端不跟随重定向
+  （`approvals._NoRedirect`）。
+- **前端**：`logout()` 的最后整页重载，上一位用户的管理数据不留在页面和模块状态里。
+- **有意没改的**：决定令牌在核心数据库里仍是明文（只存摘要会让重试时无法沿用同一个令牌，还要连着改连接器的幂等键）。
+  审计把它评为低危的“弱点”，要配合“能读到数据库或备份”才能利用；配套的暂存副本已改成创建即私有，这条链断在那里。
+  等连接器真正部署之前再单独设计。
+- **发布**：`REL-2026.12.23-02`。冒烟三个方向通过（入站 111 项、出站 126 项、双向 152 项）。原地升级 94 秒，验证
+  35 项通过、换目录后又 35 项；审计里依次出现 `platform.stopped`、`platform.configuration.resealed`、
+  `platform.release.upgraded`、`platform.started`。在真实网关上核对：三个门户从自己的地址发起 SSO 登录都跳转到身份
+  服务，伪造 `Host` 返回 400；线上下发的 `app.js` 是新版本。
+- **审计报告**：给所有者的中文报告在工作站的 `~/sfss-security-audit/SFSS-安全审计报告-2026-12.md`（已修复 46 条发现 +
+  5 个弱点；未修复 40 条 + 6 个弱点，逐项写了原因；需要所有者核对的部署侧事实；覆盖缺口）。技能的原始报告与基线在同一
+  目录的 `run-1/` 下。
