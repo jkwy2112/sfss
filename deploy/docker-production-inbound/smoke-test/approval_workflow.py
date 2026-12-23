@@ -30,6 +30,7 @@ import time
 from direction import fixture, profile
 
 PASSWORD = 'qa-mail-secret-7f3a'
+MAIL_HOST = 'smtp.qa.invalid'      # the mail server the password is stored for: the console must name it when the password is set
 
 
 def verify(root, project, compose, override, env):
@@ -116,15 +117,22 @@ def verify(root, project, compose, override, env):
     def stored_password():
         """Read the stored file's metadata and digest as the service account (the directory is closed to the host)."""
         image = json.loads((root / 'state/config/images.lock.json').read_text())['PYTHON_IMAGE']
-        script = ("import hashlib,json,stat;from pathlib import Path;p=Path('/secrets/smtp-password');i=p.lstat();"
-                  "print(json.dumps({'regular':stat.S_ISREG(i.st_mode),'uid':i.st_uid,'gid':i.st_gid,"
+        script = ("import hashlib,json,stat;from pathlib import Path;p=Path('/secrets/smtp-password');"
+                  "i=p.lstat() if p.exists() else None;"
+                  "print(json.dumps({'present':i is not None} if i is None else {'present':True,"
+                  "'regular':stat.S_ISREG(i.st_mode),'uid':i.st_uid,'gid':i.st_gid,"
                   "'mode':oct(stat.S_IMODE(i.st_mode)),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}))")
         result = run(['docker', 'run', '--rm', '--network', 'none', '--read-only', '--user', '10001:10001', '--cap-drop', 'ALL',
                       '--security-opt', 'no-new-privileges:true', '--mount', f'type=bind,src={secrets},dst=/secrets,readonly',
                       image, 'python', '-c', script])
         return json.loads(result.stdout.strip().splitlines()[-1])
 
-    expected = hashlib.sha256((PASSWORD + '\n').encode()).hexdigest()
+    # The stored file names the mail server it was set for on its first line; the password follows.
+    expected = hashlib.sha256(f'smtp-endpoint: {MAIL_HOST}:587\n{PASSWORD}\n'.encode()).hexdigest()
+    definition = {'enabled': True, 'name': '外发审批', 'remind_after_minutes': 60, 'remind_repeat_minutes': 0,
+                  'levels': [{'name': '一级', 'approvers': ['qa-alice']}, {'name': '二级', 'approvers': ['qa-alice']}],
+                  'email': {'notify': False, 'host': '', 'port': 587, 'security': 'starttls', 'username': '', 'sender': '',
+                            'portal_url': ''}}
     session = sign_in()
 
     # 1. A fresh deployment has no mail password, and the console says so. The workflow is as flow.py left it:
@@ -140,15 +148,37 @@ def verify(root, project, compose, override, env):
           '(only the portal approved outbound files land at may handle them; the submitting portal never may)'
           + (' and the workflow the transfer flow configured' if configured else ''), flush=True)
 
-    # 2. manage.sh smtp-password: the password travels on stdin only and is stored by a one-off container.
+    # 2. manage.sh smtp-password: the password travels on stdin only and is stored by a one-off container. The password
+    #    is stored for the mail server the console names at that moment: the first line of the file records it, and the
+    #    core sends the password to that server and no other (a platform administrator who changes the server on the
+    #    console cannot have the host's password sent elsewhere). With no server named, the command refuses.
+    refused = subprocess.run(manager + ['smtp-password'], text=True, capture_output=True, input=PASSWORD + '\n')
+    if refused.returncode == 0 or 'set the mail server on the console' not in refused.stdout + refused.stderr \
+            or stored_password()['present'] is not False:
+        raise RuntimeError(f'smtp-password was not refused while the console names no mail server: '
+                           f'{refused.returncode} {refused.stdout[-300:]}')
+    print('PASS: smtp-password is refused while the console names no mail server, and stores nothing', flush=True)
+    # The workflow as it was found (step 8 leaves it so): flow.py's definition, or the disabled valid definition of step 6
+    # (the initial one names the same approver on both levels, which the console refuses).
+    as_found = found if configured else {**definition, 'enabled': False,
+                                         'levels': [{'name': '部门主管', 'approvers': ['qa-alice']},
+                                                    {'name': '安全负责人', 'approvers': ['qa-bob']}]}
+    status, payload = call('PUT', '/v1/admin/approval-workflow', {**as_found, 'email': {**as_found['email'], 'host': MAIL_HOST}})
+    if status != 200:
+        raise RuntimeError(f'the mail server could not be named on the console: HTTP {status} {payload}')
     result = run(manager + ['smtp-password'], PASSWORD + '\n')
     outcome = json.loads([line for line in result.stdout.splitlines() if line.startswith('{')][-1])
-    if outcome.get('stored') is not True or PASSWORD in result.stdout + result.stderr:
-        raise RuntimeError(f'smtp-password did not confirm the storage, or echoed the password: {outcome}')
+    if outcome.get('stored') is not True or outcome.get('endpoint') != f'{MAIL_HOST}:587' or PASSWORD in result.stdout + result.stderr:
+        raise RuntimeError(f'smtp-password did not confirm the storage for the mail server the console names, '
+                           f'or echoed the password: {outcome}')
     stored = stored_password()
-    if stored != {'regular': True, 'uid': 10001, 'gid': 10001, 'mode': '0o400', 'sha256': expected}:
+    if stored != {'present': True, 'regular': True, 'uid': 10001, 'gid': 10001, 'mode': '0o400', 'sha256': expected}:
         raise RuntimeError(f'the stored password file has unexpected metadata: {stored}')
-    print('PASS: manage.sh smtp-password stored the password through a one-off container (UID 10001, 0400, stdin only)', flush=True)
+    status, payload = call('PUT', '/v1/admin/approval-workflow', as_found)
+    if status != 200:
+        raise RuntimeError(f'the workflow could not be put back as it was found: HTTP {status} {payload}')
+    print('PASS: manage.sh smtp-password stored the password through a one-off container for the mail server the console '
+          'named (UID 10001, 0400, stdin only; the file names that server on its first line)', flush=True)
 
     # 3. The running core picks the file up without a restart.
     status, payload = call('GET', '/v1/admin/approval-workflow')
@@ -186,10 +216,6 @@ def verify(root, project, compose, override, env):
         # 单引号 f-string 的替换字段里用了双引号时，字面部分不能再出现双引号（3.12 起报 unterminated f-string literal）。
         raise RuntimeError(f'this fixture is a {direction["mode"]} deployment; exactly the directions it carries must be '
                            f'deployed: {payload["directions"]}')
-    definition = {'enabled': True, 'name': '外发审批', 'remind_after_minutes': 60, 'remind_repeat_minutes': 0,
-                  'levels': [{'name': '一级', 'approvers': ['qa-alice']}, {'name': '二级', 'approvers': ['qa-alice']}],
-                  'email': {'notify': False, 'host': '', 'port': 587, 'security': 'starttls', 'username': '', 'sender': '',
-                            'portal_url': ''}}
     # A cookie session may not mutate without the CSRF header: the new endpoints get the same protection as the rest.
     status, payload = call('PUT', '/v1/admin/approval-workflow', definition, headers=session)
     if status != 403 or 'CSRF' not in payload.get('error', ''):
