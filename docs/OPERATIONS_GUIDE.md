@@ -233,7 +233,7 @@ GBK / GB2312 编码的文本（Windows 工具导出的文件常见）能正常�
 | `access-policy` | 查看网络访问白名单 |
 | ★ `set-access-policy` | 修改网络访问白名单（停服、写入、重新渲染封存、启动） |
 | ★ `upgrade-release` | 原地更换发布包（先停机备份，验证不过自动回退） |
-| ★ `rollback-release` | 回到上一个发布包 |
+| ★ `manage.sh --env <应答文件> rollback-release --snapshot <快照目录>` | 回到上一个发布包。**这是 `manage.sh` 的命令，`stack.sh` 没有**：它停掉核心、恢复升级前的镜像锁、配置和应答文件，**到此为止、不启动服务**。之后要把上一版的工具目录换回 `/opt/sfss-release`，再用它自己的 `stack.sh --env <应答文件> start` 启动并验证。只有在升级之后没有重新封存、没有改过白名单和应答文件时才能这样回退。完整步骤见部署手册的「更换发布包（原地升级）」 |
 
 **审批连接器**有自己的工具目录和命令（`deploy/approval-connector/README.md`）：`check` 检查配置，`run` 运行，`send-test` 给指定账号发一条测试消息。
 

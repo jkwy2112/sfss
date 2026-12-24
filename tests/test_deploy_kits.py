@@ -876,8 +876,14 @@ class StackTests(unittest.TestCase):
                 with self.assertRaisesRegex(COMMON.DeployError, "cancelled"):
                     stack.upgrade_release(str(lock), "d" * 64, "", False)
             self.assertEqual([], calls)
-            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="yes"):
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="yes"), \
+                 patch.object(STACK, "log") as logged:
                 self.assertEqual(upgraded, stack.upgrade_release(str(lock), "d" * 64, "", False))
+            # 成功时也报出配置快照和停机备份：之后手工回退（manage.sh rollback-release --snapshot …）要用
+            summary = "".join(str(call.args[0]) for call in logged.call_args_list if "数据保留" in str(call.args[0]))
+            self.assertIn("/state/changes/upgrade-1", summary)
+            self.assertIn("/var/backups/x.tar", summary)
+            self.assertIn("manage.sh rollback-release", summary)
             stop.assert_called_once_with()
             self.assertEqual([("upgrade-release", ("--image-lock", str(lock), "--expected-sha256", "d" * 64)), ("up", ())], calls)
             verify.assert_called_once_with()

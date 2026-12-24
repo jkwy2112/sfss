@@ -120,7 +120,7 @@ PYTHONPATH=src python3.14 -m sfss.operations init-admin --data-dir /tmp/sfss-dev
 ## 安全审计
 
 - 2026-12-22 用 security-audit 技能做了第一次全量审计（单元复审模式，只读代码、不执行）。报告与基线在工作站的 `~/sfss-security-audit/run-1/`（`FINAL-REPORT.md`、`report/baseline.json`——基线列出还没修的缺陷，不进仓库）；下一次用 `plan-units.cjs --baseline <基线> --stale-only` 只复审改动过的单元。每条发现是模型的判断，动手前先读它引用的那一行。
-- 第一批修复（与运行中的生产相关、经复核确认的发现）随 `REL-2026.12.23-01` 发布，第二批（连接器的监听、IM 换绑后旧卡片作废、恢复演练的暂存副本与备份的权限、私钥文件一创建就是私有权限、下载审计的时机等）随 `REL-2026.12.23-02` 发布，见 `docs/DOCKER_INBOUND_ACCEPTANCE.md`。**审计里还没做的**：只涉及 V2 的发现（生产没在用）；MinIO 容器挂了整个秘密目录（要改 `compose.yaml`，原地升级不允许，得重新部署时做）；决定令牌明文；旧版虚拟机安装脚本（`deploy/production/blue-install.sh` 按进程列表取 nginx 用户、pip 不钉版本；`deploy/gateway-install.sh` 的 `sfss_api` 限流没有挂上）——这套部署不用它们，用之前要么修要么退役。
+- 第一批修复（与运行中的生产相关、经复核确认的发现）随 `REL-2026.12.23-01` 发布，第二批（连接器的监听、IM 换绑后旧卡片作废、恢复演练的暂存副本与备份的权限、私钥文件一创建就是私有权限、下载审计的时机等）先随 `REL-2026.12.23-02` 发布，那一版的登录页有死循环、谁都登录不了，次日回退；**第二批实际是随 `REL-2026.12.24-01` 上线的**（见 `docs/DOCKER_INBOUND_ACCEPTANCE.md` 的 2026-12-23、12-24 两节）。**审计里还没做的**：只涉及 V2 的发现（生产没在用）；MinIO 容器挂了整个秘密目录（要改 `compose.yaml`，原地升级不允许，得重新部署时做）；决定令牌明文；旧版虚拟机安装脚本（`deploy/production/blue-install.sh` 按进程列表取 nginx 用户、pip 不钉版本；`deploy/gateway-install.sh` 的 `sfss_api` 限流没有挂上）——这套部署不用它们，用之前要么修要么退役。
 - 已知的覆盖缺口：规划器不审 `.inc` / `.template` / `.example`（网关的反向代理规则 `deploy/nginx/*-proxy.inc` 在其中）和超过大小上限的 `AGENTS.md`、`src/sfss/web/index.html`。审计代理跑在本机（不是容器），每个代理只有读、找、搜三种工具，先过自检（`delegate/run-agents.cjs --self-test`）。
 
 ## 关键文件

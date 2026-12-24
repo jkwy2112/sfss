@@ -871,7 +871,10 @@ class Stack:
                               f"{result['previous']}; that release is running again. Cause: {exc}.{still_failing} "
                               f"Data backup taken before the upgrade: {result['backup']['output']}") from exc
         backup = result["backup"]
-        log(f"已从 {result['previous']} 升级到 {result['release']}，数据保留。停机备份：{backup['output']}（SHA-256 {backup['sha256']}）")
+        # 成功时也打印配置快照：之后要手工回到上一个发布包（manage.sh rollback-release --snapshot …）用的就是它，
+        # 只在失败时才报出来，运维事后得靠修改时间去猜（2026-12-24 回退 REL-2026.12.23-02 时就是这样找的）。
+        log(f"已从 {result['previous']} 升级到 {result['release']}，数据保留。停机备份：{backup['output']}（SHA-256 {backup['sha256']}）；"
+            f"配置快照：{result['snapshot']}（之后要回到 {result['previous']}，用它执行 manage.sh rollback-release --snapshot）")
         return result
 
 
