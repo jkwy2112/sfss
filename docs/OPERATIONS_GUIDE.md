@@ -155,39 +155,41 @@ GBK / GB2312 编码的文本（Windows 工具导出的文件常见）能正常�
 
 **改网络访问白名单（主机命令）**
 
-全部选项和示例在服务器上看帮助，按五个名单分组，可以直接照抄：
+在服务器上以 root 执行 `access`：**操作在前、名单居中、网段在后**，一行写得下。完整的说明和示例看帮助，可以直接照抄：
 
 ```bash
-./stack.sh --env /root/sfss-answers.env set-access-policy --help
+./stack.sh --env /root/sfss-answers.env access --help
 ```
 
-五个名单可以分别改。只加减几个网段时用最省事的写法，不用重写整个名单：
+五个名单各有一个短名：`admin`（谁能打开管理台）、`landing-green` / `landing-red`（统一入口把访客送到哪个门户）、
+`portal-green` / `portal-red`（能直接打开哪个门户）。
 
 ```bash
-# 查看当前记录
-./stack.sh --env /root/sfss-answers.env access-policy
+# 查看五个名单
+./stack.sh --env /root/sfss-answers.env access show
 
 # 管理台：加一个允许访问的地址
-./stack.sh --env /root/sfss-answers.env set-access-policy \
-    --add-management-cidrs 10.13.13.156/32
+./stack.sh --env /root/sfss-answers.env access add admin 10.13.13.156
 
-# 红区来源：去掉一个网段、加一个网段（绿区来源不动）
-./stack.sh --env /root/sfss-answers.env set-access-policy \
-    --remove-landing-red-cidrs 10.11.15.0/24 \
-    --add-landing-red-cidrs 10.13.15.0/24
+# 红区导向：去掉一个网段、加一个网段（其它名单不动，服务只重启一次）
+./stack.sh --env /root/sfss-answers.env access remove landing-red 10.11.15.0/24 \
+    add landing-red 10.13.15.0/24
 
-# 红区门户：只允许这三个网段直接打开（整体替换；写 --red-portal-cidrs "" 取消限制）
-./stack.sh --env /root/sfss-answers.env set-access-policy \
-    --red-portal-cidrs 10.13.24.0/24,10.11.24.0/24,10.20.24.0/24
+# 红区门户：只允许这三个网段直接打开（整体替换；access set portal-red "" 取消限制）
+./stack.sh --env /root/sfss-answers.env access set portal-red 10.13.24.0/24 10.11.24.0/24 10.20.24.0/24
+
+# 一个网段既被送到绿区、又能打开绿区门户（两个名单一起加）
+./stack.sh --env /root/sfss-answers.env access add landing-green+portal-green 10.11.16.0/24
 ```
 
-| 想改哪个名单 | 整体替换 | 只加 | 只减 |
-|---|---|---|---|
-| 谁能打开管理台 | `--management-cidrs` | `--add-management-cidrs` | `--remove-management-cidrs` |
-| 统一入口送到绿区门户的来源 | `--landing-green-cidrs` | `--add-landing-green-cidrs` | `--remove-landing-green-cidrs` |
-| 统一入口送到红区门户的来源 | `--landing-red-cidrs` | `--add-landing-red-cidrs` | `--remove-landing-red-cidrs` |
-| 能直接打开绿区门户的来源 | `--green-portal-cidrs` | `--add-green-portal-cidrs` | `--remove-green-portal-cidrs` |
-| 能直接打开红区门户的来源 | `--red-portal-cidrs` | `--add-red-portal-cidrs` | `--remove-red-portal-cidrs` |
+| 操作 | 写法 | 含义 |
+|---|---|---|
+| 查看 | `access show` | 列出五个名单和最后写入的时间 |
+| 加 | `access add 名单 网段 …` | 加上网段，其余不变 |
+| 减 | `access remove 名单 网段 …` | 去掉网段；要减的须在名单里 |
+| 整体替换 | `access set 名单 网段 …` | 写什么，名单就是什么 |
+
+原来的长选项写法（`set-access-policy --add-…` 等）仍然可用，留给已有的脚本。
 
 **“送到红区门户”与“能打开红区门户”是两回事**，想让某个网段打不开红区门户时要改后者：
 
@@ -196,10 +198,10 @@ GBK / GB2312 编码的文本（Windows 工具导出的文件常见）能正常�
 - “能直接打开红区门户的来源”才限制直接打开门户：名单不为空时，只有名单里的网段能打开红区门户的页面和接口，其余来源得到 403。
   名单为空表示不限制（网络能通就能打开，再登录）。服务器自己的地址始终放行。
 
-- 命令先列出修改前后的值（带 `*` 的是这次要改的），输入 `yes` 才执行；脚本里可以加 `--yes`。
-- 不带 `add` / `remove` 的参数是**整体替换**：写什么，名单就是什么。只想加减时用带 `add` / `remove` 的。
+- 命令先列出修改前后的值（带 `*` 的是这次要改的，加了什么、去了什么各占一行），输入 `yes` 才执行；脚本里可以加 `--yes`。
+- `set` 是**整体替换**：写什么，名单就是什么。只想加减时用 `add` / `remove`。
 - 几个名单可以写在同一条命令里，服务只重启一次。同一个名单不能既整体替换又加减。
-- 多个网段用英文逗号分隔；单个地址按 /32 处理。
+- 多个网段用空格隔开（逗号也行）；单个地址按 /32 处理。
 - 管理来源不能改成空的；改它之前确认自己所在的网段仍在名单里，否则改完管理台就打不开了，只能回到主机上再改回来。
 - 要减的网段不在名单里、改完绿区红区两个“送到”名单有重叠，命令直接报错，不会停服。
 - 两个“送到”名单不能为空；两个“能打开”名单可以为空（就是不限制）。
@@ -231,7 +233,8 @@ GBK / GB2312 编码的文本（Windows 工具导出的文件常见）能正常�
 | ★ `smtp-password` | 设置审批邮件的口令（不用重启；先在「审批流程」页填好邮件服务器，口令只发给那一台） |
 | `revoke-local-password` | 撤销某个账号的本地口令 |
 | `access-policy` | 查看网络访问白名单 |
-| ★ `set-access-policy` | 修改网络访问白名单（停服、写入、重新渲染封存、启动） |
+| ★ `access` | 查看和修改网络访问白名单：`access show`；`access add admin 10.13.13.156`；`access remove landing-red 10.11.15.0/24`；`access set portal-red 10.13.24.0/24 …`。操作在前、名单居中、网段在后；五个名单是 `admin`、`landing-green`、`landing-red`、`portal-green`、`portal-red`。修改会停服、写入、重新渲染封存、启动（约 1 到 2 分钟）；`access --help` 有示例 |
+| `set-access-policy` | 同上的长选项写法，留给已有脚本 |
 | ★ `upgrade-release` | 原地更换发布包（先停机备份，验证不过自动回退） |
 | ★ `manage.sh --env <应答文件> rollback-release --snapshot <快照目录>` | 回到上一个发布包。**这是 `manage.sh` 的命令，`stack.sh` 没有**：它停掉核心、恢复升级前的镜像锁、配置和应答文件，**到此为止、不启动服务**。之后要把上一版的工具目录换回 `/opt/sfss-release`，再用它自己的 `stack.sh --env <应答文件> start` 启动并验证。只有在升级之后没有重新封存、没有改过白名单和应答文件时才能这样回退。完整步骤见部署手册的「更换发布包（原地升级）」 |
 

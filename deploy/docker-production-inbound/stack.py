@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
@@ -115,6 +116,175 @@ ACCESS_POLICY_REPLACE_HELP = {
     "green_portal": '整体替换：新的完整名单；"" = 不限制',
     "red_portal": '整体替换：新的完整名单；"" = 不限制',
 }
+# access：同一条命令的短写法（2026-12-24，运维提出“一行看不全，认不出哪个是操作、哪个是名单、哪个是网段”）。
+# set-access-policy 把动词和名单名粘在一个长选项里（--remove-landing-red-cidrs）：五个名单乘三种操作是 15 个选项，
+# 一行放不下。短写法里动词在前、名单居中、网段在后，都是位置参数：
+#   access show [名单 …]
+#   access add admin 10.13.13.156
+#   access remove landing-red 10.11.15.0/24
+#   access set portal-red 10.13.24.0/24 10.11.24.0/24 10.20.24.0/24      整体替换，必须写全
+#   access set portal-green ""                                            空名单 = 不限制
+# 几段修改写在同一条命令里，服务只重启一次；名单用 + 连起来，是把同一些网段加到（或减自）每一个名单：
+#   access add landing-green+portal-green 10.11.16.0/24
+# 两套写法落到同一段代码（Stack.set_access_policy）；长选项写法留给已有的脚本。
+ACCESS_VERBS = ("show", "add", "remove", "set")
+# 短名 → ACCESS_LISTS 的键。两对名单的叫法对称：landing-* 是统一入口把访客导向哪个门户，portal-* 是谁能打开门户。
+ACCESS_NAMES = {"admin": "management", "landing-green": "landing_green", "landing-red": "landing_red",
+                "portal-green": "green_portal", "portal-red": "red_portal"}
+ACCESS_USAGE = "%(prog)s show [名单 …]\n      %(prog)s 操作 名单 网段 [网段 …] [操作 名单 网段 …] [--yes]"
+ACCESS_INTRO = (
+    "查看和修改访问来源（五个名单）：谁能打开管理台、统一入口把访客导向哪个门户、\n"
+    "谁能打开绿区 / 红区门户。\n"
+    "只能以 root 在本机执行；网页上只读。修改会停服重启（约 1 到 2 分钟）。\n"
+    "所有校验都在停服之前做：写错的值、要减的网段不在名单里、\n"
+    "两个导向名单重叠、管理台名单变空，都直接报错、保持现状。\n"
+    "\n"
+    "操作： show 查看 | add 加网段 | remove 减网段 | set 整体替换\n"
+    "       set 给出的网段就是这个名单的全部内容\n"
+    "名单： admin          管理台，以及统一入口的 /admin（不能为空）\n"
+    "       landing-green 统一入口首页导向绿区门户（不能与 landing-red 重叠）\n"
+    "       landing-red   统一入口首页导向红区门户\n"
+    '       portal-green  绿区门户允许访问的来源；set portal-green "" 表示不限制\n'
+    '       portal-red    红区门户允许访问的来源；set portal-red "" 表示不限制\n'
+    "网段写成 IP 或 CIDR（单个地址直接写 IP），多个用空格隔开；\n"
+    "按客户端的真实地址判断，中间有代理或地址转换时填转换后的地址。")
+ACCESS_EXAMPLES = r'''示例（$S 代表 "./stack.sh --env <应答文件>"，在发布包的工具目录里执行）：
+
+  S="./stack.sh --env <应答文件>"
+
+  # 查看五个名单
+  $S access show
+
+  # 管理台加一个地址
+  $S access add admin 10.13.13.156
+
+  # 红区导向去掉一个网段
+  $S access remove landing-red 10.11.15.0/24
+
+  # 红区门户：整体替换成这三个网段
+  $S access set portal-red 10.13.24.0/24 10.11.24.0/24 10.20.24.0/24
+
+  # 取消绿区门户的来源限制
+  $S access set portal-green ""
+
+  # 一个网段既能被导向、又能打开绿区门户（两个名单一起加）
+  $S access add landing-green+portal-green 10.11.16.0/24
+
+  # 红区导向一减一加；其它名单不动，服务只重启一次
+  $S access remove landing-red 10.11.15.0/24 \
+          add landing-red 10.13.15.0/24
+
+  # 用一条 ssh 命令远程执行（没有交互终端）时加 --yes
+  $S access add admin 10.13.13.156 --yes
+'''
+
+
+def display_width(text):
+    """终端里的显示宽度：汉字（和全角标点）占两列。"""
+    return sum(2 if unicodedata.east_asian_width(character) in "WF" else 1 for character in text)
+
+
+TERMINAL_WIDTH = 78                      # 80 列的终端里留两列
+LOG_PREFIX = "[deploy] "                  # deploy_common.log() 给每行加的前缀，占 9 列
+
+
+def fold_list(head, items, width=TERMINAL_WIDTH - len(LOG_PREFIX)):
+    """“抬头：a, b, c” 折在 width 个终端列以内：只在逗号后折，网段不会被拆开，续行与第一项对齐。
+
+    折好的行交给 log() 打印，所以默认宽度已经扣掉它加的 [deploy] 前缀。绿区的名单有七八个网段，写成一行在
+    80 列的终端里会被硬折成三行，看不出哪里是名单、哪里是网段。
+    """
+    lines, line, used = [], head, display_width(head)
+    for position, item in enumerate(items):
+        piece = item if position == 0 else ", " + item
+        if position and used + display_width(piece) > width:
+            lines.append(line)
+            line, used, piece = " " * display_width(head), display_width(head), item
+        line, used = line + piece, used + display_width(piece)
+    lines.append(line)
+    return lines
+
+
+BREAK_AFTER = "，、；：）＂” "        # 只在这些标点或空格之后折，标点留在行尾
+
+
+def fold_text(text, width=TERMINAL_WIDTH - len(LOG_PREFIX)):
+    """一句说明折在 width 个终端列以内（交给 log() 打印，前缀已经扣掉）：只在标点或空格之后折；
+    整句都没有可折的位置时才硬折。"""
+    lines = []
+    indent = text[:len(text) - len(text.lstrip())]       # 续行保留开头的缩进
+    while display_width(text) > width:
+        cuts = [index + 1 for index, character in enumerate(text)
+                if character in BREAK_AFTER and display_width(text[:index + 1]) <= width]
+        if cuts:
+            cut = cuts[-1]
+        else:                                   # 没有标点：按字符累计到宽度
+            cut, used = 0, 0
+            while cut < len(text) and used + display_width(text[cut]) <= width:
+                used += display_width(text[cut]); cut += 1
+        lines.append(text[:cut].rstrip())
+        text = indent + text[cut:].lstrip()
+    lines.append(text)
+    return lines
+
+
+def plain_label(label):
+    """名单在输出里的名字：去掉“（空 = 不限制）”——名单为空时直接显示“不限制”，不用每个标签都带着这句话。"""
+    return label.replace("（空 = 不限制）", "")
+
+
+def log_folded(text):
+    """一句可能超过终端宽度的说明：折行后逐行打印。"""
+    for line in fold_text(text):
+        log(line)
+
+
+def access_lists(token):
+    """名单那一段：admin，或 landing-green+portal-green；写错了把可用的名字列出来。"""
+    names = token.split("+")
+    if not all(names) or any(name not in ACCESS_NAMES for name in names):
+        raise COMMON.DeployError(f"没有这样的名单：{token!r}。可用的名单：{', '.join(ACCESS_NAMES)}"
+                                 "（写法和示例见 access --help）")
+    wanted = {ACCESS_NAMES[name] for name in names}
+    return [name for name in ACCESS_LISTS if name in wanted]      # 按 ACCESS_LISTS 的顺序，重复写的只算一次
+
+
+def parse_access(words):
+    """access 命令的位置参数 → [(操作, [名单 …], [网段 …]), …]；查看是 ("show", [名单 …], [])。
+
+    动词是保留字，网段不会与它同名，所以“操作 名单 网段 … 操作 名单 网段 …”不用分隔符就读得开。
+    网段之间用空格或逗号隔开都可以；"" 表示空名单（只有 set 可以）。
+    """
+    if not words or words[0] not in ACCESS_VERBS:
+        raise COMMON.DeployError("access 后面先写操作（show / add / remove / set），再写名单和网段；写法和示例见 access --help")
+    if words[0] == "show":
+        if any(word in ACCESS_VERBS for word in words[1:]):
+            raise COMMON.DeployError("show 只用来看，不能和修改写在同一条命令里；修改另起一条 access add / remove / set")
+        return [("show", [name for token in words[1:] for name in access_lists(token)], [])]
+    plan, position = [], 0
+    while position < len(words):
+        verb = words[position]
+        if verb not in ACCESS_VERBS:
+            raise COMMON.DeployError(f"{verb!r} 前面缺少操作（add / remove / set）")
+        if position + 1 >= len(words) or words[position + 1] in ACCESS_VERBS:
+            raise COMMON.DeployError(f"{verb} 后面要写名单（{', '.join(ACCESS_NAMES)}）")
+        list_token = words[position + 1]
+        lists = access_lists(list_token)
+        position += 2
+        networks, empty = [], False
+        while position < len(words) and words[position] not in ACCESS_VERBS:
+            token = words[position]
+            if token == "":
+                empty = True
+            else:
+                networks += [value for value in token.replace(",", " ").split() if value]
+            position += 1
+        if not networks and not empty:
+            raise COMMON.DeployError(f"{verb} {list_token} 后面要写网段（IP 或 CIDR，多个用空格隔开）")
+        if empty and (networks or verb != "set"):
+            raise COMMON.DeployError('只有 set 可以把名单替换成空（写 ""）：管理台名单不能为空，add / remove 后面要写网段')
+        plan.append((verb, lists, networks))
+    return plan
 
 
 class AccessPolicyHelpFormatter(argparse.RawDescriptionHelpFormatter):
@@ -701,22 +871,59 @@ class Stack:
         self.manage("up", output=True)
         self.wait_healthy()
 
-    def access_policy(self):
-        """显示数据库里记录的网络访问白名单——管理台「传输配置」里只读显示的就是这条记录。"""
+    def access_policy(self, only=None):
+        """显示数据库里记录的网络访问白名单——管理台「传输配置」里只读显示的就是这条记录。
+
+        only：只显示这几个名单（ACCESS_LISTS 的键；access show admin 这样用），没给的照旧显示全部。
+        """
         policy = self.manage("show-access-policy", output=True)
-        log("网络访问白名单：保存在数据库里；网页只读，只能以 root 在本机用 set-access-policy 修改")
+        log("网络访问白名单：保存在数据库里；网页上只读。")
+        log_folded("  修改只能在主机上以 root 执行：access add / remove / set（写法见 access --help）")
+        shown_portal = []
         for _name, (_option, field, label) in ACCESS_LISTS.items():
-            if field.startswith("landing_") and not (policy.get("landing_green_cidrs") or policy.get("landing_red_cidrs")):
+            if only and _name not in only:
                 continue
-            empty = "（空：不限制，网络能通就能打开门户）" if field.endswith("_portal_cidrs") else "—"
-            log(f"  {label}：{', '.join(policy.get(field) or []) or empty}")
-        if policy.get("green_portal_cidrs") or policy.get("red_portal_cidrs"):
-            log("  门户名单由区域网关执行；服务器自己的地址始终放行，供健康检查、部署验证和本机的 status 使用")
+            if not only and field.startswith("landing_") and not (policy.get("landing_green_cidrs") or policy.get("landing_red_cidrs")):
+                continue
+            log(f"  {plain_label(label)}")
+            empty = "不限制" if field.endswith("_portal_cidrs") else "—"
+            for line in fold_list("      ", list(policy.get(field) or []) or [empty]):
+                log(line)
+            if policy.get(field) and field.endswith("_portal_cidrs"):
+                shown_portal.append(_name)
+        if shown_portal:
+            log_folded("  门户名单由区域网关执行；服务器自己的地址始终放行，供健康检查、部署验证和本机的 status 使用")
         if policy.get("recorded"):
             when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(policy["updated_at"])) if policy.get("updated_at") else "未知"
             log(f"  最后写入：{when}（{policy.get('updated_by') or 'unknown'}）；每次修改都记入审计日志")
         else:
             log("  尚未写入数据库：当前使用部署应答文件里的初始值")
+
+    def access(self, plan, confirmed):
+        """access 命令（短写法）：把几段“操作 名单 网段”折算成 set_access_policy 的参数。
+
+        校验、确认、停服、写入数据库、重新封存和启动都在 set_access_policy 里，与长选项写法是同一段代码。
+        """
+        replace = {name: None for name in ACCESS_LISTS}
+        add = {name: "" for name in ACCESS_LISTS}
+        remove = {name: "" for name in ACCESS_LISTS}
+        targets = {"set": replace, "add": add, "remove": remove}
+        short = {name: alias for alias, name in ACCESS_NAMES.items()}
+        verbs = {}
+        for verb, lists, _networks in plan:
+            for name in lists:
+                verbs.setdefault(name, set()).add(verb)
+        for name, used in verbs.items():
+            require("set" not in used or len(used) == 1,
+                    f"{short[name]} 在这条命令里既整体替换（set）又加减（add / remove）：整体替换已经给出了名单的全部内容，两者只能选一种")
+        for verb, lists, networks in plan:
+            for name in lists:
+                if verb == "set":
+                    replace[name] = ",".join(networks)                 # 空列表 → ""：门户名单取消限制
+                else:
+                    targets[verb][name] = ",".join(filter(None, (targets[verb][name], ",".join(networks))))
+        self.set_access_policy(replace["management"], replace["landing_green"], replace["landing_red"], confirmed,
+                               add=add, remove=remove, green_portal=replace["green_portal"], red_portal=replace["red_portal"])
 
     def set_access_policy(self, management, landing_green, landing_red, confirmed, add=None, remove=None,
                           green_portal=None, red_portal=None):
@@ -775,11 +982,18 @@ class Stack:
         log("网络访问白名单（带 * 的是本次要改的）：")
         for _name, (option, field, label) in ACCESS_LISTS.items():
             changed = after[field] != before[field]
-            log(f"  {'*' if changed else ' '} {label}")
             empty = "不限制" if field.endswith("_portal_cidrs") else "—"
-            log(f"      现在：{', '.join(before[field]) or empty}")
-            if changed:
-                log(f"      改为：{', '.join(after[field]) or empty}")
+            log(f"  {'*' if changed else ' '} {plain_label(label)}")
+            if not changed:
+                for line in fold_list("      ", before[field] or [empty]):
+                    log(line)
+                continue
+            # 现在的名单、加了什么、去了什么各占一行：不用拿前后两串网段自己比；没有加减的不印
+            added = [value for value in after[field] if value not in before[field]]
+            gone = [value for value in before[field] if value not in after[field]]
+            for title, values in (("现在：", before[field] or [empty]), ("加上：", added), ("减去：", gone)):
+                for line in fold_list("      " + title, values) if values else ():
+                    log(line)
         if not any(after[field] != before[field] for field in after):
             log("没有变化：数据库里的记录已经是这个值。")
             return None
@@ -799,7 +1013,7 @@ class Stack:
         self.manage("fingerprint", output=True)
         self.manage("up", output=True)
         self.wait_healthy()
-        log("白名单已写入数据库并生效：改动已记入审计日志，管理台「传输配置」里的“访问来源”随即显示新值")
+        log_folded("白名单已写入数据库并生效：改动已记入审计日志，管理台「传输配置”里的“访问来源”随即显示新值")
         return result
 
     def upgrade_release(self, image_lock, expected_sha256, backup_output, confirmed):
@@ -897,8 +1111,9 @@ COMMANDS = {
     "admin-password": "设置或重置本地应急管理员 admin 的口令（只能在主机上执行；交互式输入；不存在时创建该账号）",
     "smtp-password": "设置或更换审批邮件的 SMTP 口令（只能在主机上执行；交互式输入两遍；写入私有文件，不用重启）",
     "revoke-local-password": "撤销一个账号的本地口令：--username <账号>（此后只能经企业 SSO 登录）",
+    "access": "访问来源（五个名单）：show 查看；add / remove 加、减网段；set 整体替换。例：access add admin 10.13.13.156（仅 root；修改要停服重启，约 1 到 2 分钟）",
     "access-policy": "显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段、各门户允许访问的来源；网页只读）",
-    "set-access-policy": "修改网络访问白名单（仅 root：停服 → 写入数据库 → 重新渲染并封存 → 启动，中断约 1 到 2 分钟）。五个名单的加 / 减 / 整体替换写法和示例见 set-access-policy --help",
+    "set-access-policy": "修改网络访问白名单（长选项写法，留给已有脚本；日常用 access）。仅 root，修改要停服重启；写法和示例见 set-access-policy --help",
     "upgrade-release": "更换发布包而不重置数据（原地升级，只能以 root 在本机执行）：--image-lock <新发布包的 images.lock.json> --expected-sha256 <摘要>；停机备份、换核心镜像、重新渲染封存、启动并验证，未通过验证自动回退",
 }
 
@@ -911,6 +1126,15 @@ def main(argv=None):
     groups = {}
     for name, help_text in COMMANDS.items():
         sub = commands.add_parser(name, help=help_text, description=help_text)
+        if name == "access":
+            # 同 set-access-policy 的排法：一行用法、说明和名单、示例在前；位置参数只有一段，放在最后当参考。
+            sub.description, sub.usage = ACCESS_INTRO + "\n\n" + ACCESS_EXAMPLES, ACCESS_USAGE
+            sub.formatter_class = AccessPolicyHelpFormatter
+            sub._positionals.title = "参数"
+            sub._optionals.title = "通用选项"
+            sub.add_argument("words", nargs="*", metavar="操作 名单 网段 …",
+                             help="见上面的操作、名单和示例")
+            sub.add_argument("--yes", action="store_true", help="免确认（ssh 一条命令远程执行时必须加）")
         if name == "set-access-policy":
             # 用法一行、说明和示例原样输出：16 个选项在用法里排十几行，运维看不全。
             # 顺序：用法 → 说明 → 示例（最要紧的先看到）→ 按名单分组的选项（当参考查）。
@@ -1005,6 +1229,12 @@ def main(argv=None):
             stack.revoke_local_password(args.username)
         elif args.command == "access-policy":
             stack.access_policy()
+        elif args.command == "access":
+            plan = parse_access(args.words)
+            if plan[0][0] == "show":
+                stack.access_policy(plan[0][1] or None)
+            else:
+                stack.access(plan, args.yes)
         elif args.command == "set-access-policy":
             add = {name: getattr(args, "add_" + option.replace("-", "_")) for name, (option, _f, _l) in ACCESS_LISTS.items()}
             remove = {name: getattr(args, "remove_" + option.replace("-", "_")) for name, (option, _f, _l) in ACCESS_LISTS.items()}

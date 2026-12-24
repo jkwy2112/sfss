@@ -775,12 +775,12 @@ class StackTests(unittest.TestCase):
         self.assertEqual(expected, offered)            # 16 个选项：一个不少，一个不多
         used = set(re.findall(r"(--[a-z][a-z-]*)", examples))
         self.assertEqual(set(), used - offered - {"--env"}, "an example must not show an option that does not exist")   # --env 是 stack.sh 自己的
-        # 主命令列表里的说明只有一行，并指向这个命令自己的帮助
+        # 主命令列表里的说明只有一行（过长的会折行，折在哪取决于前面的命令名有多长），并指向这个命令自己的帮助
         overview = io.StringIO()
         with patch.dict(os.environ, {"COLUMNS": "80"}), contextlib.redirect_stdout(overview):
             with self.assertRaises(SystemExit):
                 STACK.main(["--env", "answers", "--help"])
-        self.assertIn("写法和示例见 set-access-policy --help", overview.getvalue())
+        self.assertIn("写法和示例见 set-access-policy --help", " ".join(overview.getvalue().split()))
 
     def test_giving_no_list_option_says_where_to_look(self):
         stack = stack_fixture(self.root)
@@ -838,6 +838,216 @@ class StackTests(unittest.TestCase):
             factory.return_value.set_access_policy.assert_called_with(
                 None, None, None, True, add={"management": None, "landing_green": None, "landing_red": None,
                                              "green_portal": "10.10.0.0/16", "red_portal": ""})
+
+    def test_access_short_form_help_is_readable_on_the_server(self):
+        """access 是 2026-12-24 应运维要求加的短写法：set-access-policy 把动词和名单名粘在一个长选项里，一行看不全，
+        认不出哪个是操作、哪个是名单、哪个是网段。帮助里 80 列的终端没有一行出界；名单这一段与实现一致（ACCESS_NAMES
+        覆盖 ACCESS_LISTS 的每个名单，也没有多余的名字）；示例里的操作和名单都真实存在。"""
+        output = io.StringIO()
+        with patch.dict(os.environ, {"COLUMNS": "80"}), contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as stopped:
+                STACK.main(["--env", "answers", "access", "--help"])
+        self.assertEqual(0, stopped.exception.code)
+        help_text = output.getvalue()
+        lines = help_text.splitlines()
+
+        def display_width(line):
+            import unicodedata
+            return sum(2 if unicodedata.east_asian_width(character) in "WF" else 1 for character in line)
+
+        self.assertEqual([], [line for line in lines if display_width(line) > 80], "every line fits an 80-column terminal")
+        self.assertEqual(["usage: stack.sh access show [名单 …]",
+                          "      stack.sh access 操作 名单 网段 [网段 …] [操作 名单 网段 …] [--yes]"], lines[:2])
+        # 名单这一段：短名齐全、没有多余的；短名到 ACCESS_LISTS 的映射覆盖每个名单（新增名单时必须同时起短名）
+        self.assertEqual(set(STACK.ACCESS_LISTS), set(STACK.ACCESS_NAMES.values()))
+        table = help_text[help_text.index("名单："):help_text.index("网段写成")]
+        self.assertEqual(list(STACK.ACCESS_NAMES), re.findall(r"(?:^名单： |^\s+)([a-z-]+) ", table, flags=re.M))
+        for verb in STACK.ACCESS_VERBS:
+            self.assertIn(verb, help_text[help_text.index("操作："):help_text.index("名单：")])
+        # 示例里的每个名单、每个操作都真实存在
+        examples = help_text[help_text.index("示例"):help_text.index("参数:")]
+        words = set(re.findall(r"[a-z][a-z-]*", examples))
+        self.assertEqual(set(), {name for name in words if "-" in name and name not in STACK.ACCESS_NAMES} - {"--env", "--yes"})
+        self.assertIn("$S access show", examples)
+        for example in ("$S access add admin 10.13.13.156",
+                        "$S access remove landing-red 10.11.15.0/24",
+                        "$S access set portal-red 10.13.24.0/24 10.11.24.0/24 10.20.24.0/24",
+                        '$S access set portal-green ""',
+                        "$S access add landing-green+portal-green 10.11.16.0/24",
+                        "$S access remove landing-red 10.11.15.0/24 \\\n          add landing-red 10.13.15.0/24",
+                        "$S access add admin 10.13.13.156 --yes"):
+            self.assertIn(example, examples)
+        self.assertRegex(examples, re.compile(r"^\s+\$S access (add|remove|set) [a-z-]+ .+$", re.M))
+        overview = io.StringIO()
+        with patch.dict(os.environ, {"COLUMNS": "80"}), contextlib.redirect_stdout(overview):
+            with self.assertRaises(SystemExit):
+                STACK.main(["--env", "answers", "--help"])
+        self.assertRegex(overview.getvalue(), r"\n\s+access\s")
+
+    def test_access_short_form_folds_onto_the_long_options_and_the_same_steps(self):
+        """access add / remove / set 折算成整份名单交给 set-access-policy，之后是同样的停服、写入、重新封存、启动；
+        命令行上的错误都在停服之前报出来。"""
+        def parse(*words):
+            return STACK.parse_access(list(words))
+
+        self.assertEqual([("show", [], [])], parse("show"))
+        self.assertEqual([("show", ["management", "red_portal"], [])], parse("show", "admin", "portal-red"))
+        self.assertEqual([("add", ["management"], ["10.13.13.156"])], parse("add", "admin", "10.13.13.156"))
+        self.assertEqual([("set", ["red_portal"], ["10.13.24.0/24", "10.11.24.0/24", "10.20.24.0/24"])],
+                         parse("set", "portal-red", "10.13.24.0/24", "10.11.24.0/24,10.20.24.0/24"))     # 空格或逗号隔开都行
+        self.assertEqual([("set", ["green_portal"], [])], parse("set", "portal-green", ""))              # 空名单 = 不限制
+        # 名单用 + 连起来：同一些网段加到每个名单，顺序与 ACCESS_LISTS 一致
+        self.assertEqual([("add", ["landing_green", "green_portal"], ["10.11.16.0/24"])],
+                         parse("add", "portal-green+landing-green", "10.11.16.0/24"))
+        # 几段修改写在同一条命令里
+        self.assertEqual([("remove", ["landing_red"], ["10.20.0.0/16"]), ("add", ["management", "landing_red"], ["10.31.0.0/16"])],
+                         parse("remove", "landing-red", "10.20.0.0/16", "add", "landing-red+admin", "10.31.0.0/16"))
+        for words, message in (((), "先写操作"),
+                               (("list", "admin"), "先写操作"),
+                               (("show", "admin", "add", "admin", "10.0.0.0/8"), "show 只用来看"),
+                               (("admin", "10.0.0.0/8"), "先写操作"),
+                               (("add", "admin"), "add admin 后面要写网段"),
+                               (("add", "admin", "add", "landing-red", "10.0.0.0/8"), "add admin 后面要写网段"),
+                               (("add", "admin", "add"), "add admin 后面要写网段"),
+                               (("remove", "landing-red", "10.0.0.0/8", "add"), "add 后面要写名单"),
+                               (("add", "mgmt", "10.0.0.0/8"), "没有这样的名单：'mgmt'"),
+                               (("add", "landing-red+", "10.0.0.0/8"), "没有这样的名单"),
+                               (("add", "admin", ""), "只有 set 可以把名单替换成空"),
+                               (("set", "portal-green", '', "10.0.0.0/8"), "只有 set 可以把名单替换成空")):
+            with self.subTest(words=words):
+                with self.assertRaisesRegex(COMMON.DeployError, message):
+                    parse(*words)
+        # 命令行入口：位置参数和 --yes 接上
+        with patch.object(STACK, "Stack") as factory:
+            self.assertEqual(0, STACK.main(["--env", "answers", "access", "show"]))
+            factory.return_value.access_policy.assert_called_once_with(None)
+            self.assertEqual(0, STACK.main(["--env", "answers", "access", "show", "admin", "portal-red"]))
+            factory.return_value.access_policy.assert_called_with(["management", "red_portal"])
+            self.assertEqual(0, STACK.main(["--env", "answers", "access", "--yes", "add", "admin", "10.13.13.156"]))
+            factory.return_value.access.assert_called_once_with([("add", ["management"], ["10.13.13.156"])], True)
+            self.assertEqual(0, STACK.main(["--env", "answers", "access", "remove", "landing-red", "10.20.0.0/16",
+                                            "add", "landing-red", "10.31.0.0/16"]))
+            factory.return_value.access.assert_called_with(
+                [("remove", ["landing_red"], ["10.20.0.0/16"]), ("add", ["landing_red"], ["10.31.0.0/16"])], False)
+            factory.return_value.access_policy.reset_mock()
+            factory.return_value.access.reset_mock()
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):             # 用法错误：原因打印出来、返回 1，什么都没执行
+                self.assertEqual(1, STACK.main(["--env", "answers", "access"]))
+                self.assertEqual(1, STACK.main(["--env", "answers", "access", "add", "no-such-list", "10.0.0.0/8"]))
+                self.assertEqual(1, STACK.main(["--env", "answers", "access", "show", "admin", "add", "admin", "10.0.0.0/8"]))
+            self.assertIn("ERROR: access 后面先写操作", errors.getvalue())
+            self.assertIn("没有这样的名单：'no-such-list'。可用的名单：admin, landing-green, landing-red, portal-green, portal-red", errors.getvalue())
+            self.assertIn("show 只用来看", errors.getvalue())
+            factory.return_value.access_policy.assert_not_called()
+            factory.return_value.access.assert_not_called()
+        # 行为：折算成整份名单之后，与长选项写法走同一条路（停服 → 写入 → 重新封存 → 启动）
+        stack = stack_fixture(self.root)
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"], "updated_at": 0, "updated_by": "system",
+                   "landing_green_cidrs": ["10.10.0.0/16"], "landing_red_cidrs": ["10.20.0.0/16"]}
+        calls = []
+
+        def manage(command, *args, **kwargs):
+            calls.append((command, args))
+            return current if command == "show-access-policy" else {"status": "updated"}
+
+        with patch.object(STACK.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(COMMON.DeployError, "run as root"):
+                stack.access(parse("add", "admin", "10.13.13.156"), True)
+        self.assertEqual([], calls)
+        shown = io.StringIO()
+        with patch.object(STACK.os, "geteuid", return_value=0), patch.object(STACK.Stack, "stop"), \
+             patch.object(STACK.Stack, "wait_healthy"), patch.object(STACK.Stack, "manage", side_effect=manage), \
+             contextlib.redirect_stdout(shown):
+            stack.access(parse("add", "landing-green+portal-green", "10.11.16.0/24", "remove", "landing-red", "10.20.0.0/16",
+                               "add", "landing-red", "10.31.0.0/16"), True)
+            # 没动的名单（管理台）不传；动了的一律给出整份名单
+            self.assertEqual([("show-access-policy", ()),
+                              ("set-access-policy", ("--landing-green-cidrs", "10.10.0.0/16,10.11.16.0/24",
+                                                     "--landing-red-cidrs", "10.31.0.0/16",
+                                                     "--green-portal-cidrs", "10.11.16.0/24")),
+                              ("fingerprint", ()), ("up", ())], calls)
+            calls.clear()
+            current["green_portal_cidrs"] = ["10.10.0.0/16"]
+            stack.access(parse("set", "portal-green", ""), True)                 # 取消绿区门户的来源限制
+            self.assertEqual([("show-access-policy", ()), ("set-access-policy", ("--green-portal-cidrs", "")),
+                              ("fingerprint", ()), ("up", ())], calls)
+            del current["green_portal_cidrs"]
+            calls.clear()
+            # 以下都在停服之前被拒绝：既不写入也不重启
+            for words, message in ((("set", "admin", "10.9.0.0/16", "add", "admin", "10.8.0.0/16"), "既整体替换"),
+                                   (("add", "admin", "10.11.13.5/40"), "invalid network"),
+                                   (("remove", "landing-red", "10.99.0.0/16"), "is not in the list"),
+                                   (("set", "admin", ""), "at least one network"),
+                                   (("set", "landing-red", "10.10.0.0/16"), "must not overlap"),
+                                   (("add", "admin", "10.20.10.0/24"), "没有变化")):            # 已经有了：不重启
+                with self.subTest(words=words):
+                    if message == "没有变化":
+                        self.assertIsNone(stack.access(parse(*words), True))
+                    else:
+                        with self.assertRaisesRegex(COMMON.DeployError, message):
+                            stack.access(parse(*words), True)
+                    # 同一个名单既替换又加减：还没去读当前的名单就被拒绝，所以连查看都没有
+                    self.assertEqual([] if message == "既整体替换" else [("show-access-policy", ())], calls)
+                    calls.clear()
+            stack.access_policy()
+            stack.access_policy(only=["red_portal"])
+        self.assertEqual([("show-access-policy", ()), ("show-access-policy", ())], calls)
+
+    def test_access_output_folds_long_lists_and_shows_what_is_added_and_removed(self):
+        """名单有七八个网段时，一行在 80 列的终端里被硬折成三行。现在名单名单独一行、网段统一缩进，按显示宽度折在
+        逗号之后、续行对齐（宽度扣掉 log 的 [deploy] 前缀）；修改前的对比把“现在”“加上”“减去”各列一行，没有的不印，
+        不用拿前后两串网段自己比。2026-12-24 第一次实现时，这条测试抓到过折行之后每个网段各占一行的缺陷。"""
+        wide = [f"10.12.{n}.0/24" for n in range(14, 22)]
+        self.assertEqual(["      现在：10.12.14.0/24, 10.12.15.0/24, 10.12.16.0/24",
+                          "            10.12.17.0/24, 10.12.18.0/24, 10.12.19.0/24",
+                          "            10.12.20.0/24, 10.12.21.0/24"], STACK.fold_list("      现在：", wide))
+        self.assertEqual(["      "], STACK.fold_list("      ", []))
+        for line in STACK.fold_list("      现在：", wide) + STACK.fold_list("  统一入口首页导向绿区门户：", wide):
+            self.assertLessEqual(STACK.display_width(STACK.LOG_PREFIX + line), STACK.TERMINAL_WIDTH, line)
+        # 一句说明只在标点之后折，续行保留缩进，折完都在宽度以内；拼回去还是原句
+        sentence = "  门户名单由区域网关执行；服务器自己的地址始终放行，供健康检查、部署验证和本机的 status 使用"
+        folded = STACK.fold_text(sentence)
+        self.assertEqual(sentence.replace(" ", ""), "".join(part.strip() for part in folded).replace(" ", ""))
+        self.assertTrue(all(part.startswith("  ") for part in folded), folded)
+        self.assertGreater(len(folded), 1)
+        for line in folded:
+            self.assertLessEqual(STACK.display_width(STACK.LOG_PREFIX + line), STACK.TERMINAL_WIDTH, line)
+        self.assertEqual(["一行放得下的话不折"], STACK.fold_text("一行放得下的话不折"))
+        self.assertEqual("绿区门户允许访问的来源", STACK.plain_label("绿区门户允许访问的来源（空 = 不限制）"))
+        self.assertEqual("管理台，以及统一入口的 /admin", STACK.plain_label("管理台，以及统一入口的 /admin"))
+        stack = stack_fixture(self.root)
+        current = {"recorded": True, "management_source_cidrs": ["10.20.10.0/24"], "updated_at": 0, "updated_by": "system",
+                   "landing_green_cidrs": wide, "landing_red_cidrs": ["10.20.0.0/16"], "green_portal_cidrs": []}
+
+        def manage(command, *args, **kwargs):
+            return current if command == "show-access-policy" else {"status": "updated"}
+
+        shown = io.StringIO()
+        with patch.object(STACK.os, "geteuid", return_value=0), patch.object(STACK.Stack, "stop"), \
+             patch.object(STACK.Stack, "wait_healthy"), patch.object(STACK.Stack, "manage", side_effect=manage), \
+             contextlib.redirect_stdout(shown):
+            stack.access(STACK.parse_access(["remove", "landing-green", "10.12.15.0/24", "add", "landing-green", "10.12.99.0/24",
+                                             "add", "portal-green", "10.12.14.0/24"]), True)
+            stack.access_policy()
+        lines = shown.getvalue().splitlines()
+        self.assertEqual([], [line for line in lines if STACK.display_width(line) > STACK.TERMINAL_WIDTH],
+                         "no line is wider than 78 columns, the [deploy] prefix included")
+        text = "\n".join(lines)
+        for expected in ("* 统一入口首页导向绿区门户", "现在：10.12.14.0/24", "加上：10.12.99.0/24", "减去：10.12.15.0/24",
+                         "* 绿区门户允许访问的来源", "现在：不限制", "加上：10.12.14.0/24",
+                         "  绿区门户允许访问的来源\n"):                                     # 两个门户名单都是空的：不印“门户名单由区域网关执行”
+            self.assertIn(expected, text)
+        self.assertNotIn("改为", text)                                 # “改为”是“现在 + 加上 − 减去”的重复，不再印
+        red = text[text.index("统一入口首页导向红区门户"):text.index("绿区门户允许访问的来源")]
+        self.assertNotIn("加上", red)                                   # 没改的名单不列出加减
+        self.assertNotIn("空 = 不限制", text)                           # 显示名单时标签不带这句括号说明
+        shown = io.StringIO()
+        with patch.object(STACK.Stack, "manage", side_effect=manage), contextlib.redirect_stdout(shown):
+            stack.access_policy(only=["red_portal"])
+        self.assertNotIn("门户名单由区域网关执行", shown.getvalue())    # 红区门户名单是空的：不印这句
+        self.assertIn("红区门户允许访问的来源", shown.getvalue())
+        self.assertNotIn("管理台", shown.getvalue())
 
     def test_release_upgrade_is_root_only_and_rolls_back_when_the_new_release_does_not_verify(self):
         """更换发布包而不重置数据只能在主机上以 root 执行：停服 → 停机备份并换核心镜像 → 启动并验证；

@@ -268,7 +268,8 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 | `revoke-local-password --username <账号>` | 撤销一个账号的本地口令（此后只能经企业 SSO 登录） |
 | `smtp-password` | 设置或更换审批邮件的 SMTP 口令（只能在主机上执行；不停服） |
 | `access-policy` | 显示数据库里记录的网络访问白名单（管理台与统一入口的来源网段、各门户允许访问的来源；网页只读） |
-| `set-access-policy` | 修改网络访问白名单（只能以 root 在主机上执行）：写入数据库、重新渲染并重启，见下文 |
+| `access` | 查看和修改网络访问白名单（`show` / `add` / `remove` / `set`；修改只能以 root 在主机上执行）：写入数据库、重新渲染并重启，见下文 |
+| `set-access-policy` | 修改网络访问白名单的长选项写法（留给已有脚本；日常用 `access`） |
 | `upgrade-release --image-lock 文件 --expected-sha256 摘要` | 更换发布包而不重置数据（原地升级，只能以 root 在主机上执行）：停机备份、换核心镜像、重新渲染封存、启动并验证；没有通过验证自动回退，见下文 |
 
 ### 修改网络访问白名单
@@ -279,48 +280,53 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 部署时（`deploy` → `initialize`）把应答文件里的值记入数据库作为初始值；此后**以数据库记录为准**，再改应答文件里的这几项不会生效。
 
 - 管理台「系统」→「传输配置」里的“访问来源”卡片只读显示这条记录，网页上没有任何修改入口。
-- 修改只能在服务器上以 root 执行，每次修改都记入审计日志。全部选项（五个名单各自的加、减、整体替换）和示例看命令自己的帮助，`./stack.sh --env <应答文件> set-access-policy --help`：
+- 修改只能在服务器上以 root 执行，每次修改都记入审计日志。日常用短写法 `access`：**操作在前、名单居中、网段在后**，
+  一行写得下，一眼看得出哪一段是操作、哪一段是名单、哪一段是网段（2026-12-24 起；原来的长选项写法见本节末尾）。
+
+  - 操作：`show` 查看、`add` 加网段、`remove` 减网段、`set` 整体替换（给出的网段就是这个名单的全部内容）。
+  - 名单：`admin` 管理台，以及统一入口的 `/admin`（不能为空）；`landing-green` 统一入口首页导向绿区门户；
+    `landing-red` 统一入口首页导向红区门户；`portal-green` 绿区门户允许访问的来源；`portal-red` 红区门户允许访问的来源。
 
   ```bash
-  ./stack.sh --env /root/sfss-answers.env access-policy                # 查看当前记录
-
-  # 只加减几个网段（最常用）：没提到的网段保持不变，不用把现有名单再抄一遍
-  ./stack.sh --env /root/sfss-answers.env set-access-policy \
-      --add-management-cidrs 10.13.13.156/32                          # 管理来源加一个地址
-  ./stack.sh --env /root/sfss-answers.env set-access-policy \
-      --remove-landing-red-cidrs 10.11.15.0/24 \
-      --add-landing-red-cidrs 10.13.15.0/24                           # 红区来源一减一加；绿区来源不动
-  ./stack.sh --env /root/sfss-answers.env set-access-policy \
-      --add-red-portal-cidrs 10.13.25.0/24 --remove-green-portal-cidrs 10.11.15.0/24   # 两个门户名单各加减一个网段
-
-  # 整体替换某个名单（给出的名单就是这个名单的全部内容）
-  ./stack.sh --env /root/sfss-answers.env set-access-policy \
-      --management-cidrs 10.11.70.0/24,10.13.70.0/24,10.13.13.156/32
-  ./stack.sh --env /root/sfss-answers.env set-access-policy \
-      --landing-red-cidrs 10.13.24.0/24,10.11.15.0/24,10.13.15.0/24
-  ./stack.sh --env /root/sfss-answers.env set-access-policy \
-      --red-portal-cidrs 10.13.24.0/24,10.11.24.0/24,10.20.24.0/24    # 只有这三个网段能直接打开红区门户
+  ./stack.sh --env /root/sfss-answers.env access show                    # 查看五个名单
+  ./stack.sh --env /root/sfss-answers.env access add admin 10.13.13.156   # 管理来源加一个地址
+  ./stack.sh --env /root/sfss-answers.env access remove landing-red 10.11.15.0/24
+  ./stack.sh --env /root/sfss-answers.env access set portal-red 10.13.24.0/24 10.11.24.0/24 10.20.24.0/24
+  ./stack.sh --env /root/sfss-answers.env access set portal-green ""      # 取消绿区门户的来源限制
   ```
 
-- 没给出的选项保持不变。命令先列出修改前后的值（带 `*` 的是本次要改的）并要求输入 `yes` 确认（脚本里加 `--yes`），
-  然后停服、写入数据库、用数据库记录重新渲染网关与核心配置、重新封存配置指纹、启动并等待容器健康，
+  几段修改写在同一条命令里，服务只重启一次；名单用 `+` 连起来，是把同一些网段加到（或减自）每一个名单：
+
+  ```bash
+  ./stack.sh --env /root/sfss-answers.env access add landing-green+portal-green 10.11.16.0/24
+  ./stack.sh --env /root/sfss-answers.env access remove landing-red 10.11.15.0/24 \
+      add landing-red 10.13.15.0/24
+  ```
+
+  完整的说明和示例看 `./stack.sh --env <应答文件> access --help`。
+
+- 没给出的名单保持不变。命令先列出修改前后的值（带 `*` 的是本次要改的，加了什么、去了什么各占一行）并要求输入 `yes` 确认
+  （脚本里加 `--yes`），然后停服、写入数据库、用数据库记录重新渲染网关与核心配置、重新封存配置指纹、启动并等待容器健康，
   **服务中断约 1 到 2 分钟**。渲染失败会自动回滚。命令结束后再执行一次 `verify` 留证（它自己不跑完整验证）。
 - 名单怎么写：
 
-  - 多个网段用英文逗号分隔。每项可以写 CIDR，也可以只写单个地址（按 /32 处理）；带主机位的写法会被规范化成
-    所在网段（`10.11.13.5/24` 即 `10.11.13.0/24`）。每个名单最多 100 项，任何名单都不能是 `/0`。
-  - 五个名单（管理来源、绿区来源、红区来源、绿区门户、红区门户）**可以分别修改**，没给出的保持不变；写在同一条命令里时服务只重启一次。
-  - `--management-cidrs` / `--landing-green-cidrs` / `--landing-red-cidrs` / `--green-portal-cidrs` / `--red-portal-cidrs`
-    给出的是该名单的**全部内容**（整体替换，不是追加）：
-    例：现在的管理来源是 `10.11.70.0/24,10.13.70.0/24`，想加一个网段却只写 `--management-cidrs 10.11.13.0/24`，原来两个会被去掉。
-    只加减几个网段时用 `--add-…` / `--remove-…`（每个名单各有这两个选项），不用重写整个名单；要减的网段不在名单里、
-    或加的已经在名单里（没有变化），命令直接报错或退出，不重启。同一个名单不能既整体替换又增量修改。
+  - 网段可以写 CIDR，也可以只写单个地址（按 /32 处理）；带主机位的写法会被规范化成所在网段（`10.11.13.5/24` 即
+    `10.11.13.0/24`）。`access` 里多个网段用空格隔开（逗号也行），每项最多 100 个，任何名单都不能是 `/0`。
+  - 五个名单（`admin`、`landing-green`、`landing-red`、`portal-green`、`portal-red`）**可以分别修改**，没给出的保持不变；
+    写在同一条命令里时服务只重启一次。
+  - `set` 给出的是该名单的**全部内容**（整体替换，不是追加）：例：现在的管理来源是 `10.11.70.0/24,10.13.70.0/24`，
+    想加一个网段却写 `access set admin 10.11.13.0/24`，原来两个会被去掉。只加减几个网段时用 `add` / `remove`，不用重写
+    整个名单；要减的网段不在名单里，命令直接报错，加的已经在名单里则提示没有变化，都不重启。
+    同一个名单不能既 `set` 又 `add` / `remove`。
   - 管理来源名单至少一项。改它之前确认自己所在的网段仍在名单里，否则改完管理台就打不开了，
     只能回到主机上再用本命令改回来。
   - 绿区、红区两个**导向**名单都不能为空；合并后同一个地址不能同时出现在两者里（统一入口按来源网段决定把访客送到哪个门户）。
-  - 两个**门户**名单可以为空，空表示不限制；要取消对一个门户的限制，给一个空值：`--red-portal-cidrs ""`。
+  - 两个**门户**名单可以为空，空表示不限制；要取消对一个门户的限制，给一个空值：`access set portal-red ""`。
     同一个网段可以同时出现在绿区门户和红区门户的名单里。
     所有校验都在停服之前完成。
+- **长选项写法**（2026-12-21 起，留给已有的脚本）：`set-access-policy --add-<名单>-cidrs` / `--remove-<名单>-cidrs` 加减网段，
+  `--management-cidrs` / `--landing-green-cidrs` / `--landing-red-cidrs` / `--green-portal-cidrs` / `--red-portal-cidrs` 整体替换，
+  与 `access` 落到同一段代码；全部选项和示例看 `./stack.sh --env <应答文件> set-access-policy --help`。
 - 这条命令只管“谁能打开管理台、统一入口把访客送到哪个门户、哪些来源能直接打开门户”，不管上传权限。哪些网段能在绿区门户上传，
   由平台管理员在管理台「传输配置」里的“上传来源白名单”设置。
 
@@ -329,9 +335,9 @@ CA 私钥保存在 `STACK_DIR/keystore/internal`，**必须随部署秘密一起
 - **导向名单**（绿区来源、红区来源）只决定一件事：访客打开统一入口地址（`LANDING_DOMAIN`）时，按来源网段被 302 送到绿区还是红区门户。
   它**不限制**访客直接打开门户地址（`GREEN_HOSTNAME:GREEN_PORT`、`RED_HOSTNAME:RED_PORT`）——名单之外的网段只是不会被统一入口
   导向这个门户，直接打开门户地址照样能进。
-- **门户名单**（`--green-portal-cidrs` / `--red-portal-cidrs`）限制的是直接打开门户本身：名单不为空时，只有名单里的来源能打开这个门户的
+- **门户名单**（`portal-green` / `portal-red`，长选项 `--green-portal-cidrs` / `--red-portal-cidrs`）限制的是直接打开门户本身：名单不为空时，只有名单里的来源能打开这个门户的
   页面和接口，其余来源在区域网关得到 403（TLS 握手照常完成，拒绝发生在 HTTP 层）。名单为空的门户不限制。
-  所以“只有某几个网段能打开红区门户”要改的是 `--red-portal-cidrs`，不是 `--landing-red-cidrs`。
+  所以“只有某几个网段能打开红区门户”要改的是 `portal-red`，不是 `landing-red`。
 - 门户名单由区域网关执行。服务器自己的地址（发布地址 `BIND_ADDRESS`、网桥网关地址、`127.0.0.1`）始终放行，供健康检查、
   部署验证（`verify`）和本机的 `status` 使用；它们是服务器自己，不是用户网络。
 - 企业 SSO 的回调也是浏览器带着凭证直接访问门户地址，来源与打开页面时相同，不受影响。
@@ -614,7 +620,7 @@ cd /opt/sfss-release/sfss/deploy/docker-production-inbound
   但那样 `verify` 里管理台相关的检查在 本机会失败，需要改从管理网段的机器执行。
   本机访问时管理网关看到的来源地址取决于 Docker 版本：Docker 29 实测是 `BIND_ADDRESS` 本身而不是网桥地址，
   此时还要把 `<BIND_ADDRESS>/32` 加进去，否则管理面的检查得到 403。管理来源网段在部署时记入数据库并渲染进网关配置；
-  部署后用 `set-access-policy` 修改（见上文「修改网络访问白名单」），不需要改应答文件。
+  部署后用 `access` 修改（见上文「修改网络访问白名单」），不需要改应答文件。
 - **更换证书需要停机**：`renew` 和 `pki rotate` 都会停止全部服务，预检通过后再恢复，约 3–5 分钟。
 - **配置变更流程**：任何影响配置指纹的变更都要走“停机 → `manage.sh fingerprint` → 预检 → 启动”，没有在线变更。
   指纹覆盖核心配置和 `system_config` 表的全部内容。除了应答文件和配置文件，管理台里的内容类型白名单、ClamAV 文件数上限
