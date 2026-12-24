@@ -241,7 +241,11 @@ document.addEventListener("DOMContentLoaded",async()=>{
 });
 $("#sso-switch-local")?.addEventListener("click",()=>{ showLocalLogin(true); $("#username")?.focus(); });
 function showApp(){ $("#login-view").hidden=true; $("#current-user").textContent=state.user; }
-function logout(){ state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; state.storageAlert=null; state.configurationState=null; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); const banner=$("#storage-alert-banner");if(banner)banner.hidden=true; const configBanner=$("#config-state-banner");if(configBanner)configBanner.hidden=true; showLogin(); if(typeof location!=="undefined"&&location.replace)location.replace(location.pathname); }
+// 退出登录后整页重载：上一位用户的管理数据不留在页面和模块状态里（2026-12 的安全审计）。
+// 只有这个页面确实登录过人才重载：api() 遇到 401 也会调用这里，而未登录打开页面时 /v1/me 就是 401——那时也重载，
+// 页面就一直“启动 → 401 → 重载”，登录不了（REL-2026.12.23-02 就是这样，2026-12-24 回退）。
+// tests/test_web_admin.js 在假 DOM 里执行这段流程；真实浏览器里的检查是 page-checks/logout-loop-check.py（发布工具目录）。
+function logout(){ const signedIn=Boolean(state.user); state.sessionGeneration++; state.token=""; state.cookieSession=false; state.user=""; state.globalAdmin=false; state.approver=false; state.approvalApprover=false; state.storageAlert=null; state.configurationState=null; setApprovalBadge(0); sessionStorage.removeItem("sfss_token"); const banner=$("#storage-alert-banner");if(banner)banner.hidden=true; const configBanner=$("#config-state-banner");if(configBanner)configBanner.hidden=true; showLogin(); if(signedIn&&typeof location!=="undefined"&&location.replace)location.replace(location.pathname); }
 async function performLogout(){try{await api("/v1/auth/logout",{method:"POST"});}catch{}finally{logout();}}
 function applyPortalLayout(){
   // 门户标题（品牌名与登录框标题）由后端按区域当前的显示名下发（/v1/me 的 portal_titles）。
@@ -899,8 +903,8 @@ $("#outbound-policy-form")?.addEventListener("submit",async event=>{event.preven
 $("#dashboard-audit-more")?.addEventListener("click",()=>{ void showPage("governance-audit"); });
 $("#network-policy-form")?.addEventListener("submit",async event=>{event.preventDefault();try{await api("/v1/admin/network-policy",{method:"PUT",json:{inbound_upload_cidrs:cidrLines("#inbound-cidrs"),outbound_upload_cidrs:cidrLines("#outbound-cidrs")}});toast("来源 IP 策略已保存");await loadAdmin();}catch(err){toast(err.message);}});
 function cidrLines(selector){return $(selector).value.split(/[\n,]/).map(value=>value.trim()).filter(Boolean);}
-async function revokeUserSessions(username){if(!window.confirm(`撤销 ${username} 的全部人工会话？该用户必须重新登录。`))return;try{await api(`/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,{method:"POST",json:{confirmation:username}});if(username===state.user){sessionStorage.removeItem("sfss_token");state.token="";showLogin();return;}toast("该用户的人工会话已全部撤销");await loadAdmin();}catch(err){toast(err.message);}}
-$("#revoke-all-sessions").onclick=async()=>{const phrase=window.prompt("紧急操作会让所有人员立即重新登录。请输入：REVOKE ALL HUMAN SESSIONS");if(phrase!=="REVOKE ALL HUMAN SESSIONS")return;try{await api("/v1/admin/sessions/revoke-all",{method:"POST",json:{confirmation:phrase}});sessionStorage.removeItem("sfss_token");state.token="";showLogin();}catch(err){toast(err.message);}};
+async function revokeUserSessions(username){if(!window.confirm(`撤销 ${username} 的全部人工会话？该用户必须重新登录。`))return;try{await api(`/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,{method:"POST",json:{confirmation:username}});if(username===state.user){logout();return;}toast("该用户的人工会话已全部撤销");await loadAdmin();}catch(err){toast(err.message);}}
+$("#revoke-all-sessions").onclick=async()=>{const phrase=window.prompt("紧急操作会让所有人员立即重新登录。请输入：REVOKE ALL HUMAN SESSIONS");if(phrase!=="REVOKE ALL HUMAN SESSIONS")return;try{await api("/v1/admin/sessions/revoke-all",{method:"POST",json:{confirmation:phrase}});logout();}catch(err){toast(err.message);}};
 async function objectAction(object,action){if(action==="expire"&&!window.confirm(`让文件“${object.filename}”立即过期？`))return;try{await api(`/v1/admin/${object.direction||"objects"}/${object.id}/${action}`,{method:"POST"});toast(action==="rescan"?"重新扫描已提交":"对象已过期");await loadAdmin();}catch(err){toast(err.message);}}
 
 function formatScanDetail(raw){

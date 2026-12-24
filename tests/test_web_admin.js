@@ -1038,9 +1038,10 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   const apiCode = code.slice(code.indexOf('async function api(path, options={}){'), code.indexOf('async function findSessionEntrance('));
   assert.match(apiCode, /data\.restart_required===true\) void refreshRuntimeState\(\)/);
   assert.match(code.slice(code.indexOf('function logout(){'), code.indexOf('\n', code.indexOf('function logout(){'))), /configBanner\.hidden=true/, 'it goes away when the administrator signs out');
-  // 退出登录后整页重载：上一位用户的管理数据不留在页面和模块状态里（2026-12 的安全审计）
-  assert.match(code.slice(code.indexOf('function logout(){'), code.indexOf('\n', code.indexOf('function logout(){'))), /location\.replace\(location\.pathname\)/,
-    'signing out reloads the page');
+  // 退出登录后整页重载：上一位用户的管理数据不留在页面和模块状态里（2026-12 的安全审计）。只在本页登录过人时才重载，
+  // 行为由下面「退出登录与 401」一段执行。
+  assert.match(code.slice(code.indexOf('function logout(){'), code.indexOf('\n', code.indexOf('function logout(){'))), /if\(signedIn&&[^;]*location\.replace\(location\.pathname\)/,
+    'signing out reloads the page, but only when somebody had signed in');
 
   // ---- 行为：假 DOM 里执行真实的渲染函数 ----
   const makeNode = () => ({hidden: false, value: '', textContent: '', className: '', children: [],
@@ -1210,6 +1211,77 @@ assert.deepEqual(pages.filter(nav.pageVisible),['dashboard','zones','zone-mgmt']
   assert.deepEqual([textOf(get('#admin-audit-rows').children[0]), get('#admin-audit-rows').children[0].children[0].colSpan, get('#audit-count').textContent],
     ['审计事件加载失败：请求失败 (503)', 7, '—']);
   console.log('Audit log: filters go to the server as a query string, options come from the labels, CSV export shares the filters OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+
+// ---- 退出登录与 401：没登录过的页面不重载（2026-12-24）----
+// logout() 末尾的整页重载是为了清掉上一位用户的数据；api() 遇到 401 也调用它，而未登录打开页面时 /v1/me 就是 401。
+// REL-2026.12.23-02 没有区分这两种情形，三个门户一直“启动 → 401 → 重载”，谁都登录不了，当天回退。当时只有一条按文本
+// 匹配的断言，这段行为没有被执行过。这里在假 DOM 里执行真实的 api()、findSessionEntrance()、logout()、performLogout()
+// 和页面启动那一段；真实浏览器里的检查是发布工具目录的 page-checks/logout-loop-check.py。
+(async () => {
+  const oneLine = start => code.slice(code.indexOf(start), code.indexOf('\n', code.indexOf(start)) + 1);
+  const block = start => { const at = code.indexOf(start); return code.slice(at, code.indexOf('\n}\n', at) + 3); };
+  const bootAt = code.indexOf('(async()=>{\n  // 恢复会话');
+  assert.ok(bootAt > 0, 'the start-up block is where this test expects it');
+  const startUp = code.slice(bootAt, code.indexOf('\n})();', bootAt) + '\n})();'.length);
+  const makeNode = () => ({hidden: true, value: '', textContent: ''});
+  const els = new Map(); const get = selector => { if (!els.has(selector)) els.set(selector, makeNode()); return els.get(selector); };
+  const storage = new Map(), calls = [], reloads = [];
+  let status = 401;                                   // 每个请求的应答状态，按情形改
+  const ctx = { $: get, Headers, portal: 'admin', zoneNames: {}, location: {pathname: '/', replace: url => reloads.push(url)},
+    sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)),
+                      removeItem: key => storage.delete(key)},
+    fetch: async (path, options) => { calls.push([path, (options.method || 'GET').toUpperCase()]);
+      return {status, ok: status < 400, json: async () => ({error: 'authentication failed'})}; },
+    applyAuthBackend: () => {}, applyServerDirectory: () => {}, toast: () => {},
+    loadHealth: async () => {}, renderConsole: async () => {} };
+  const fresh = () => ({token: '', cookieSession: false, user: '', globalAdmin: false, approver: false, approvalApprover: false,
+                        storageAlert: null, configurationState: null, sessionGeneration: 0});
+  ctx.state = fresh();
+  vm.createContext(ctx);
+  vm.runInContext(['function showLogin(){', 'function clearLoginForm(){', 'function showApp(){', 'function logout(){',
+                   'async function performLogout(){'].map(oneLine).concat([block('function setApprovalBadge(count){'),
+                   block('async function findSessionEntrance(){'),
+                   code.slice(code.indexOf('async function api(path, options={}){'), code.indexOf('async function findSessionEntrance('))]).join('\n'), ctx);
+  const open = async () => { await vm.runInContext(startUp, ctx); };          // 页面启动那一段（立即执行的异步函数）
+
+  // 未登录打开页面：请求一次会话，得到 401，停在登录框，不重载。
+  calls.length = 0; await open();
+  assert.deepEqual([reloads.length, calls, get('#login-view').hidden, get('#app-view').hidden],
+                   [0, [['/v1/me', 'GET']], false, true], 'a page nobody has signed in to asks for the session once and stays on the login form');
+
+  // sessionStorage 里留着已经失效的令牌：哪个门户都不认 → 清掉令牌、停在登录框，也不重载。
+  calls.length = 0; storage.set('sfss_token', 'stale'); ctx.state = Object.assign(fresh(), {token: 'stale'});
+  await open();
+  assert.deepEqual([reloads.length, ctx.state.token, storage.has('sfss_token'), get('#login-view').hidden],
+                   [0, '', false, false], 'an expired token left in the browser is dropped without a reload');
+
+  // 已登录（Cookie 会话）后会话失效：重载一次；重载之后 /v1/me 仍是 401，就停在登录框，不再重载。
+  status = 401; Object.assign(ctx.state, {user: 'wangwei1', cookieSession: true});
+  const generation = ctx.state.sessionGeneration;     // 每丢弃一个会话加一：正在加载的旧数据到了也不再上屏
+  await assert.rejects(ctx.api('/v1/objects'), error => /用户名或密码错误|登录已失效/.test(error.message));
+  assert.deepEqual([reloads, ctx.state.user, ctx.state.cookieSession, ctx.state.sessionGeneration],
+                   [['/'], '', false, generation + 1], 'a page where somebody had signed in reloads exactly once and forgets the user');
+  calls.length = 0; await open();
+  assert.deepEqual([reloads.length, calls, get('#login-view').hidden], [1, [['/v1/me', 'GET']], false], 'after that reload the page settles on the login form');
+
+  // 口令错误：显示提示，不重载（重载会清掉刚输入的内容）。
+  reloads.length = 0;
+  await assert.rejects(ctx.api('/v1/auth/login', {method: 'POST', json: {username: 'admin', password: 'wrong'}}),
+                       error => error.message === '用户名或密码错误');
+  assert.deepEqual(reloads, [], 'a wrong password keeps the page and the form');
+
+  // 主动退出：通知服务端，再重载一次。
+  status = 204; Object.assign(ctx.state, {user: 'admin', token: 't'}); storage.set('sfss_token', 't'); calls.length = 0;
+  await ctx.performLogout();
+  assert.deepEqual([calls, reloads, storage.has('sfss_token'), ctx.state.user],
+                   [[['/v1/auth/logout', 'POST']], ['/'], false, ''], 'signing out tells the server, drops the token and reloads once');
+
+  // 撤销自己的会话、撤销全部人工会话，也是把自己登出：都走 logout()，不再只清令牌。
+  assert.match(oneLine('async function revokeUserSessions('), /if\(username===state\.user\)\{logout\(\);return;\}/);
+  assert.match(oneLine('$("#revoke-all-sessions").onclick='), /confirmation:phrase\}\}\);logout\(\);\}catch/);
+  assert.doesNotMatch(code, /removeItem\("sfss_token"\);state\.token="";showLogin\(\)/, 'nowhere else signs out without logout()');
+  console.log('Sign-out and 401: a page nobody signed in to never reloads; a signed-in page reloads exactly once OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
 // ---- 结构守卫：脚本查找的每个元素，页面里都必须有 ----
